@@ -92,13 +92,12 @@ export RUST_EPHEM_GPU=1
 ```
 
 Both `RUST_EPHEM_GPU=1` and `RUST_EPHEM_GPU=cubecl` enable the same kernels.
-The release workflow builds wheels with native Rust CPU and CubeCL’s portable
-`wgpu` runtime. On Linux x86-64 and ARM64 with glibc 2.34 or newer, and on
-Apple Silicon with macOS 15 or newer, pip can select a wheel that also includes
-CubeCL CPU. Set `RUST_EPHEM_GPU=1` and `RUST_EPHEM_CUBECL_BACKEND=cpu` to use
-it. Intel Mac wheels and wheels for older supported systems use the portable
-build. Source builds can combine additional runtimes using the Cargo features
-below.
+The release workflow builds every wheel with CubeCL’s portable `wgpu` runtime,
+which uses Vulkan on Linux and Metal on macOS. Apple Silicon wheels also
+include the native Metal runtime. Set `RUST_EPHEM_CUBECL_BACKEND=metal` to use
+it. The CUDA, HIP, and CubeCL CPU runtimes are not in any wheel. To use one of
+them, build rust-ephem from source with the matching Cargo feature below. One
+build can combine several runtimes.
 
 | `RUST_EPHEM_CUBECL_BACKEND` | Cargo feature | Execution |
 |---|---|---|
@@ -108,7 +107,7 @@ below.
 | `hip` or `rocm` | `cubecl-hip` | AMD GPU through ROCm/HIP |
 | `cpu` | `cubecl-cpu` | CubeCL kernels compiled for the host CPU |
 
-For example, to use native Metal on a Mac, run
+For example, to build from source with native Metal on a Mac, run
 
 ```sh
 maturin develop --release --features cubecl-metal
