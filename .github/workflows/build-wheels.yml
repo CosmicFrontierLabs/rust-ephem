@@ -63,15 +63,21 @@ jobs:
         env:
           FEATURES: ${{ matrix.platform.features }}
         run: |
-          # Each runtime leaves its own error message in the extension module.
-          markers=("CubeCL wgpu requires a hardware GPU adapter")
+          # Each runtime leaves message text in the extension module. Match
+          # format templates and panic messages, which the binary keeps whole.
+          # The compiler can split a short message that is copied into a
+          # String, as it does on x86-64 macOS. A runtime passes on any one
+          # of its patterns.
+          runtimes=("CubeCL")
+          patterns=("Unknown RUST_EPHEM_CUBECL_BACKEND=|backend requires a build with the Cargo")
           if [ "$FEATURES" = "cubecl-metal" ]; then
-            markers+=("CubeCL native Metal requires a Metal 3 capable device")
+            runtimes+=("native Metal")
+            patterns+=("Use register_device\(\) first|CubeCL native Metal requires a Metal 3 capable device")
           fi
           for wheel in dist/*.whl; do
-            for marker in "${markers[@]}"; do
-              if ! unzip -p "$wheel" 'rust_ephem/_rust_ephem*.so' | grep -a -c "$marker" > /dev/null; then
-                echo "::error::$wheel was built without: $marker"
+            for i in "${!runtimes[@]}"; do
+              if ! unzip -p "$wheel" 'rust_ephem/_rust_ephem*.so' | grep -a -c -E "${patterns[$i]}" > /dev/null; then
+                echo "::error::$wheel was built without the ${runtimes[$i]} runtime"
                 exit 1
               fi
             done
@@ -177,15 +183,21 @@ jobs:
         env:
           FEATURES: ${{ matrix.platform.features }}
         run: |
-          # Each runtime leaves its own error message in the extension module.
-          markers=("CubeCL wgpu requires a hardware GPU adapter")
+          # Each runtime leaves message text in the extension module. Match
+          # format templates and panic messages, which the binary keeps whole.
+          # The compiler can split a short message that is copied into a
+          # String, as it does on x86-64 macOS. A runtime passes on any one
+          # of its patterns.
+          runtimes=("CubeCL")
+          patterns=("Unknown RUST_EPHEM_CUBECL_BACKEND=|backend requires a build with the Cargo")
           if [ "$FEATURES" = "cubecl-metal" ]; then
-            markers+=("CubeCL native Metal requires a Metal 3 capable device")
+            runtimes+=("native Metal")
+            patterns+=("Use register_device\(\) first|CubeCL native Metal requires a Metal 3 capable device")
           fi
           for wheel in dist/*.whl; do
-            for marker in "${markers[@]}"; do
-              if ! unzip -p "$wheel" 'rust_ephem/_rust_ephem*.so' | grep -a -c "$marker" > /dev/null; then
-                echo "::error::$wheel was built without: $marker"
+            for i in "${!runtimes[@]}"; do
+              if ! unzip -p "$wheel" 'rust_ephem/_rust_ephem*.so' | grep -a -c -E "${patterns[$i]}" > /dev/null; then
+                echo "::error::$wheel was built without the ${runtimes[$i]} runtime"
                 exit 1
               fi
             done
