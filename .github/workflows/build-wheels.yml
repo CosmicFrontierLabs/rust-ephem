@@ -20,12 +20,16 @@ jobs:
     strategy:
       matrix:
         platform:
+          # `features` selects the CubeCL runtimes compiled into each wheel.
+          # Linux wheels carry the portable wgpu runtime, which uses Vulkan.
           - runner: ubuntu-latest
             target: x86_64
+            features: gpu
           #          - runner: ubuntu-22.04
           #            target: x86
           - runner: ubuntu-22.04-arm
             target: aarch64
+            features: gpu
           # - runner: ubuntu-22.04
           #   target: armv7
           # - runner: ubuntu-22.04
@@ -50,11 +54,28 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.platform.target }}
-          args: --release --out dist --interpreter 3.10 3.11 3.12 3.13 3.14
+          args: --release --features ${{ matrix.platform.features }} --out dist --interpreter 3.10 3.11 3.12 3.13 3.14 3.15
           sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
           manylinux: auto
           before-script-linux: |
             yum install -y openssl-devel perl-IPC-Cmd perl-Time-Piece
+      - name: Check CubeCL runtimes in wheels
+        env:
+          FEATURES: ${{ matrix.platform.features }}
+        run: |
+          # Each runtime leaves its own error message in the extension module.
+          markers=("CubeCL wgpu requires a hardware GPU adapter")
+          if [ "$FEATURES" = "cubecl-metal" ]; then
+            markers+=("CubeCL native Metal requires a Metal 3 capable device")
+          fi
+          for wheel in dist/*.whl; do
+            for marker in "${markers[@]}"; do
+              if ! unzip -p "$wheel" 'rust_ephem/_rust_ephem*.so' | grep -a -c "$marker" > /dev/null; then
+                echo "::error::$wheel was built without: $marker"
+                exit 1
+              fi
+            done
+          done
       - name: Upload wheels
         uses: actions/upload-artifact@v7
         with:
@@ -124,10 +145,14 @@ jobs:
     strategy:
       matrix:
         platform:
+          # Intel Macs reach Metal through the portable wgpu runtime. Apple
+          # Silicon wheels add CubeCL's native Metal runtime alongside wgpu.
           - runner: macos-15-intel
             target: x86_64
+            features: gpu
           - runner: macos-latest
             target: aarch64
+            features: cubecl-metal
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -146,8 +171,25 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.platform.target }}
-          args: --release --out dist --interpreter 3.10 3.11 3.12 3.13 3.14
+          args: --release --features ${{ matrix.platform.features }} --out dist --interpreter 3.10 3.11 3.12 3.13 3.14 3.15
           sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+      - name: Check CubeCL runtimes in wheels
+        env:
+          FEATURES: ${{ matrix.platform.features }}
+        run: |
+          # Each runtime leaves its own error message in the extension module.
+          markers=("CubeCL wgpu requires a hardware GPU adapter")
+          if [ "$FEATURES" = "cubecl-metal" ]; then
+            markers+=("CubeCL native Metal requires a Metal 3 capable device")
+          fi
+          for wheel in dist/*.whl; do
+            for marker in "${markers[@]}"; do
+              if ! unzip -p "$wheel" 'rust_ephem/_rust_ephem*.so' | grep -a -c "$marker" > /dev/null; then
+                echo "::error::$wheel was built without: $marker"
+                exit 1
+              fi
+            done
+          done
       - name: Upload wheels
         uses: actions/upload-artifact@v7
         with:
