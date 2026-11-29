@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.19.1](https://github.com/CosmicFrontierLabs/rust-ephem/compare/v0.19.0...v0.19.1) (2026-11-29)
+
+
+### Bug Fixes
+
+* make wheel GPU runtime check robust on x86-64 macOS ([#237](https://github.com/CosmicFrontierLabs/rust-ephem/issues/237)) ([ccb30d2](https://github.com/CosmicFrontierLabs/rust-ephem/commit/ccb30d282194f0b4655967feecaae91a198c8458))
+
 ## [0.19.0](https://github.com/CosmicFrontierLabs/rust-ephem/compare/v0.18.0...v0.19.0) (2026-11-29)
 
 
