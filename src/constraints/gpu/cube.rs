@@ -268,12 +268,14 @@ pub(super) fn mask_word_capacity(client: &Client) -> usize {
     )
 }
 
-pub(super) fn dispatch(
+/// Queue a kernel and submit it, so the device works while the host does
+/// something else. The handle holds two 32-bit words per record.
+pub(super) fn launch(
     client: &Client,
     kernel: Kernel,
     inputs: [&Handle; 2],
     records: usize,
-) -> Result<impl std::ops::Deref<Target = [u8]>, String> {
+) -> Result<Handle, String> {
     let output = client.empty(records * 8);
     // All three allocations contain contiguous 32-bit elements.
     let arg = |handle: &Handle| unsafe {
@@ -308,8 +310,28 @@ pub(super) fn dispatch(
         }
     }
     client
+        .flush()
+        .map_err(|e| format!("CubeCL dispatch failed: {e}"))?;
+    Ok(output)
+}
+
+/// Wait for a launched kernel and copy its output to the host.
+pub(super) fn read(
+    client: &Client,
+    output: Handle,
+) -> Result<impl std::ops::Deref<Target = [u8]> + Send, String> {
+    client
         .read_one(output)
         .map_err(|e| format!("CubeCL dispatch failed: {e}"))
+}
+
+pub(super) fn dispatch(
+    client: &Client,
+    kernel: Kernel,
+    inputs: [&Handle; 2],
+    records: usize,
+) -> Result<impl std::ops::Deref<Target = [u8]>, String> {
+    read(client, launch(client, kernel, inputs, records)?)
 }
 
 /// One signed angle per cell. The sign carries the violation flag, including at zero.

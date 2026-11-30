@@ -1,69 +1,117 @@
 //! Host-side tiling, packed mask decoding, and f64 refinement for GPU kernels.
 use super::{cube, cube::Kernel, Angle, AngularBounds};
-use cubecl::{prelude::Client, server::Handle};
-use ndarray::{s, Array2, ArrayView2, ArrayViewMut2, Axis};
+use cubecl::server::Handle;
+use ndarray::{s, Array2, ArrayViewMut2, Axis};
 use rayon::prelude::*;
 
-fn mask_tile(
-    client: &Client,
-    targets: ArrayView2<'_, f64>,
+/// The eight mask cells encoded by each byte of a packed flag word.
+const FLAG_CELLS: [[bool; 8]; 256] = {
+    let mut table = [[false; 8]; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        let mut lane = 0;
+        while lane < 8 {
+            table[byte][lane] = byte & (1 << lane) != 0;
+            lane += 1;
+        }
+        byte += 1;
+    }
+    table
+};
+
+/// Expand one tile of packed kernel output into its mask cells. `refine`
+/// decides the cells the kernel marked uncertain.
+fn decode_tile(
+    packed: &[[u32; 2]],
     times: usize,
-    geometry: &Handle,
-    angle: Angle,
     refine: impl Fn(usize, usize) -> bool + Sync,
     mut mask: ArrayViewMut2<'_, bool>,
-) -> Result<(), String> {
+) {
     let words = times.div_ceil(32);
-    let count = words * targets.nrows();
-    let target_buffer = cube::storage(
-        client,
-        &targets.iter().map(|&v| v as f32).collect::<Vec<_>>(),
-    );
-    let data = cube::dispatch(
-        client,
-        Kernel::Mask(angle),
-        [&target_buffer, geometry],
-        count,
-    )?;
-    let packed: &[[u32; 2]] = bytemuck::cast_slice(&data);
-    // Each task owns whole rows, including when this tile is a strided view
-    // into a mask with more than 65,536 epochs.
-    let rows_per_task = (32_768 / times).max(1);
-    let decode = |(block, mut rows): (usize, ArrayViewMut2<'_, bool>)| {
-        for (offset, mut row) in rows.rows_mut().into_iter().enumerate() {
-            let i = block * rows_per_task + offset;
-            let cells = row.as_slice_mut().expect("contiguous mask row");
-            for (word, (cells, &[flags, mut uncertain])) in cells
-                .chunks_mut(32)
-                .zip(&packed[i * words..(i + 1) * words])
-                .enumerate()
-            {
-                if flags == 0 || flags == u32::MAX {
-                    cells.fill(flags != 0);
-                } else if let Ok(full) = <&mut [bool; 32]>::try_from(&mut *cells) {
-                    *full = std::array::from_fn(|lane| flags & (1 << lane) != 0);
-                } else {
-                    for (lane, cell) in cells.iter_mut().enumerate() {
-                        *cell = flags & (1 << lane) != 0;
-                    }
+    let parallel = mask.len() >= 131_072;
+    // A tile of a mask with more than 65,536 epochs is a strided view, but
+    // each of its rows is contiguous.
+    let mut rows: Vec<&mut [bool]> = mask
+        .rows_mut()
+        .into_iter()
+        .map(|row| row.into_slice().expect("contiguous mask row"))
+        .collect();
+    let decode = |(i, cells): (usize, &mut &mut [bool])| {
+        for (word, (cells, &[flags, mut uncertain])) in cells
+            .chunks_mut(32)
+            .zip(&packed[i * words..(i + 1) * words])
+            .enumerate()
+        {
+            if flags == 0 || flags == u32::MAX {
+                cells.fill(flags != 0);
+            } else if let Ok(full) = <&mut [bool; 32]>::try_from(&mut *cells) {
+                let bytes = flags.to_le_bytes();
+                for (cells, byte) in full.as_chunks_mut::<8>().0.iter_mut().zip(bytes) {
+                    *cells = FLAG_CELLS[byte as usize];
                 }
-                while uncertain != 0 {
-                    let lane = uncertain.trailing_zeros() as usize;
-                    cells[lane] = refine(i, word * 32 + lane);
-                    uncertain &= uncertain - 1;
+            } else {
+                for (lane, cell) in cells.iter_mut().enumerate() {
+                    *cell = flags & (1 << lane) != 0;
                 }
+            }
+            while uncertain != 0 {
+                let lane = uncertain.trailing_zeros() as usize;
+                cells[lane] = refine(i, word * 32 + lane);
+                uncertain &= uncertain - 1;
             }
         }
     };
-    let parallel = mask.len() >= 131_072;
-    let blocks = mask
-        .axis_chunks_iter_mut(Axis(0), rows_per_task)
-        .enumerate();
     if parallel {
-        blocks.par_bridge().for_each(decode);
+        // Tasks of about 32,768 cells keep scheduling cost below the copy.
+        let rows_per_task = (32_768 / times).max(1);
+        rows.par_iter_mut()
+            .with_min_len(rows_per_task)
+            .enumerate()
+            .for_each(decode);
     } else {
-        blocks.for_each(decode);
+        rows.iter_mut().enumerate().for_each(decode);
     }
+}
+
+/// One launched mask kernel and the block of the result it fills.
+struct Tile<'a> {
+    output: Handle,
+    rows: std::ops::Range<usize>,
+    first_epoch: usize,
+    epochs: &'a [[f64; 5]],
+    cells: ArrayViewMut2<'a, bool>,
+}
+
+/// Read a launched tile, then decode it on the pool while the caller moves
+/// on to the next tile.
+fn finish_tile<'s>(
+    scope: &rayon::Scope<'s>,
+    client: &cubecl::prelude::Client,
+    tile: Tile<'s>,
+    targets: &'s Array2<f64>,
+    angle: Angle,
+    refine: Option<&'s (dyn Fn(usize, usize) -> bool + Sync)>,
+) -> Result<(), String> {
+    let data = cube::read(client, tile.output)?;
+    let (i, t, epochs) = (tile.rows.start, tile.first_epoch, tile.epochs);
+    let cells = tile.cells;
+    scope.spawn(move |_| {
+        decode_tile(
+            bytemuck::cast_slice(&data),
+            epochs.len(),
+            |r, c| {
+                if let Some(exact) = refine {
+                    return exact(i + r, t + c);
+                }
+                let target = targets.row(i + r);
+                let [x, y, z, upper, lower] = epochs[c];
+                let cosine =
+                    angle.projection(|k| target[k] * x + target[k + 1] * y + target[k + 2] * z);
+                cosine > upper || cosine < lower
+            },
+            cells,
+        )
+    });
     Ok(())
 }
 
@@ -101,39 +149,56 @@ pub(super) fn mask(
     let mut result = Array2::from_elem((targets.nrows(), times), false);
     let word_capacity = cube::mask_word_capacity(&client);
     let epoch_tile = 65_536.min(word_capacity.saturating_mul(32));
-    for (block, epochs) in epochs.chunks(epoch_tile).enumerate() {
-        let t = block * epoch_tile;
-        let geometry = cube::storage(
-            &client,
-            &epochs
-                .iter()
-                .flatten()
-                .map(|&v| v as f32)
-                .collect::<Vec<_>>(),
-        );
-        let rows = word_capacity / epochs.len().div_ceil(32);
-        for i in (0..targets.nrows()).step_by(rows) {
-            let end = (i + rows).min(targets.nrows());
-            mask_tile(
-                &client,
-                targets.slice(s![i..end, ..]),
-                epochs.len(),
-                &geometry,
-                angle,
-                |r, c| {
-                    if let Some(exact) = refine {
-                        return exact(i + r, t + c);
-                    }
-                    let target = targets.row(i + r);
-                    let [x, y, z, upper, lower] = epochs[c];
-                    let cosine =
-                        angle.projection(|k| target[k] * x + target[k + 1] * y + target[k + 2] * z);
-                    cosine > upper || cosine < lower
-                },
-                result.slice_mut(s![i..end, t..t + epochs.len()]),
-            )?;
+    // The host decodes each tile on the thread pool while this thread waits
+    // on the device for the next one.
+    rayon::in_place_scope(|scope| -> Result<(), String> {
+        let client = &client;
+        let finish = |tile| finish_tile(scope, client, tile, targets, angle, refine);
+        let mut launched: Option<Tile<'_>> = None;
+        let mut columns = result.view_mut();
+        for (block, epochs) in epochs.chunks(epoch_tile).enumerate() {
+            let geometry = cube::storage(
+                client,
+                &epochs
+                    .iter()
+                    .flatten()
+                    .map(|&v| v as f32)
+                    .collect::<Vec<_>>(),
+            );
+            let words = epochs.len().div_ceil(32);
+            let rows = word_capacity / words;
+            let (mut block_cells, later) = columns.split_at(Axis(1), epochs.len());
+            columns = later;
+            for i in (0..targets.nrows()).step_by(rows) {
+                let end = (i + rows).min(targets.nrows());
+                let (cells, below) = block_cells.split_at(Axis(0), end - i);
+                block_cells = below;
+                let vectors = targets.slice(s![i..end, ..]);
+                let target_buffer = cube::storage(
+                    client,
+                    &vectors.iter().map(|&v| v as f32).collect::<Vec<_>>(),
+                );
+                let output = cube::launch(
+                    client,
+                    Kernel::Mask(angle),
+                    [&target_buffer, &geometry],
+                    words * vectors.nrows(),
+                )?;
+                let tile = Tile {
+                    output,
+                    rows: i..end,
+                    first_epoch: block * epoch_tile,
+                    epochs,
+                    cells,
+                };
+                // Keep one kernel queued behind the one being read.
+                if let Some(previous) = launched.replace(tile) {
+                    finish(previous)?;
+                }
+            }
         }
-    }
+        launched.map_or(Ok(()), finish)
+    })?;
     Ok(Some(result))
 }
 
