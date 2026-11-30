@@ -155,3 +155,37 @@ class TestAirmassConstraint:
                 err_msg=f"Batch result row {i} doesn't match single evaluation for "
                 f"target (RA={target_ras[i]}, Dec={target_decs[i]})",
             )
+
+    @pytest.mark.parametrize(
+        ("min_airmass", "max_airmass", "targets"),
+        [
+            (1.2, 2.5, 512),
+            (None, 1.5, 512),
+            (None, 40.0, 512),
+            # Enough target/time pairs for the multithreaded screening path.
+            (1.05, 3.0, 20_000),
+        ],
+    )
+    def test_airmass_batch_mask_matches_airmass_values(
+        self,
+        ground_ephemeris: "rust_ephem.GroundEphemeris",
+        min_airmass: float | None,
+        max_airmass: float,
+        targets: int,
+    ) -> None:
+        """The screened batch mask agrees with limits applied to exact airmass."""
+        constraint = AirmassConstraint(min_airmass=min_airmass, max_airmass=max_airmass)
+        rng = np.random.default_rng(7)
+        ras = rng.uniform(0, 360, targets).tolist()
+        decs = np.degrees(np.arcsin(rng.uniform(-1, 1, targets))).tolist()
+
+        mask = constraint.in_constraint_batch(ground_ephemeris, ras, decs)
+        airmass = constraint.evaluate_grid(
+            ground_ephemeris, ras, decs
+        ).constraint_values["airmass"]
+
+        expected = airmass > max_airmass
+        if min_airmass is not None:
+            expected |= airmass < min_airmass
+        assert expected.any() and not expected.all()
+        np.testing.assert_array_equal(mask, expected)
