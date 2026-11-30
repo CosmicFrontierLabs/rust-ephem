@@ -1116,6 +1116,15 @@ impl PyConstraint {
                 named,
                 HashMap::from([(grid.key.to_owned(), grid.values)]),
             )
+        } else if let Some((violated, values)) = evaluator.fused_values_grid(
+            ephemeris,
+            target_ras,
+            target_decs,
+            time_indices,
+            target_roll,
+        )? {
+            let tag = crate::constraints::core::value_key_prefix(&evaluator.name());
+            (violated.clone(), HashMap::from([(tag, violated)]), values)
         } else {
             let swept = if let Some(roll) = target_roll {
                 evaluator.in_constraint_batch_with_causes(

@@ -807,6 +807,9 @@ impl EvaluationRoll {
     }
 }
 
+/// A violation mask with the named value grids computed alongside it.
+pub type MaskAndValues = (Array2<bool>, HashMap<String, Array2<f64>>);
+
 /// A roll-independent leaf that computes its mask and its continuous value together.
 pub struct LeafValueGrid {
     pub violated: Array2<bool>,
@@ -823,6 +826,21 @@ pub trait ConstraintEvaluator: Send + Sync {
         _target_decs: &[f64],
         _time_indices: Option<&[usize]>,
     ) -> PyResult<Option<LeafValueGrid>> {
+        Ok(None)
+    }
+
+    /// The violation mask and the named values of a leaf that computes both
+    /// in one evaluation, at spacecraft roll `target_roll` or without one. The
+    /// mask is the one `in_constraint_batch` (or `in_constraint_batch_at_roll`)
+    /// returns, and the values those of `compute_named_values_at_roll`.
+    fn fused_values_grid(
+        &self,
+        _ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
+        _target_ras: &[f64],
+        _target_decs: &[f64],
+        _time_indices: Option<&[usize]>,
+        _target_roll: Option<f64>,
+    ) -> PyResult<Option<MaskAndValues>> {
         Ok(None)
     }
 

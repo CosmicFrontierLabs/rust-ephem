@@ -1588,6 +1588,30 @@ def test_batch_grid_matches_elementwise(
     np.testing.assert_array_equal(paired, np.diag(grid[:4]))
 
 
+@pytest.mark.parametrize("roll", [None, 73.0])
+def test_grid_mask_and_values_agree_with_the_batch_mask(
+    constraint: StrayLightConstraint,
+    ephem: Any,
+    sample: tuple[Array, Array, Any],
+    roll: float | None,
+) -> None:
+    """The grid takes its mask and its values from one evaluation, and the
+    batch mask stops as soon as the answer is known: all three agree."""
+    ra, dec, _ = (list(a[:40]) for a in sample)
+    rows = list(range(0, N, 97))
+    rolls = None if roll is None else [roll] * len(ra)
+    mask = constraint.in_constraint_batch(
+        ephem, ra, dec, indices=rows, target_rolls=rolls
+    )
+    grid = constraint.evaluate_grid(ephem, ra, dec, indices=rows, target_rolls=rolls)
+    ratio = grid.constraint_values["stray_light_ratio"]
+
+    np.testing.assert_array_equal(grid.constraint_array, mask)
+    np.testing.assert_array_equal(mask, np.isnan(ratio) | (ratio > 40.0))
+    # Clear cells, cells over the limit, and cells with no valid prediction.
+    assert (~mask).any() and (ratio > 40.0).any() and np.isnan(ratio).any()
+
+
 def test_evaluate_reports_windows_and_values(
     constraint: StrayLightConstraint, ephem: Any
 ) -> None:
