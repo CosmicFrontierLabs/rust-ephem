@@ -331,29 +331,29 @@ impl ConstraintEvaluator for EarthLimbEvaluator {
             limb_offsets[t] = self.limb_offset_deg(vector_magnitude(&obs_pos));
         }
 
-        let mut earth_limb_angle_deg = Array2::<f64>::zeros((n_targets, n_times));
         // On an apparent view the catalogue cosine becomes the apparent one.
-        if let Some(corrections) = super::core::target_corrections_at(ephemeris, time_indices) {
-            earth_limb_angle_deg = super::core::apparent_cosine_grid(
+        let earth_limb_angle_deg = if let Some(corrections) =
+            super::core::target_corrections_at(ephemeris, time_indices)
+        {
+            super::core::apparent_cosine_grid(
                 &target_vectors,
                 &center_units,
                 &corrections,
                 |t, cos_angle| cos_angle.clamp(-1.0, 1.0).acos().to_degrees() - limb_offsets[t],
-            );
+            )
         } else {
-            for i in 0..n_targets {
+            super::core::value_grid(n_targets, n_times, |i, row| {
                 let target_vec = [
                     target_vectors[[i, 0]],
                     target_vectors[[i, 1]],
                     target_vectors[[i, 2]],
                 ];
-                for t in 0..n_times {
+                for (t, cell) in row.iter_mut().enumerate() {
                     let cos_angle = dot_product(&target_vec, &center_units[t]);
-                    earth_limb_angle_deg[[i, t]] =
-                        cos_angle.clamp(-1.0, 1.0).acos().to_degrees() - limb_offsets[t];
+                    *cell = cos_angle.clamp(-1.0, 1.0).acos().to_degrees() - limb_offsets[t];
                 }
-            }
-        }
+            })
+        };
 
         let mut values = HashMap::new();
         values.insert("earth_limb_angle_deg".to_string(), earth_limb_angle_deg);

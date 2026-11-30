@@ -624,8 +624,9 @@ impl ConstraintEvaluator for MoonPhaseEvaluator {
             &observer_positions,
         );
 
-        let moon_illumination_frac =
-            Array2::from_shape_fn((n_targets, n_times), |(_, t)| illuminations[t]);
+        let moon_illumination_frac = super::core::value_grid(n_targets, n_times, |_, row| {
+            row.copy_from_slice(&illuminations[..n_times]);
+        });
 
         let mut values = HashMap::new();
         values.insert("moon_illumination_frac".to_string(), moon_illumination_frac);

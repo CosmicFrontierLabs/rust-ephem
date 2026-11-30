@@ -964,9 +964,10 @@ class RustConstraintMixin(BaseModel):
         if n_roll_samples <= 0:
             raise ValueError("n_roll_samples must be a positive integer")
         ras, decs, groups = self._roll_groups(target_ras, target_decs, target_rolls)
-        windows: list[npt.NDArray[np.int64]] = [
-            np.empty((0, 2), dtype=np.int64) for _ in range(len(ras))
-        ]
+        # Every target of a group is assigned below. The shared empty array
+        # only stands in for a target that belongs to no group.
+        no_windows: npt.NDArray[np.int64] = np.empty((0, 2), dtype=np.int64)
+        windows: list[npt.NDArray[np.int64]] = [no_windows] * len(ras)
         for members, backend, rolls in groups:
             counts, bounds, _ = backend.visibility_windows(
                 ephemeris,
@@ -980,9 +981,13 @@ class RustConstraintMixin(BaseModel):
             )
             if len(members) == 0:
                 continue
-            pieces = np.split(bounds, np.cumsum(counts)[:-1])
-            for member, piece in zip(members.tolist(), pieces, strict=True):
-                windows[member] = piece
+            # Each target's windows are a view of its rows of `bounds`.
+            stops = np.cumsum(counts)
+            starts = stops - counts
+            for member, start, stop in zip(
+                members.tolist(), starts.tolist(), stops.tolist(), strict=True
+            ):
+                windows[member] = bounds[start:stop]
         return windows
 
     @staticmethod

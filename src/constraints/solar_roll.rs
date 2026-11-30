@@ -153,13 +153,22 @@ pub fn solar_optimal_roll_deg(
     sun_unit: &[f64; 3],
     panel_normal: [f64; 3],
 ) -> f64 {
-    let (y_axis, z_axis) = north_referenced_axes(*target);
-
-    let sun_y = dot3(*sun_unit, y_axis);
-    let sun_z = dot3(*sun_unit, z_axis);
-
     // Shift by the angle of the panel normal in the body Y-Z plane.
     let panel_angle = f64::atan2(panel_normal[2], panel_normal[1]);
+    optimal_roll_from_axes(north_referenced_axes(*target), sun_unit, panel_angle)
+}
+
+/// `solar_optimal_roll_deg` from the boresight's roll-zero axes and the angle
+/// of the panel normal in the body Y-Z plane. Both are the same for every
+/// epoch of one target, so a grid computes them once per row.
+#[inline]
+fn optimal_roll_from_axes(
+    (y_axis, z_axis): ([f64; 3], [f64; 3]),
+    sun_unit: &[f64; 3],
+    panel_angle: f64,
+) -> f64 {
+    let sun_y = dot3(*sun_unit, y_axis);
+    let sun_z = dot3(*sun_unit, z_axis);
     (f64::atan2(sun_z, sun_y) - panel_angle).to_degrees()
 }
 
@@ -716,18 +725,17 @@ impl ConstraintEvaluator for SolarRollEvaluator {
             .collect();
 
         let target_vectors = radec_to_unit_vectors_batch(target_ras, target_decs);
-        let mut solar_optimal_roll_deg_arr = Array2::<f64>::zeros((n_targets, n_times));
-        for j in 0..n_targets {
-            let target = [
+        let panel_angle = f64::atan2(self.panel_normal[2], self.panel_normal[1]);
+        let solar_optimal_roll_deg_arr = super::core::value_grid(n_targets, n_times, |j, row| {
+            let axes = north_referenced_axes([
                 target_vectors[[j, 0]],
                 target_vectors[[j, 1]],
                 target_vectors[[j, 2]],
-            ];
-            for i in 0..n_times {
-                solar_optimal_roll_deg_arr[[j, i]] =
-                    solar_optimal_roll_deg(&target, &sun_units[i], self.panel_normal);
+            ]);
+            for (cell, sun_unit) in row.iter_mut().zip(&sun_units) {
+                *cell = optimal_roll_from_axes(axes, sun_unit, panel_angle);
             }
-        }
+        });
 
         let mut values = HashMap::new();
         values.insert(

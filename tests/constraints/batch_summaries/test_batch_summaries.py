@@ -148,8 +148,8 @@ def test_many_targets_are_evaluated_in_blocks(
 ) -> None:
     """More cells than one block holds give the same summaries as the mask."""
     constraint = constraints()["or"]
-    ras, decs = targets(12_500)
-    assert len(ras) * N_ROWS > 1 << 22
+    ras, decs = targets(47_000)
+    assert len(ras) * N_ROWS > 1 << 24
     mask = constraint.in_constraint_batch(
         ephem, ras.tolist(), decs.tolist(), apparent=apparent
     )

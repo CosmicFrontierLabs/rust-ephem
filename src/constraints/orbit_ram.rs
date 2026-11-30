@@ -234,9 +234,7 @@ impl ConstraintEvaluator for OrbitRamEvaluator {
     ) -> PyResult<HashMap<String, Array2<f64>>> {
         let (times_filtered,) = extract_time_data!(ephemeris, time_indices);
 
-        let n_targets = target_ras.len();
         let n_times = times_filtered.len();
-        let mut orbit_ram_angle_deg = Array2::<f64>::zeros((n_targets, n_times));
 
         let target_vectors = radec_to_unit_vectors_batch(target_ras, target_decs);
 
@@ -247,40 +245,18 @@ impl ConstraintEvaluator for OrbitRamEvaluator {
             return Ok(HashMap::new());
         }
 
-        let mut ram_directions = Array2::<f64>::zeros((n_times, 3));
-        for i in 0..n_times {
-            let source_i = if let Some(indices) = time_indices {
-                indices[i]
-            } else {
-                i
-            };
-            let velocity = [
-                gcrs_data[[source_i, 3]],
-                gcrs_data[[source_i, 4]],
-                gcrs_data[[source_i, 5]],
-            ];
-            let ram_unit = crate::utils::vector_math::normalize_vector(&velocity);
-            ram_directions[[i, 0]] = ram_unit[0];
-            ram_directions[[i, 1]] = ram_unit[1];
-            ram_directions[[i, 2]] = ram_unit[2];
-        }
-
-        for j in 0..n_targets {
-            let target_vec = [
-                target_vectors[[j, 0]],
-                target_vectors[[j, 1]],
-                target_vectors[[j, 2]],
-            ];
-            for i in 0..n_times {
-                let ram_vec = [
-                    ram_directions[[i, 0]],
-                    ram_directions[[i, 1]],
-                    ram_directions[[i, 2]],
+        let ram_directions: Vec<[f64; 3]> = (0..n_times)
+            .map(|i| {
+                let source_i = time_indices.map_or(i, |indices| indices[i]);
+                let velocity = [
+                    gcrs_data[[source_i, 3]],
+                    gcrs_data[[source_i, 4]],
+                    gcrs_data[[source_i, 5]],
                 ];
-                let cos_angle = crate::utils::vector_math::dot_product(&target_vec, &ram_vec);
-                orbit_ram_angle_deg[[j, i]] = cos_angle.clamp(-1.0, 1.0).acos().to_degrees();
-            }
-        }
+                crate::utils::vector_math::normalize_vector(&velocity)
+            })
+            .collect();
+        let orbit_ram_angle_deg = super::core::angle_deg_grid(&target_vectors, &ram_directions);
 
         let mut values = HashMap::new();
         values.insert("orbit_ram_angle_deg".to_string(), orbit_ram_angle_deg);

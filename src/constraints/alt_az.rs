@@ -351,14 +351,14 @@ impl ConstraintEvaluator for AltAzEvaluator {
         let n_times =
             time_indices.map_or_else(|| ephemeris.get_times().map(|t| t.len()), |i| Ok(i.len()))?;
 
-        let mut altitude_deg = Array2::<f64>::zeros((n_targets, n_times));
-        let mut azimuth_deg = Array2::<f64>::zeros((n_targets, n_times));
-        for (j, altaz) in altaz_list.iter().enumerate() {
-            for i in 0..n_times {
-                altitude_deg[[j, i]] = altaz[[i, 0]];
-                azimuth_deg[[j, i]] = altaz[[i, 1]];
-            }
-        }
+        let column = |k: usize| {
+            super::core::value_grid(n_targets, n_times, |j, row| {
+                for (i, cell) in row.iter_mut().enumerate() {
+                    *cell = altaz_list[j][[i, k]];
+                }
+            })
+        };
+        let (altitude_deg, azimuth_deg) = (column(0), column(1));
 
         let mut values = HashMap::new();
         values.insert("altitude_deg".to_string(), altitude_deg);

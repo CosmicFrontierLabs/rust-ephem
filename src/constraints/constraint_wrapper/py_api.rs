@@ -1766,7 +1766,8 @@ impl PyConstraint {
             target_rolls,
             n_roll_samples,
             apparent,
-            |row| counts.push(row.iter().filter(|&&violated| violated).count() as i64),
+            |row| row.iter().filter(|&&violated| violated).count() as i64,
+            |count| counts.push(count),
         )?;
         use numpy::IntoPyArray;
         Ok((counts.into_pyarray(py).into_any().unbind(), n_times))
@@ -1814,22 +1815,26 @@ impl PyConstraint {
             n_roll_samples,
             apparent,
             |row| {
-                let before = bounds.len();
+                let mut windows: Vec<i64> = Vec::new();
                 let mut start = None;
                 for (index, &violated) in row.iter().enumerate() {
                     match (violated, start) {
                         (false, None) => start = Some(index),
                         (true, Some(first)) => {
-                            bounds.extend([first as i64, index as i64 - 1]);
+                            windows.extend([first as i64, index as i64 - 1]);
                             start = None;
                         }
                         _ => {}
                     }
                 }
                 if let Some(first) = start {
-                    bounds.extend([first as i64, row.len() as i64 - 1]);
+                    windows.extend([first as i64, row.len() as i64 - 1]);
                 }
-                counts.push(((bounds.len() - before) / 2) as i64);
+                windows
+            },
+            |windows| {
+                counts.push((windows.len() / 2) as i64);
+                bounds.extend(windows);
             },
         )?;
         use numpy::IntoPyArray;

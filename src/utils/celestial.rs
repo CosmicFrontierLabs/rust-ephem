@@ -739,40 +739,10 @@ pub fn calculate_airmass_batch_fast(
     time_indices: Option<&[usize]>,
 ) -> Array2<f64> {
     let (targets, observers) = airmass_directions(ras_deg, decs_deg, ephemeris, time_indices);
-    let (n_targets, n_times) = (targets.len(), observers.len());
-    let sin_decs = Array1::from_iter(targets.iter().map(|v| v.sin_lat));
-    let cos_decs = Array1::from_iter(targets.iter().map(|v| v.cos_lat));
-    let sin_lats = Array1::from_iter(observers.iter().map(|v| v.sin_lat));
-    let cos_lats = Array1::from_iter(observers.iter().map(|v| v.cos_lat));
-    // Compute hour angles matrix: HA[j, i] = obs_lon[i] - ra_rad[j]
-    // Avoid .to_owned() on broadcast by using from_shape_fn for direct computation
-    let ha_matrix: Array2<f64> = Array2::from_shape_fn((n_targets, n_times), |(j, i)| {
-        observers[i].longitude - targets[j].longitude
-    });
-
-    // Reshape 1D arrays into column/row vectors for broadcasting
-    let sin_dec_col = sin_decs
-        .view()
-        .into_shape_with_order((n_targets, 1))
-        .unwrap();
-    let sin_lat_row = sin_lats.view().into_shape_with_order((1, n_times)).unwrap();
-    let cos_dec_col = cos_decs
-        .view()
-        .into_shape_with_order((n_targets, 1))
-        .unwrap();
-    let cos_lat_row = cos_lats.view().into_shape_with_order((1, n_times)).unwrap();
-
-    // First term: sin(dec)[j] * sin(lat)[i]
-    let first_term = &sin_dec_col * &sin_lat_row;
-
-    // Second term: cos(dec)[j] * cos(lat)[i] * cos(HA[j, i])
-    let cos_ha = ha_matrix.mapv(f64::cos);
-    let second_term = &cos_dec_col * &cos_lat_row * &cos_ha;
-
-    // Combine and apply Kasten formula
-    (first_term + second_term).mapv(|sin_alt| {
-        let alt_rad = sin_alt.clamp(-1.0, 1.0).asin();
-        calculate_airmass_kasten(alt_rad.to_degrees())
+    crate::constraints::core::value_grid(targets.len(), observers.len(), |j, row| {
+        for (cell, &observer) in row.iter_mut().zip(&observers) {
+            *cell = targets[j].airmass(observer);
+        }
     })
 }
 
