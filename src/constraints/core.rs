@@ -1532,7 +1532,7 @@ pub(super) fn apparent_mask(
                 let (hi, lo) = bounds(t);
                 (bodies[t], hi, lo)
             },
-            super::gpu::Angle::Apparent,
+            super::angular_mask::Angle::Apparent,
             Some(&exact),
         )? {
             return Ok(mask);

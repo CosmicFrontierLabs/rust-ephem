@@ -254,8 +254,7 @@ impl SolarRollEvaluator {
                     solar_optimal_roll_deg(&targets[i], &suns[t], self.panel_normal),
                 ) > self.tolerance_deg
         };
-        if super::gpu::mask_eligible(shape.0, shape.1, super::gpu::TRIG_MIN_PAIRS)
-            && roll.abs() <= 360.0
+        if roll.abs() <= 360.0
             && (0.0..=180.0).contains(&self.tolerance_deg)
             && self.panel_normal.iter().all(|v| v.is_finite())
         {
@@ -278,14 +277,15 @@ impl SolarRollEvaluator {
                     planes[[i, k + 3]] = rc * z[k] - rs * y[k];
                 }
             }
-            if let Some(result) = super::gpu::dispatch_angle_mask(
+            if let Some(result) = super::angular_mask::angle_mask(
                 &planes,
                 shape.1,
                 |t| (suns[t], 0.0, None),
-                super::gpu::Angle::RollWedge {
+                super::angular_mask::Angle::RollWedge {
                     wide: self.tolerance_deg > 90.0,
                 },
                 Some(&exact),
+                super::gpu::TRIG_MIN_PAIRS,
             )? {
                 return Ok(result);
             }

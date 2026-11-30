@@ -131,27 +131,12 @@ impl MoonProximityEvaluator {
         moon: &Array2<f64>,
         observer: &Array2<f64>,
     ) -> PyResult<Array2<bool>> {
-        let n_targets = target_vectors.nrows();
         let n_times = moon.nrows();
-        if let Some(mask) = super::gpu::try_mask(target_vectors, n_times, |t| {
+        super::angular_mask::direction_mask(target_vectors, n_times, |t| {
             let (unit, dist) = moon_direction(moon, observer, t);
             let (min, max) = self.cos_thresholds(self.limb_offset_deg(dist));
             (unit, min, max)
-        })? {
-            return Ok(mask);
-        }
-        let mut result = Array2::from_elem((n_targets, n_times), false);
-        for t in 0..n_times {
-            let (unit, dist) = moon_direction(moon, observer, t);
-            let thresholds = self.cos_thresholds(self.limb_offset_deg(dist));
-            for i in 0..n_targets {
-                let cos_angle = target_vectors[[i, 0]] * unit[0]
-                    + target_vectors[[i, 1]] * unit[1]
-                    + target_vectors[[i, 2]] * unit[2];
-                result[[i, t]] = Self::is_violated(cos_angle, thresholds);
-            }
-        }
-        Ok(result)
+        })
     }
 }
 

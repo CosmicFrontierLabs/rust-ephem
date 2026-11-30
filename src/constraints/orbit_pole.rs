@@ -75,7 +75,7 @@ impl OrbitPoleEvaluator {
                 (pole, min.to_radians().cos(), max)
             })
             .collect();
-        super::gpu::angular_grid(targets, &epochs, super::gpu::Angle::NearestPole)
+        super::angular_mask::angular_grid(targets, &epochs, super::angular_mask::Angle::NearestPole)
     }
 
     fn format_name(&self) -> String {

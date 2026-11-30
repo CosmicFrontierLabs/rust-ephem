@@ -4,8 +4,10 @@ use super::gpu;
 use crate::utils::celestial::{
     airmass_directions, calculate_airmass_batch_fast, calculate_airmass_kasten,
 };
+use crate::utils::parallel::should_parallelize;
 use ndarray::Array2;
 use pyo3::PyResult;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -45,6 +47,15 @@ impl AirmassEvaluator {
         }
     }
 }
+
+/// Half-width in sin(altitude) of the band around each limit that takes the
+/// exact airmass. The dot product and the airmass formula agree to about
+/// 1e-15 there, so the band leaves a wide allowance for rounding.
+const SCREEN_MARGIN: f64 = 1e-9;
+
+/// The screening loop costs about a nanosecond per pair. Below this size a
+/// single thread finishes before the pool can share the rows.
+const PARALLEL_MIN_PAIRS: usize = 1_048_576;
 
 /// Bisect for the sin(altitude) where Kasten airmass reaches `airmass` (limit >= 1).
 fn sin_altitude_limit(airmass: f64) -> f64 {
@@ -143,21 +154,31 @@ impl ConstraintEvaluator for AirmassEvaluator {
             |idx| idx.len(),
         );
         let valid_limit = |v: f64| v.is_finite() && v >= 1.0;
-        if gpu::mask_eligible(target_ras.len(), n_times, gpu::TRIG_MIN_PAIRS)
-            && valid_limit(self.max_airmass)
-            && self.min_airmass.is_none_or(valid_limit)
+        let exact = || {
+            calculate_airmass_batch_fast(target_ras, target_decs, ephemeris, time_indices).mapv(
+                |value| value > self.max_airmass || self.min_airmass.is_some_and(|min| value < min),
+            )
+        };
+        // Screening compares sin(altitude) with limits derived once from the
+        // airmass bounds. It needs bounds that Kasten airmass can reach.
+        if n_times == 0
+            || !valid_limit(self.max_airmass)
+            || !self.min_airmass.is_none_or(valid_limit)
             // For unwrapped longitudes, lon - RA can lose precision before
-            // the CPU's cosine. Preserve that behavior for those inputs.
-            && target_ras.iter().all(|ra| ra.abs() <= 360.0)
+            // the exact cosine. Preserve that behavior for those inputs.
+            || !target_ras.iter().all(|ra| ra.abs() <= 360.0)
         {
-            let (targets, observers) =
-                airmass_directions(target_ras, target_decs, ephemeris, time_indices);
-            let violated = |i: usize, t: usize| {
-                let value = targets[i].airmass(observers[t]);
-                value > self.max_airmass || self.min_airmass.is_some_and(|min| value < min)
-            };
-            let upper = self.min_airmass.map_or(f64::INFINITY, sin_altitude_limit);
-            let lower = sin_altitude_limit(self.max_airmass);
+            return Ok(exact());
+        }
+        let (targets, observers) =
+            airmass_directions(target_ras, target_decs, ephemeris, time_indices);
+        let violated = |i: usize, t: usize| {
+            let value = targets[i].airmass(observers[t]);
+            value > self.max_airmass || self.min_airmass.is_some_and(|min| value < min)
+        };
+        let upper = self.min_airmass.map_or(f64::INFINITY, sin_altitude_limit);
+        let lower = sin_altitude_limit(self.max_airmass);
+        if gpu::mask_eligible(targets.len(), n_times, gpu::TRIG_MIN_PAIRS) {
             let mut vectors = Array2::zeros((targets.len(), 3));
             for (mut row, target) in vectors.rows_mut().into_iter().zip(&targets) {
                 for (component, value) in row.iter_mut().zip(target.unit()) {
@@ -168,17 +189,33 @@ impl ConstraintEvaluator for AirmassEvaluator {
                 &vectors,
                 observers.len(),
                 |t| (observers[t].unit(), upper, Some(lower)),
-                gpu::Angle::Direction,
+                super::angular_mask::Angle::Direction,
                 Some(&violated),
             )? {
                 return Ok(mask);
             }
         }
-        Ok(
-            calculate_airmass_batch_fast(target_ras, target_decs, ephemeris, time_indices).mapv(
-                |value| value > self.max_airmass || self.min_airmass.is_some_and(|min| value < min),
-            ),
-        )
+        let zeniths: Vec<[f64; 3]> = observers.iter().map(|o| o.unit()).collect();
+        let screen = |(i, row): (usize, &mut [bool])| {
+            let [x, y, z] = targets[i].unit();
+            for (t, (cell, zenith)) in row.iter_mut().zip(&zeniths).enumerate() {
+                let sin_alt = x * zenith[0] + y * zenith[1] + z * zenith[2];
+                let clear = |limit: f64| (sin_alt - limit).abs() > SCREEN_MARGIN;
+                // A NaN direction fails both tests and takes the exact path.
+                *cell = if clear(lower) && clear(upper) {
+                    sin_alt < lower || sin_alt > upper
+                } else {
+                    violated(i, t)
+                };
+            }
+        };
+        let mut mask = vec![false; targets.len() * n_times];
+        if should_parallelize(mask.len(), PARALLEL_MIN_PAIRS) {
+            mask.par_chunks_mut(n_times).enumerate().for_each(screen);
+        } else {
+            mask.chunks_mut(n_times).enumerate().for_each(screen);
+        }
+        Ok(Array2::from_shape_vec((targets.len(), n_times), mask).expect("mask shape"))
     }
 
     fn compute_named_values(

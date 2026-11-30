@@ -57,7 +57,6 @@ impl SunProximityEvaluator {
         let (times_filtered, sun_filtered, obs_filtered) =
             extract_standard_ephemeris_data!(ephemeris, time_indices);
 
-        let n_targets = target_unit_vectors.nrows();
         let n_times = times_filtered.len();
 
         let min_cos_threshold = self.min_angle_deg.to_radians().cos();
@@ -78,26 +77,10 @@ impl SunProximityEvaluator {
         }
 
         let direction = |t| geometric_sun_direction(&sun_filtered, &obs_filtered, t);
-        if let Some(mask) = super::gpu::try_mask(target_unit_vectors, n_times, |t| {
+        // Too close above the minimum-angle cosine, too far below the maximum.
+        super::angular_mask::direction_mask(target_unit_vectors, n_times, |t| {
             (direction(t), min_cos_threshold, max_cos_threshold)
-        })? {
-            return Ok(mask);
-        }
-        let mut result = Array2::from_elem((n_targets, n_times), false);
-        for t in 0..n_times {
-            let sun_unit = direction(t);
-            for target_idx in 0..n_targets {
-                let cos_angle = target_unit_vectors[[target_idx, 0]] * sun_unit[0]
-                    + target_unit_vectors[[target_idx, 1]] * sun_unit[1]
-                    + target_unit_vectors[[target_idx, 2]] * sun_unit[2];
-
-                let too_close = cos_angle > min_cos_threshold;
-                let too_far = max_cos_threshold.is_some_and(|max_thresh| cos_angle < max_thresh);
-                result[[target_idx, t]] = too_close || too_far;
-            }
-        }
-
-        Ok(result)
+        })
     }
 
     #[allow(dead_code)]

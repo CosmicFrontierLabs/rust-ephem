@@ -62,7 +62,7 @@ impl AltAzEvaluator {
             || polygon::polygon_violation(self.polygon.as_ref(), altitude, azimuth)
     }
 
-    fn gpu_mask(
+    fn screened_mask(
         &self,
         ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
         ras: &[f64],
@@ -76,8 +76,7 @@ impl AltAzEvaluator {
             astro::atoiq,
             vm::{s2c, trxp},
         };
-        if !gpu::mask_eligible(ras.len(), n_times, gpu::TRIG_MIN_PAIRS)
-            || ras.len() != decs.len()
+        if ras.len() != decs.len()
             || [self.min_altitude, self.max_altitude]
                 .into_iter()
                 .flatten()
@@ -108,7 +107,7 @@ impl AltAzEvaluator {
             self.outside(alt, az)
         };
         let plane = |az: f64, zd: f64, upper: f64, lower: Option<f64>| {
-            gpu::dispatch_angle_mask(
+            super::angular_mask::angle_mask(
                 &targets,
                 n_times,
                 |t| {
@@ -119,8 +118,9 @@ impl AltAzEvaluator {
                     trxp(&astrom[t].bpn, &s2c(ri, di), &mut v);
                     (v, upper, lower)
                 },
-                gpu::Angle::Apparent,
+                super::angular_mask::Angle::Apparent,
                 Some(&exact),
+                gpu::TRIG_MIN_PAIRS,
             )
         };
         // A polygon must lie inside its altitude/azimuth bounding box.
@@ -179,7 +179,7 @@ impl AltAzEvaluator {
             result |= &az;
         }
         if self.polygon.is_some() {
-            gpu::refine_polygon_mask(&mut result, false, exact);
+            super::angular_mask::refine_polygon_mask(&mut result, false, exact);
         }
         Ok(Some(result))
     }
@@ -317,7 +317,7 @@ impl ConstraintEvaluator for AltAzEvaluator {
         let n_times =
             time_indices.map_or_else(|| ephemeris.get_times().map(|t| t.len()), |i| Ok(i.len()))?;
         if let Some(mask) =
-            self.gpu_mask(ephemeris, target_ras, target_decs, time_indices, n_times)?
+            self.screened_mask(ephemeris, target_ras, target_decs, time_indices, n_times)?
         {
             return Ok(mask);
         }
