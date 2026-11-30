@@ -189,7 +189,7 @@ impl ConstraintEvaluator for AirmassEvaluator {
                 &vectors,
                 observers.len(),
                 |t| (observers[t].unit(), upper, Some(lower)),
-                gpu::Angle::Direction,
+                super::angular_mask::Angle::Direction,
                 Some(&violated),
             )? {
                 return Ok(mask);

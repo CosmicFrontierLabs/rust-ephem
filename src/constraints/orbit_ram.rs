@@ -59,7 +59,7 @@ impl OrbitRamEvaluator {
                 (crate::utils::vector_math::normalize_vector(&v), min, max)
             })
             .collect();
-        super::gpu::angular_grid(targets, &epochs, super::gpu::Angle::Direction)
+        super::angular_mask::angular_grid(targets, &epochs, super::angular_mask::Angle::Direction)
     }
 
     fn format_name(&self) -> String {

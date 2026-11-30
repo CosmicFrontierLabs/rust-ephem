@@ -72,7 +72,6 @@ impl EarthLimbEvaluator {
             ));
         }
 
-        let n_targets = target_unit_vectors.nrows();
         let n_times = times_filtered.len();
 
         // Pre-compute cosine thresholds and center unit vectors for each time point.
@@ -102,31 +101,9 @@ impl EarthLimbEvaluator {
             );
         }
 
-        if let Some(mask) = super::gpu::try_mask(target_unit_vectors, n_times, |t| {
+        super::angular_mask::direction_mask(target_unit_vectors, n_times, |t| {
             (center_units[t], cos_thresholds[t], cos_max_thresholds[t])
-        })? {
-            return Ok(mask);
-        }
-        let mut result = Array2::from_elem((n_targets, n_times), false);
-        for i in 0..n_targets {
-            let target_vec = [
-                target_unit_vectors[[i, 0]],
-                target_unit_vectors[[i, 1]],
-                target_unit_vectors[[i, 2]],
-            ];
-
-            for t in 0..n_times {
-                let cos_angle = dot_product(&target_vec, &center_units[t]);
-                let is_violated = if let Some(cos_max) = cos_max_thresholds[t] {
-                    cos_angle > cos_thresholds[t] || cos_angle < cos_max
-                } else {
-                    cos_angle > cos_thresholds[t]
-                };
-                result[[i, t]] = is_violated;
-            }
-        }
-
-        Ok(result)
+        })
     }
 
     /// Angle (degrees) from the Earth's centre to its limb as seen from an

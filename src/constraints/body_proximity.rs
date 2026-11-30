@@ -240,7 +240,7 @@ impl BodyProximityEvaluator {
                 None => ([0.0; 3], 1.0, None),
             })
             .collect();
-        super::gpu::angular_grid(targets, &epochs, super::gpu::Angle::Direction)
+        super::angular_mask::angular_grid(targets, &epochs, super::angular_mask::Angle::Direction)
     }
 
     fn polygon_mask(
@@ -293,10 +293,10 @@ impl BodyProximityEvaluator {
                 &vectors,
                 shape.1,
                 |t| (directions[t].map_or([0.0; 3], unit), bound, None),
-                super::gpu::Angle::Direction,
+                super::angular_mask::Angle::Direction,
                 None,
             )? {
-                super::gpu::refine_polygon_mask(&mut mask, true, inside);
+                super::angular_mask::refine_polygon_mask(&mut mask, true, inside);
                 return Ok(mask);
             }
         }

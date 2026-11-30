@@ -561,23 +561,22 @@ impl ConstraintEvaluator for MoonPhaseEvaluator {
                 violates(dot)
             }
         };
-        if super::gpu::mask_eligible(n_targets, n_times, super::gpu::ANGULAR_MIN_PAIRS) {
-            if let Some(mask) = super::gpu::dispatch_angle_mask(
-                &target_vectors,
-                n_times,
-                |t| match forced[t] {
-                    Some(v) => ([0.0; 3], if v { -1.0 } else { 1.0 }, None),
-                    None => (
-                        [moon_units[[t, 0]], moon_units[[t, 1]], moon_units[[t, 2]]],
-                        upper,
-                        lower,
-                    ),
-                },
-                super::gpu::Angle::Direction,
-                Some(&refine),
-            )? {
-                return Ok(mask);
-            }
+        if let Some(mask) = super::angular_mask::angle_mask(
+            &target_vectors,
+            n_times,
+            |t| match forced[t] {
+                Some(v) => ([0.0; 3], if v { -1.0 } else { 1.0 }, None),
+                None => (
+                    [moon_units[[t, 0]], moon_units[[t, 1]], moon_units[[t, 2]]],
+                    upper,
+                    lower,
+                ),
+            },
+            super::angular_mask::Angle::Direction,
+            Some(&refine),
+            super::gpu::ANGULAR_MIN_PAIRS,
+        )? {
+            return Ok(mask);
         }
         let cosines = exact_cosines();
         Ok(Array2::from_shape_fn((n_targets, n_times), |(i, t)| {

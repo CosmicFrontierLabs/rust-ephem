@@ -8,6 +8,7 @@
 pub mod core;
 
 // Shared FoV geometry
+mod angular_mask;
 pub mod diagonal;
 pub mod elementwise;
 pub mod fov_polygon;
