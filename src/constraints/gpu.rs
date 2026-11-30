@@ -1,5 +1,5 @@
 //! Optional CubeCL dispatch for angular masks and star catalogue searches.
-use super::angular_mask::{Angle, AngularBounds};
+use super::angular_mask::{Angle, AngularBounds, DirectionBounds};
 use ndarray::Array2;
 use pyo3::{exceptions::PyRuntimeError, PyResult};
 
@@ -51,6 +51,22 @@ pub(super) fn dispatch_angle_mask(
     #[cfg(not(feature = "cubecl"))]
     {
         let _ = (targets, times, row, angle, refine);
+        Err(PyRuntimeError::new_err(GPU_BUILD_REQUIRED))
+    }
+}
+
+/// The AND (`all`) or OR of `rules` in one kernel. `None` when the inputs
+/// are not bounded like unit vectors.
+pub(super) fn dispatch_fused_mask(
+    targets: &Array2<f64>,
+    rules: &[DirectionBounds],
+    all: bool,
+) -> PyResult<Option<Array2<bool>>> {
+    #[cfg(feature = "cubecl")]
+    return batch::fused_mask(targets, rules, all).map_err(PyRuntimeError::new_err);
+    #[cfg(not(feature = "cubecl"))]
+    {
+        let _ = (targets, rules, all);
         Err(PyRuntimeError::new_err(GPU_BUILD_REQUIRED))
     }
 }

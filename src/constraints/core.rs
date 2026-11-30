@@ -1276,6 +1276,17 @@ pub trait ConstraintEvaluator: Send + Sync {
         self.in_constraint_batch(ephemeris, target_ras, target_decs, time_indices)
     }
 
+    /// The per-epoch directions and cosine bounds of this rule, when its
+    /// batch mask on `ephemeris` is exactly that bounds test of each target's
+    /// catalogue unit vector. AND and OR evaluate such children in one pass.
+    fn direction_bounds(
+        &self,
+        _ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
+        _time_indices: Option<&[usize]>,
+    ) -> PyResult<Option<super::angular_mask::DirectionBounds>> {
+        Ok(None)
+    }
+
     /// Sweep `n_roll_samples` roll angles and return targets that are violated at *every* roll
     /// (i.e., no clear roll exists).  Used by `in_constraint_batch(target_rolls=None)`.
     ///

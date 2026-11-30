@@ -172,6 +172,72 @@ fn angular_mask(
     output[word * 2 + 1] = uncertain;
 }
 
+/// The AND (`all`) or OR of `rules` direction tests per cell. Each epoch
+/// record is a direction, an upper and a lower cosine bound, and 1.0 when the
+/// rule compares the absolute cosine. A rule's records follow the previous
+/// rule's. A cell near any rule's bound is marked uncertain.
+#[cube(launch)]
+fn fused_mask(
+    targets: &[f32],
+    epochs: &[f32],
+    output: &mut [u32],
+    #[comptime] rules: usize,
+    #[comptime] all: bool,
+    #[comptime] targets_first: bool,
+) {
+    let unit = ABSOLUTE_POS;
+    if unit >= output.len() / 2 {
+        terminate!();
+    }
+    let count = comptime!(rules);
+    let times = epochs.len() / (6 * count);
+    let words = times.div_ceil(32);
+    let (target, epoch_word) = if targets_first {
+        let rows = targets.len() / 3;
+        (unit % rows, unit / rows)
+    } else {
+        (unit / words, unit % words)
+    };
+    let word = target * words + epoch_word;
+    let i = target * 3;
+    let first = epoch_word * 32;
+    let mut flags = 0u32;
+    let mut uncertain = 0u32;
+    for lane in 0..usize::min(32, times - first) {
+        let mut violated = 0usize;
+        let mut near = 0usize;
+        for rule in 0..count {
+            let t = (rule * times + first + lane) * 6;
+            let dot = targets[i] * epochs[t]
+                + targets[i + 1] * epochs[t + 1]
+                + targets[i + 2] * epochs[t + 2];
+            // The flag is 0 or 1, so this is the cosine or its exact absolute value.
+            let cosine = dot + epochs[t + 5] * (f32::abs(dot) - dot);
+            let upper = epochs[t + 3];
+            let lower = epochs[t + 4];
+            if cosine > upper || cosine < lower {
+                violated += 1;
+            }
+            if f32::abs(cosine - upper) <= 2e-6_f32 || f32::abs(cosine - lower) <= 2e-6_f32 {
+                near += 1;
+            }
+        }
+        let bit = 1u32 << (lane as u32);
+        if all {
+            if violated == count {
+                flags |= bit;
+            }
+        } else if violated > 0 {
+            flags |= bit;
+        }
+        if near > 0 {
+            uncertain |= bit;
+        }
+    }
+    output[word * 2] = flags;
+    output[word * 2 + 1] = uncertain;
+}
+
 #[cube(launch)]
 fn catalogue(cones: &[f32], stars: &[f32], output: &mut [u32], #[comptime] nearest: bool) {
     let target = CUBE_POS;
@@ -237,6 +303,7 @@ fn catalogue(cones: &[f32], stars: &[f32], output: &mut [u32], #[comptime] neare
 #[derive(Clone, Copy)]
 pub(super) enum Kernel {
     Mask(Angle),
+    Fused { rules: usize, all: bool },
     Catalogue { nearest: bool },
 }
 
@@ -283,7 +350,7 @@ pub(super) fn launch(
     };
     let width = workgroup_width(client);
     let groups = match kernel {
-        Kernel::Mask(_) => records.div_ceil(width as usize),
+        Kernel::Mask(_) | Kernel::Fused { .. } => records.div_ceil(width as usize),
         Kernel::Catalogue { .. } => records,
     };
     let groups = CubeCount::Static(groups as u32, 1, 1);
@@ -304,6 +371,17 @@ pub(super) fn launch(
                 Angle::RollWedge { wide } => Some(wide),
                 _ => None,
             },
+        ),
+        Kernel::Fused { rules, all } => fused_mask::launch(
+            client,
+            groups,
+            dim,
+            a,
+            b,
+            arg(&output),
+            rules,
+            all,
+            targets_first(client),
         ),
         Kernel::Catalogue { nearest } => {
             catalogue::launch(client, groups, dim, a, b, arg(&output), nearest)

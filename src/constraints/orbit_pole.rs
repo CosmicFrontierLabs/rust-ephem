@@ -51,6 +51,16 @@ impl OrbitPoleEvaluator {
                 "target_unit_vectors must have shape (N, 3)",
             ));
         }
+        let epochs = self.pole_bounds(ephemeris, indices)?;
+        super::angular_mask::angular_grid(targets, &epochs, super::angular_mask::Angle::NearestPole)
+    }
+
+    /// The orbit pole and cosine bounds at each selected epoch.
+    fn pole_bounds(
+        &self,
+        ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
+        indices: Option<&[usize]>,
+    ) -> PyResult<Vec<super::angular_mask::AngularBounds>> {
         let (times,) = extract_time_data!(ephemeris, indices);
         let states = ephemeris.data().gcrs.as_ref().ok_or_else(|| {
             pyo3::exceptions::PyValueError::new_err("GCRS data not available in ephemeris")
@@ -75,7 +85,7 @@ impl OrbitPoleEvaluator {
                 (pole, min.to_radians().cos(), max)
             })
             .collect();
-        super::angular_mask::angular_grid(targets, &epochs, super::angular_mask::Angle::NearestPole)
+        Ok(epochs)
     }
 
     fn format_name(&self) -> String {
@@ -289,6 +299,17 @@ impl ConstraintEvaluator for OrbitPoleEvaluator {
         }
         let targets = radec_to_unit_vectors_batch(target_ras, target_decs);
         self.mask_vectors(ephemeris, &targets, time_indices)
+    }
+
+    fn direction_bounds(
+        &self,
+        ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
+        time_indices: Option<&[usize]>,
+    ) -> PyResult<Option<super::angular_mask::DirectionBounds>> {
+        Ok(Some(super::angular_mask::DirectionBounds {
+            epochs: self.pole_bounds(ephemeris, time_indices)?,
+            angle: super::angular_mask::Angle::NearestPole,
+        }))
     }
 
     fn in_constraint_batch_unit_vectors(

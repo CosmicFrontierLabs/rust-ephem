@@ -281,6 +281,28 @@ impl ConstraintEvaluator for MoonProximityEvaluator {
         true
     }
 
+    fn direction_bounds(
+        &self,
+        ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
+        time_indices: Option<&[usize]>,
+    ) -> PyResult<Option<super::angular_mask::DirectionBounds>> {
+        if ephemeris.target_corrections().is_some() {
+            return Ok(None);
+        }
+        let (_times, moon, observer) =
+            extract_body_ephemeris_data!(ephemeris, time_indices, get_moon_positions_at_indices);
+        Ok(Some(super::angular_mask::DirectionBounds {
+            epochs: (0..moon.nrows())
+                .map(|t| {
+                    let (unit, dist) = moon_direction(&moon, &observer, t);
+                    let (min, max) = self.cos_thresholds(self.limb_offset_deg(dist));
+                    (unit, min, max)
+                })
+                .collect(),
+            angle: super::angular_mask::Angle::Direction,
+        }))
+    }
+
     fn in_constraint_batch_unit_vectors(
         &self,
         ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,

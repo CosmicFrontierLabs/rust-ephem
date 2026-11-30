@@ -60,6 +60,38 @@ def test_cubecl_masks_match_cpu(
 
 
 @requires_gpu
+def test_cubecl_fused_combinations_match_cpu(
+    ground_ephemeris: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = os.environ["RUST_EPHEM_GPU"]
+    # Cross the dispatch threshold so the combination runs as one kernel.
+    indices = list(range(7, -1, -1)) * 128
+    ra = np.linspace(0, 360, 4096, endpoint=False).tolist()
+    dec = np.linspace(-90, 90, 4096).tolist()
+    sun = re.SunConstraint(min_angle=40, max_angle=140)
+    moon = re.MoonLimbConstraint(min_angle=30, max_angle=150)
+    earth = re.EarthLimbConstraint(min_angle=10, max_angle=75)
+    pole = re.OrbitPoleConstraint(min_angle=30)
+    body = re.BodyConstraint(body="Moon", min_angle=35, max_angle=110)
+    # Wide exclusion zones overlap, so their AND has both outcomes.
+    far_sun = re.SunConstraint(min_angle=120)
+    far_moon = re.MoonConstraint(min_angle=120)
+    far_pole = re.OrbitPoleConstraint(min_angle=60)
+    for rule in [
+        sun | moon | earth,
+        far_sun & far_moon & far_pole,
+        sun | pole | body | earth | moon,
+        (far_sun & far_pole) | (moon & body),
+    ]:
+        monkeypatch.delenv("RUST_EPHEM_GPU")
+        expected = rule.in_constraint_batch(ground_ephemeris, ra, dec, indices=indices)
+        monkeypatch.setenv("RUST_EPHEM_GPU", backend)
+        actual = rule.in_constraint_batch(ground_ephemeris, ra, dec, indices=indices)
+        assert expected.any() and not expected.all()
+        np.testing.assert_array_equal(actual, expected)
+
+
+@requires_gpu
 def test_bright_star_catalogue_tiles(
     ground_ephemeris: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
