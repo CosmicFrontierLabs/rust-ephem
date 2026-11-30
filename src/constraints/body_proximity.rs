@@ -2,8 +2,10 @@ use super::core::EvaluationRoll;
 /// Generic solar system body proximity constraint implementation
 use super::core::{track_violations, ConstraintConfig, ConstraintEvaluator, ConstraintResult};
 use crate::constraints::fov_polygon;
+use crate::utils::parallel::should_parallelize;
 use chrono::{DateTime, Utc};
 use ndarray::Array2;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
@@ -12,6 +14,11 @@ use std::sync::{Arc, Mutex};
 /// intermediate time grid, observer, or precomputed Sun/Moon positions match.
 #[derive(Clone, PartialEq, Eq)]
 struct EphemerisFingerprint(u64);
+
+/// Smallest target/time grid whose polygon screen is shared across threads.
+/// The disk test costs about a nanosecond per pair, and each surviving
+/// candidate costs roughly ten times that.
+const POLYGON_PARALLEL_MIN_PAIRS: usize = 262_144;
 
 /// Configuration for generic solar system body proximity constraint
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -259,24 +266,29 @@ impl BodyProximityEvaluator {
                 )
             })
         };
-        if super::gpu::mask_eligible(shape.0, shape.1, super::gpu::TRIG_MIN_PAIRS)
-            && targets
+        // The disk screen compares unit vectors. It needs wrapped target
+        // coordinates and vertices within the tangent plane's useful range.
+        if shape.1 == 0
+            || !targets
                 .iter()
                 .all(|&(ra, dec)| ra.abs() <= std::f64::consts::TAU && dec.is_finite())
-            && vertices.iter().flatten().all(|v| v.abs() <= 360.0)
+            || !vertices.iter().flatten().all(|v| v.abs() <= 360.0)
         {
-            // Gnomonic radius is tan(separation). A disk enclosing every
-            // vertex also encloses every polygon edge at every roll.
-            let radius = vertices
-                .iter()
-                .map(|v| v[0].hypot(v[1]))
-                .fold(0.0, f64::max)
-                .to_radians();
-            let bound = 1.0 / 1.0_f64.hypot(radius) - 1e-12;
-            let unit =
-                |(ra, dec): (f64, f64)| [dec.cos() * ra.cos(), dec.cos() * ra.sin(), dec.sin()];
-            let vectors: Vec<_> = targets.iter().copied().map(unit).collect();
-            let vectors = Array2::from_shape_vec((shape.0, 3), vectors.into_flattened()).unwrap();
+            return Ok(Array2::from_shape_fn(shape, |(i, t)| inside(i, t)));
+        }
+        // Gnomonic radius is tan(separation). A disk enclosing every
+        // vertex also encloses every polygon edge at every roll.
+        let radius = vertices
+            .iter()
+            .map(|v| v[0].hypot(v[1]))
+            .fold(0.0, f64::max)
+            .to_radians();
+        let bound = 1.0 / 1.0_f64.hypot(radius) - 1e-12;
+        let unit = |(ra, dec): (f64, f64)| [dec.cos() * ra.cos(), dec.cos() * ra.sin(), dec.sin()];
+        let vectors: Vec<_> = targets.iter().copied().map(unit).collect();
+        if super::gpu::mask_eligible(shape.0, shape.1, super::gpu::TRIG_MIN_PAIRS) {
+            let vectors =
+                Array2::from_shape_vec((shape.0, 3), vectors.as_flattened().to_vec()).unwrap();
             if let Some(mut mask) = super::gpu::dispatch_angle_mask(
                 &vectors,
                 shape.1,
@@ -288,7 +300,28 @@ impl BodyProximityEvaluator {
                 return Ok(mask);
             }
         }
-        Ok(Array2::from_shape_fn(shape, |(i, t)| inside(i, t)))
+        // A missing body direction has a zero vector, which the disk excludes.
+        let bodies: Vec<_> = directions
+            .iter()
+            .map(|d| d.map_or([0.0; 3], unit))
+            .collect();
+        let screen = |(i, row): (usize, &mut [bool])| {
+            let [x, y, z] = vectors[i];
+            for (t, (cell, body)) in row.iter_mut().zip(&bodies).enumerate() {
+                let cos_separation = x * body[0] + y * body[1] + z * body[2];
+                // Only a point inside the disk can be inside the polygon. A
+                // NaN direction takes the exact test as well.
+                let candidate = cos_separation >= bound || cos_separation.is_nan();
+                *cell = candidate && inside(i, t);
+            }
+        };
+        let mut mask = vec![false; shape.0 * shape.1];
+        if should_parallelize(mask.len(), POLYGON_PARALLEL_MIN_PAIRS) {
+            mask.par_chunks_mut(shape.1).enumerate().for_each(screen);
+        } else {
+            mask.chunks_mut(shape.1).enumerate().for_each(screen);
+        }
+        Ok(Array2::from_shape_vec(shape, mask).expect("mask shape"))
     }
 
     /// Compute the body's RA/Dec (radians) from its GCRS position relative to the observer.
