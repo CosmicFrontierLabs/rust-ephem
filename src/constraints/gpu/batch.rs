@@ -1,5 +1,5 @@
 //! Host-side tiling, packed mask decoding, and f64 refinement for GPU kernels.
-use super::{cube, cube::Kernel, Angle, AngularBounds, DirectionBounds};
+use super::{cube, cube::Kernel, Angle, AngularBounds, DirectionBounds, StrayTable};
 use cubecl::server::Handle;
 use ndarray::{s, Array2, ArrayViewMut2, Axis};
 use rayon::prelude::*;
@@ -271,6 +271,72 @@ pub(super) fn fused_mask(
         all,
     };
     run_tiles(targets, times, kernel, &geometry, &exact).map(Some)
+}
+
+/// Sums of weight x PST over the Earth samples of two quadrature levels for
+/// each boresight of `cells` (ten values each: frame, then epoch slot).
+/// `samples` holds `first + second` directions and weights per epoch slot.
+pub(super) fn stray_sums(
+    table: &StrayTable<'_>,
+    first: usize,
+    second: usize,
+    samples: &[f32],
+    cells: &[f32],
+) -> Result<Vec<[f64; 2]>, String> {
+    let client = cube::client()?;
+    // Scale the table to a peak of one so single precision keeps the terms
+    // that matter, whatever the table's absolute level.
+    let peak = table
+        .ln_pst
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
+    let records: Vec<f32> = table
+        .off_axis
+        .iter()
+        .chain(table.azimuth)
+        .copied()
+        .chain(table.ln_pst.iter().map(|ln| ln - peak))
+        .chain([table.floor / peak.exp()])
+        .map(|v| v as f32)
+        .collect();
+    let shape = cube::StrayShape {
+        rows: table.off_axis.len(),
+        columns: table.azimuth.len(),
+        symmetric: table.symmetric,
+        first,
+        second,
+    };
+    let table = cube::storage(&client, &records);
+    let samples = cube::storage(&client, samples);
+    // A dispatch of this size finishes well inside a display frame's budget
+    // on current hardware, and keeps one kernel queued behind another.
+    let per_dispatch = cube::stray_cell_capacity(&client).min(65_536);
+    let scale = peak.exp();
+    let mut sums = Vec::with_capacity(cells.len() / 10);
+    let mut finish = |output: Handle| -> Result<(), String> {
+        let data = cube::read(&client, output)?;
+        let pairs: &[[f32; 2]] = bytemuck::cast_slice(&data);
+        sums.extend(
+            pairs
+                .iter()
+                .map(|&[a, b]| [a as f64 * scale, b as f64 * scale]),
+        );
+        Ok(())
+    };
+    let mut launched: Option<Handle> = None;
+    for chunk in cells.chunks(per_dispatch * 10) {
+        let buffer = cube::storage(&client, chunk);
+        let output =
+            cube::launch_stray_sums(&client, &buffer, &samples, &table, chunk.len() / 10, shape)?;
+        if let Some(previous) = launched.replace(output) {
+            finish(previous)?;
+        }
+    }
+    if let Some(last) = launched {
+        finish(last)?;
+    }
+    Ok(sums)
 }
 
 /// Full geometric separations need a double-precision inverse cosine.

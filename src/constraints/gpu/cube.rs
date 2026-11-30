@@ -300,6 +300,158 @@ fn catalogue(cones: &[f32], stars: &[f32], output: &mut [u32], #[comptime] neare
     }
 }
 
+/// Sums of weight x PST over the Earth samples of two quadrature levels, for
+/// each boresight.
+///
+/// `cells` holds ten values per boresight: the telescope frame (boresight,
+/// azimuth-90 axis, azimuth-zero axis) and the slot of its epoch. `samples`
+/// holds, per epoch slot, `first + second` samples of a direction and a
+/// weight: the first level, then the second. `table` holds the off-axis
+/// angles, the azimuths, the natural log of the PST row by row, and the PST
+/// beyond the last row. The two sums of each boresight go to `output`.
+#[cube(launch)]
+#[allow(clippy::needless_range_loop)]
+fn stray_sums(
+    cells: &[f32],
+    samples: &[f32],
+    table: &[f32],
+    output: &mut [f32],
+    #[comptime] rows: usize,
+    #[comptime] columns: usize,
+    #[comptime] symmetric: bool,
+    #[comptime] first: usize,
+    #[comptime] second: usize,
+) {
+    let cell = ABSOLUTE_POS;
+    if cell >= output.len() / 2 {
+        terminate!();
+    }
+    let c = cell * 10;
+    let slot = cells[c + 9] as usize;
+    let per_slot = comptime!((first + second) * 4);
+    let base = slot * per_slot;
+    let total = comptime!(first + second);
+    let first_count = comptime!(first);
+    let n_rows = comptime!(rows);
+    let n_columns = comptime!(columns);
+    let azimuth_at = comptime!(rows);
+    let ln_at = comptime!(rows + columns);
+    let floor_at = comptime!(rows + columns + rows * columns);
+    let first_polar = table[0];
+    let last_polar = table[n_rows - 1];
+    let first_azimuth = table[azimuth_at];
+    let last_azimuth = table[azimuth_at + n_columns - 1];
+    let floor = table[floor_at];
+    let degrees = 57.295_78_f32;
+    let mut sum_first = 0.0_f32;
+    let mut sum_second = 0.0_f32;
+    for k in 0..total {
+        let s = base + k * 4;
+        let along =
+            samples[s] * cells[c] + samples[s + 1] * cells[c + 1] + samples[s + 2] * cells[c + 2];
+        let x = samples[s] * cells[c + 3]
+            + samples[s + 1] * cells[c + 4]
+            + samples[s + 2] * cells[c + 5];
+        let y = samples[s] * cells[c + 6]
+            + samples[s + 1] * cells[c + 7]
+            + samples[s + 2] * cells[c + 8];
+        // The arctangent keeps its precision near the boresight, where the
+        // table is steepest and an arccosine of a rounded cosine is poor.
+        let polar = f32::atan2(f32::sqrt(x * x + y * y), along) * degrees;
+        let mut pst = floor;
+        if polar <= last_polar {
+            let polar = f32::max(polar, first_polar);
+            let angle = f32::atan2(x, y) * degrees;
+            let turned = angle - first_azimuth;
+            let azimuth = if symmetric {
+                f32::min(f32::max(f32::abs(angle), first_azimuth), last_azimuth)
+            } else {
+                first_azimuth + turned - 360.0 * f32::floor(turned / 360.0)
+            };
+            // The last knot at or below the value, short of the final one.
+            let mut i = 0usize;
+            for knot in 1..n_rows - 1 {
+                if table[knot] <= polar {
+                    i = knot;
+                }
+            }
+            let mut j = 0usize;
+            for knot in 1..n_columns - 1 {
+                if table[azimuth_at + knot] <= azimuth {
+                    j = knot;
+                }
+            }
+            let u = (polar - table[i]) / (table[i + 1] - table[i]);
+            let v = (azimuth - table[azimuth_at + j])
+                / (table[azimuth_at + j + 1] - table[azimuth_at + j]);
+            let at = ln_at + i * n_columns + j;
+            let low = (1.0 - v) * table[at] + v * table[at + 1];
+            let high = (1.0 - v) * table[at + n_columns] + v * table[at + n_columns + 1];
+            pst = f32::exp((1.0 - u) * low + u * high);
+        }
+        let term = samples[s + 3] * pst;
+        if k < first_count {
+            sum_first += term;
+        } else {
+            sum_second += term;
+        }
+    }
+    output[cell * 2] = sum_first;
+    output[cell * 2 + 1] = sum_second;
+}
+
+/// Shape of a PST table and of the Earth samples held per epoch.
+#[derive(Clone, Copy)]
+pub(super) struct StrayShape {
+    pub(super) rows: usize,
+    pub(super) columns: usize,
+    pub(super) symmetric: bool,
+    pub(super) first: usize,
+    pub(super) second: usize,
+}
+
+/// Queue `stray_sums` for the boresights in `cells`. The handle holds two
+/// 32-bit floats per boresight.
+pub(super) fn launch_stray_sums(
+    client: &Client,
+    cells: &Handle,
+    samples: &Handle,
+    table: &Handle,
+    count: usize,
+    shape: StrayShape,
+) -> Result<Handle, String> {
+    let output = client.empty(count * 8);
+    // Every buffer holds contiguous 32-bit floats.
+    let arg = |handle: &Handle| unsafe {
+        BufferArg::from_raw_parts(handle.clone(), handle.size() as usize / 4)
+    };
+    let width = workgroup_width(client);
+    stray_sums::launch(
+        client,
+        CubeCount::Static(count.div_ceil(width as usize) as u32, 1, 1),
+        CubeDim::new_1d(width),
+        arg(cells),
+        arg(samples),
+        arg(table),
+        arg(&output),
+        shape.rows,
+        shape.columns,
+        shape.symmetric,
+        shape.first,
+        shape.second,
+    );
+    client
+        .flush()
+        .map_err(|e| format!("CubeCL dispatch failed: {e}"))?;
+    Ok(output)
+}
+
+/// Most boresights one `stray_sums` dispatch may hold on this device.
+pub(super) fn stray_cell_capacity(client: &Client) -> usize {
+    (workgroup_width(client) as usize)
+        .saturating_mul(client.properties().hardware.max_cube_count.0 as usize)
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Kernel {
     Mask(Angle),

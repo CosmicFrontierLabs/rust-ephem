@@ -92,6 +92,36 @@ def test_cubecl_fused_combinations_match_cpu(
 
 
 @requires_gpu
+def test_cubecl_stray_light_mask_matches_cpu(
+    tle_ephemeris: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = os.environ["RUST_EPHEM_GPU"]
+    off_axis = [0.0, 1.0, 2.0, 4.0, 8.0, 15.0, 30.0, 60.0, 100.0, 140.0]
+    azimuth = [0.0, 45.0, 90.0, 135.0, 180.0]
+    table = re.PointSourceTransmittance(
+        off_axis_deg=off_axis,
+        azimuth_deg=azimuth,
+        log10_pst=[
+            [-2.0 - theta / 12.0 + 0.3 * np.cos(np.radians(phi)) for phi in azimuth]
+            for theta in off_axis
+        ],
+        azimuth_symmetric=True,
+    )
+    # Enough target/time pairs for the Earth's integral to go to the device.
+    rng = np.random.default_rng(3)
+    ra = rng.uniform(0, 360, 2200).tolist()
+    dec = np.degrees(np.arcsin(rng.uniform(-1, 1, 2200))).tolist()
+    for factor in (1e-13, 1e-10):
+        rule = re.StrayLightConstraint(pst=table, conversion_factor=factor)
+        monkeypatch.delenv("RUST_EPHEM_GPU")
+        expected = rule.in_constraint_batch(tle_ephemeris, ra, dec)
+        monkeypatch.setenv("RUST_EPHEM_GPU", backend)
+        actual = rule.in_constraint_batch(tle_ephemeris, ra, dec)
+        assert expected.any() and not expected.all()
+        np.testing.assert_array_equal(actual, expected)
+
+
+@requires_gpu
 def test_bright_star_catalogue_tiles(
     ground_ephemeris: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:

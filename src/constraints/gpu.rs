@@ -71,6 +71,39 @@ pub(super) fn dispatch_fused_mask(
     }
 }
 
+/// A point-source transmittance table as the stray-light kernel reads it:
+/// the natural log of the PST row by row over off-axis angle and azimuth,
+/// and the PST beyond the last row.
+#[cfg_attr(not(feature = "cubecl"), allow(dead_code))]
+pub(super) struct StrayTable<'a> {
+    pub(super) off_axis: &'a [f64],
+    pub(super) azimuth: &'a [f64],
+    pub(super) ln_pst: &'a [f64],
+    pub(super) floor: f64,
+    pub(super) symmetric: bool,
+}
+
+/// Sums of weight x PST over the Earth samples of two quadrature levels, in
+/// single precision, for each boresight of `cells` (ten values each: the
+/// telescope frame, then its epoch slot). `samples` holds `first + second`
+/// directions and weights per epoch slot.
+pub(super) fn dispatch_stray_sums(
+    table: &StrayTable<'_>,
+    first: usize,
+    second: usize,
+    samples: &[f32],
+    cells: &[f32],
+) -> PyResult<Vec<[f64; 2]>> {
+    #[cfg(feature = "cubecl")]
+    return batch::stray_sums(table, first, second, samples, cells)
+        .map_err(PyRuntimeError::new_err);
+    #[cfg(not(feature = "cubecl"))]
+    {
+        let _ = (table, first, second, samples, cells);
+        Err(PyRuntimeError::new_err(GPU_BUILD_REQUIRED))
+    }
+}
+
 pub(super) fn catalogue_hits(
     targets: &Array2<f64>,
     stars: &Catalogue,
