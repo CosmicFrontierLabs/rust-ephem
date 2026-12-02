@@ -3785,7 +3785,7 @@ dependencies = [
 
 [[package]]
 name = "rust_ephem"
-version = "0.19.1"
+version = "0.19.2"
 dependencies = [
  "anise",
  "bytemuck",

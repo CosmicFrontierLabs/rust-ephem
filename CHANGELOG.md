@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.19.2](https://github.com/CosmicFrontierLabs/rust-ephem/compare/v0.19.1...v0.19.2) (2026-12-02)
+
+
+### Performance Improvements
+
+* screen and thread native batch constraint masks ([#239](https://github.com/CosmicFrontierLabs/rust-ephem/issues/239)) ([bf84c02](https://github.com/CosmicFrontierLabs/rust-ephem/commit/bf84c02c698dfb207fe4558f59c09f9c1bb78e79))
+* speed up CubeCL masks and fuse combined constraints ([#240](https://github.com/CosmicFrontierLabs/rust-ephem/issues/240)) ([25c9629](https://github.com/CosmicFrontierLabs/rust-ephem/commit/25c9629f7ca20f90c7c35e78a85a7e20ea111f33))
+
 ## [0.19.1](https://github.com/CosmicFrontierLabs/rust-ephem/compare/v0.19.0...v0.19.1) (2026-11-29)
 
 
