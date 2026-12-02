@@ -51,6 +51,16 @@ impl OrbitPoleEvaluator {
                 "target_unit_vectors must have shape (N, 3)",
             ));
         }
+        let epochs = self.pole_bounds(ephemeris, indices)?;
+        super::angular_mask::angular_grid(targets, &epochs, super::angular_mask::Angle::NearestPole)
+    }
+
+    /// The orbit pole and cosine bounds at each selected epoch.
+    fn pole_bounds(
+        &self,
+        ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
+        indices: Option<&[usize]>,
+    ) -> PyResult<Vec<super::angular_mask::AngularBounds>> {
         let (times,) = extract_time_data!(ephemeris, indices);
         let states = ephemeris.data().gcrs.as_ref().ok_or_else(|| {
             pyo3::exceptions::PyValueError::new_err("GCRS data not available in ephemeris")
@@ -75,7 +85,7 @@ impl OrbitPoleEvaluator {
                 (pole, min.to_radians().cos(), max)
             })
             .collect();
-        super::angular_mask::angular_grid(targets, &epochs, super::angular_mask::Angle::NearestPole)
+        Ok(epochs)
     }
 
     fn format_name(&self) -> String {
@@ -291,6 +301,17 @@ impl ConstraintEvaluator for OrbitPoleEvaluator {
         self.mask_vectors(ephemeris, &targets, time_indices)
     }
 
+    fn direction_bounds(
+        &self,
+        ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
+        time_indices: Option<&[usize]>,
+    ) -> PyResult<Option<super::angular_mask::DirectionBounds>> {
+        Ok(Some(super::angular_mask::DirectionBounds {
+            epochs: self.pole_bounds(ephemeris, time_indices)?,
+            angle: super::angular_mask::Angle::NearestPole,
+        }))
+    }
+
     fn in_constraint_batch_unit_vectors(
         &self,
         ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
@@ -312,7 +333,6 @@ impl ConstraintEvaluator for OrbitPoleEvaluator {
 
         let n_targets = target_ras.len();
         let n_times = times_filtered.len();
-        let mut orbit_pole_angle_deg = Array2::<f64>::zeros((n_targets, n_times));
 
         let target_vectors = radec_to_unit_vectors_batch(target_ras, target_decs);
 
@@ -323,59 +343,38 @@ impl ConstraintEvaluator for OrbitPoleEvaluator {
             return Ok(HashMap::new());
         }
 
-        let mut north_pole_directions = Array2::<f64>::zeros((n_times, 3));
-        let mut south_pole_directions = Array2::<f64>::zeros((n_times, 3));
-        for i in 0..n_times {
-            let source_i = if let Some(indices) = time_indices {
-                indices[i]
-            } else {
-                i
-            };
-            let position = [
-                gcrs_data[[source_i, 0]],
-                gcrs_data[[source_i, 1]],
-                gcrs_data[[source_i, 2]],
-            ];
-            let velocity = [
-                gcrs_data[[source_i, 3]],
-                gcrs_data[[source_i, 4]],
-                gcrs_data[[source_i, 5]],
-            ];
-            let (north_pole, south_pole) = self.calculate_orbital_poles(&position, &velocity);
-            north_pole_directions[[i, 0]] = north_pole[0];
-            north_pole_directions[[i, 1]] = north_pole[1];
-            north_pole_directions[[i, 2]] = north_pole[2];
-            south_pole_directions[[i, 0]] = south_pole[0];
-            south_pole_directions[[i, 1]] = south_pole[1];
-            south_pole_directions[[i, 2]] = south_pole[2];
-        }
-
-        for j in 0..n_targets {
+        let poles: Vec<([f64; 3], [f64; 3])> = (0..n_times)
+            .map(|i| {
+                let source_i = time_indices.map_or(i, |indices| indices[i]);
+                let position = [
+                    gcrs_data[[source_i, 0]],
+                    gcrs_data[[source_i, 1]],
+                    gcrs_data[[source_i, 2]],
+                ];
+                let velocity = [
+                    gcrs_data[[source_i, 3]],
+                    gcrs_data[[source_i, 4]],
+                    gcrs_data[[source_i, 5]],
+                ];
+                self.calculate_orbital_poles(&position, &velocity)
+            })
+            .collect();
+        let orbit_pole_angle_deg = super::core::value_grid(n_targets, n_times, |j, row| {
             let target_vec = [
                 target_vectors[[j, 0]],
                 target_vectors[[j, 1]],
                 target_vectors[[j, 2]],
             ];
-            for i in 0..n_times {
-                let north_pole_vec = [
-                    north_pole_directions[[i, 0]],
-                    north_pole_directions[[i, 1]],
-                    north_pole_directions[[i, 2]],
-                ];
-                let south_pole_vec = [
-                    south_pole_directions[[i, 0]],
-                    south_pole_directions[[i, 1]],
-                    south_pole_directions[[i, 2]],
-                ];
+            for (cell, (north_pole_vec, south_pole_vec)) in row.iter_mut().zip(&poles) {
                 let cos_angle_north =
-                    crate::utils::vector_math::dot_product(&target_vec, &north_pole_vec);
+                    crate::utils::vector_math::dot_product(&target_vec, north_pole_vec);
                 let cos_angle_south =
-                    crate::utils::vector_math::dot_product(&target_vec, &south_pole_vec);
+                    crate::utils::vector_math::dot_product(&target_vec, south_pole_vec);
                 // Nearer pole = larger cosine.
                 let max_cos_angle = cos_angle_north.max(cos_angle_south);
-                orbit_pole_angle_deg[[j, i]] = max_cos_angle.clamp(-1.0, 1.0).acos().to_degrees();
+                *cell = max_cos_angle.clamp(-1.0, 1.0).acos().to_degrees();
             }
-        }
+        });
 
         let mut values = HashMap::new();
         values.insert("orbit_pole_angle_deg".to_string(), orbit_pole_angle_deg);

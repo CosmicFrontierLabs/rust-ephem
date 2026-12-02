@@ -5,6 +5,7 @@ use crate::constraints::core::{
 };
 use crate::constraints::diagonal::{self, DiagonalEvaluation};
 use crate::constraints::roll_sweep::{self, PreparedRollEvaluator, RollCell};
+use crate::utils::parallel::should_parallelize;
 use crate::utils::vector_math::unit_vectors_to_radec_batch;
 use ndarray::Array2;
 use pyo3::PyResult;
@@ -222,6 +223,72 @@ fn mask_children_diagonal(
     Ok(Some(result))
 }
 
+/// The members of one AND or OR.
+type Members<'a> = Vec<&'a dyn ConstraintEvaluator>;
+
+/// Children with a nested AND (`is_and`) or OR replaced by that member's own
+/// children: `(a | b) | c` is the OR of `a`, `b` and `c`.
+fn flatten_operator(
+    children: Vec<&dyn ConstraintEvaluator>,
+    is_and: bool,
+) -> Vec<&dyn ConstraintEvaluator> {
+    let mut flat = Vec::with_capacity(children.len());
+    for child in children {
+        let any = child.as_any();
+        let nested = match is_and {
+            true => any.downcast_ref::<AndEvaluator>().map(|v| &v.constraints),
+            false => any.downcast_ref::<OrEvaluator>().map(|v| &v.constraints),
+        };
+        match nested {
+            Some(members) => flat.extend(flatten_operator(
+                members.iter().map(|member| &**member).collect(),
+                is_and,
+            )),
+            None => flat.push(child),
+        }
+    }
+    flat
+}
+
+/// Evaluate the members that are plain direction tests in one pass over the
+/// grid. Returns the members still to fold in and, when at least two were
+/// fused, their combined mask.
+fn fuse_direction_rules<'a>(
+    children: Vec<&'a dyn ConstraintEvaluator>,
+    ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
+    ras: &[f64],
+    decs: &[f64],
+    time_indices: Option<&[usize]>,
+    n_times: usize,
+    is_and: bool,
+) -> PyResult<(Members<'a>, Option<Array2<bool>>)> {
+    // An apparent view corrects the targets per epoch.
+    if children.len() < 2 || ras.len() != decs.len() || ephemeris.target_corrections().is_some() {
+        return Ok((children, None));
+    }
+    let (mut fused, mut rules, mut rest) = (Vec::new(), Vec::new(), Vec::new());
+    for child in children {
+        let bounds = match child.is_expensive() {
+            true => None,
+            false => child.direction_bounds(ephemeris, time_indices)?,
+        };
+        match bounds {
+            Some(bounds) if bounds.epochs.len() == n_times => {
+                rules.push(bounds);
+                fused.push(child);
+            }
+            _ => rest.push(child),
+        }
+    }
+    if rules.len() < 2 {
+        fused.extend(rest);
+        return Ok((fused, None));
+    }
+    let targets = crate::utils::vector_math::radec_to_unit_vectors_batch(ras, decs);
+    let mask = crate::constraints::angular_mask::fused_direction_mask(&targets, &rules, is_and)?;
+    Ok((rest, Some(mask)))
+}
+
 /// The target x time mask of an AND (`is_and`) or OR of `children`, each
 /// evaluated by `in_constraint_batch` (`roll` is `None`) or
 /// `in_constraint_batch_at_roll`.
@@ -240,7 +307,17 @@ fn combine_child_masks(
     is_and: bool,
 ) -> PyResult<Array2<bool>> {
     let n_times = batch_n_times(ephemeris, time_indices)?;
-    let mut result = Array2::from_elem((ras.len(), n_times), is_and);
+    let children = flatten_operator(children, is_and);
+    let (children, fused) = fuse_direction_rules(
+        children,
+        ephemeris,
+        ras,
+        decs,
+        time_indices,
+        n_times,
+        is_and,
+    )?;
+    let mut result = fused.unwrap_or_else(|| Array2::from_elem((ras.len(), n_times), is_and));
     let whole_grid = |child: &dyn ConstraintEvaluator| match roll {
         None => child.in_constraint_batch(ephemeris, ras, decs, time_indices),
         Some(roll) => child.in_constraint_batch_at_roll(ephemeris, ras, decs, time_indices, roll),
@@ -296,9 +373,13 @@ fn combine_child_masks(
         }
         if !done {
             let mask = whole_grid(child)?;
-            result.zip_mut_with(&mask, |value, &violated| {
-                *value = fold_mask(is_and, *value, violated);
-            });
+            let children = std::slice::from_ref(&mask);
+            // A constant operator per branch keeps each loop free of dispatch.
+            if is_and {
+                fold_into(&mut result, children, |value, violated| value & violated);
+            } else {
+                fold_into(&mut result, children, |value, violated| value | violated);
+            }
         }
     }
     Ok(result)
@@ -563,6 +644,83 @@ fn batch_n_times(
     }
 }
 
+/// Fewest cells whose combination is shared across threads.
+const COMBINE_PARALLEL_MIN_CELLS: usize = 262_144;
+
+/// Cells handed to one task: small enough to stay in cache while each child
+/// is folded in, large enough to keep scheduling cost negligible.
+const COMBINE_CHUNK_CELLS: usize = 65_536;
+
+/// Run `combine(offset, cells)` over consecutive chunks of `cells`, on the
+/// thread pool when the mask is large.
+fn for_each_chunk(cells: &mut [bool], combine: impl Fn(usize, &mut [bool]) + Sync) {
+    use rayon::prelude::*;
+    let task = |(k, chunk): (usize, &mut [bool])| combine(k * COMBINE_CHUNK_CELLS, chunk);
+    if should_parallelize(cells.len(), COMBINE_PARALLEL_MIN_CELLS) {
+        cells
+            .par_chunks_mut(COMBINE_CHUNK_CELLS)
+            .enumerate()
+            .for_each(task);
+    } else {
+        cells
+            .chunks_mut(COMBINE_CHUNK_CELLS)
+            .enumerate()
+            .for_each(task);
+    }
+}
+
+/// Each mask's cells in row order, or `None` if any is not in standard layout.
+fn mask_cells(masks: &[Array2<bool>]) -> Option<Vec<&[bool]>> {
+    masks.iter().map(|mask| mask.as_slice()).collect()
+}
+
+/// Fold each of `masks` into the same-shaped `result` with a per-cell
+/// operator: AND or OR.
+fn fold_into(
+    result: &mut Array2<bool>,
+    masks: &[Array2<bool>],
+    op: impl Fn(bool, bool) -> bool + Sync,
+) {
+    match (result.as_slice_mut(), mask_cells(masks)) {
+        (Some(cells), Some(others)) => for_each_chunk(cells, |offset, chunk| {
+            for other in &others {
+                let other = &other[offset..offset + chunk.len()];
+                for (cell, &value) in chunk.iter_mut().zip(other) {
+                    *cell = op(*cell, value);
+                }
+            }
+        }),
+        _ => {
+            for other in masks {
+                result.zip_mut_with(other, |cell, &value| *cell = op(*cell, value));
+            }
+        }
+    }
+}
+
+/// Fold same-shaped child masks into the first. `masks` must not be empty.
+fn fold_masks(
+    mut masks: Vec<Array2<bool>>,
+    op: impl Fn(bool, bool) -> bool + Sync,
+) -> Array2<bool> {
+    let mut result = masks.remove(0);
+    fold_into(&mut result, &masks, op);
+    result
+}
+
+/// Invert every cell of a mask.
+fn invert_mask(mut mask: Array2<bool>) -> Array2<bool> {
+    match mask.as_slice_mut() {
+        Some(cells) => for_each_chunk(cells, |_, chunk| {
+            for cell in chunk {
+                *cell = !*cell;
+            }
+        }),
+        None => mask.mapv_inplace(|cell| !cell),
+    }
+    mask
+}
+
 /// Fold children's combined masks with a per-cell count predicate: XOR accepts a count
 /// of exactly one, AT_LEAST a count of at least `k`. An empty child list yields
 /// `accept(0)` everywhere, preserving each combinator's own vacuous case.
@@ -570,13 +728,29 @@ fn fold_children_by_count(
     children_violated: &[Array2<bool>],
     n_targets: usize,
     n_times: usize,
-    accept: impl Fn(usize) -> bool,
+    accept: impl Fn(usize) -> bool + Sync,
 ) -> Array2<bool> {
     let mut result = Array2::from_elem((n_targets, n_times), false);
-    for i in 0..n_targets {
-        for j in 0..n_times {
-            let count = children_violated.iter().filter(|r| r[[i, j]]).count();
-            result[[i, j]] = accept(count);
+    let cells = result
+        .as_slice_mut()
+        .expect("a new array is in standard layout");
+    match mask_cells(children_violated) {
+        Some(children) => for_each_chunk(cells, |offset, chunk| {
+            let mut counts = vec![0usize; chunk.len()];
+            for child in &children {
+                let child = &child[offset..offset + chunk.len()];
+                for (count, &violated) in counts.iter_mut().zip(child) {
+                    *count += usize::from(violated);
+                }
+            }
+            for (cell, count) in chunk.iter_mut().zip(counts) {
+                *cell = accept(count);
+            }
+        }),
+        None => {
+            for ((i, j), cell) in result.indexed_iter_mut() {
+                *cell = accept(children_violated.iter().filter(|r| r[[i, j]]).count());
+            }
         }
     }
     result
@@ -958,46 +1132,15 @@ impl ConstraintEvaluator for AndEvaluator {
             ));
         }
 
-        if self.is_expensive() {
-            return combine_child_masks(
-                self.constraints.iter().map(|c| &**c).collect(),
-                ephemeris,
-                target_ras,
-                target_decs,
-                time_indices,
-                None,
-                true,
-            );
-        }
-        let times = ephemeris.get_times()?;
-        // Use filtered time count if time_indices provided, otherwise full times
-        let n_times = time_indices.map(|idx| idx.len()).unwrap_or(times.len());
-
-        // Evaluate all sub-constraints in batch
-        let results: Result<Vec<_>, _> = self
-            .constraints
-            .iter()
-            .map(|c| c.in_constraint_batch(ephemeris, target_ras, target_decs, time_indices))
-            .collect();
-        let results = results?;
-
-        let n_targets = target_ras.len();
-
-        // Preserve vacuous truth: AND over zero constraints is true everywhere.
-        if results.is_empty() {
-            return Ok(Array2::from_elem((n_targets, n_times), true));
-        }
-
-        let mut result = results[0].clone();
-        for sub_result in &results[1..] {
-            for i in 0..n_targets {
-                for j in 0..n_times {
-                    result[[i, j]] = result[[i, j]] && sub_result[[i, j]];
-                }
-            }
-        }
-
-        Ok(result)
+        combine_child_masks(
+            self.constraints.iter().map(|c| &**c).collect(),
+            ephemeris,
+            target_ras,
+            target_decs,
+            time_indices,
+            None,
+            true,
+        )
     }
 
     fn in_constraint_batch_unit_vectors(
@@ -1027,14 +1170,7 @@ impl ConstraintEvaluator for AndEvaluator {
             return Ok(Some(Array2::from_elem((n_targets, n_times), true)));
         }
 
-        let mut result = results[0].clone();
-        for sub_result in &results[1..] {
-            for i in 0..n_targets {
-                for j in 0..n_times {
-                    result[[i, j]] = result[[i, j]] && sub_result[[i, j]];
-                }
-            }
-        }
+        let result = fold_masks(results, |a, b| a & b);
 
         Ok(Some(result))
     }
@@ -1083,14 +1219,7 @@ impl ConstraintEvaluator for AndEvaluator {
         if results.is_empty() {
             return Ok(Array2::from_elem((n_targets, n_times), true));
         }
-        let mut result = results[0].clone();
-        for sub_result in &results[1..] {
-            for i in 0..n_targets {
-                for j in 0..n_times {
-                    result[[i, j]] = result[[i, j]] && sub_result[[i, j]];
-                }
-            }
-        }
+        let result = fold_masks(results, |a, b| a & b);
         Ok(result)
     }
 
@@ -1525,46 +1654,15 @@ impl ConstraintEvaluator for OrEvaluator {
             ));
         }
 
-        if self.is_expensive() {
-            return combine_child_masks(
-                self.constraints.iter().map(|c| &**c).collect(),
-                ephemeris,
-                target_ras,
-                target_decs,
-                time_indices,
-                None,
-                false,
-            );
-        }
-        let times = ephemeris.get_times()?;
-        // Use filtered time count if time_indices provided, otherwise full times
-        let n_times = time_indices.map(|idx| idx.len()).unwrap_or(times.len());
-
-        // Evaluate all sub-constraints in batch
-        let results: Result<Vec<_>, _> = self
-            .constraints
-            .iter()
-            .map(|c| c.in_constraint_batch(ephemeris, target_ras, target_decs, time_indices))
-            .collect();
-        let results = results?;
-
-        let n_targets = target_ras.len();
-
-        // Preserve identity: OR over zero constraints is false everywhere.
-        if results.is_empty() {
-            return Ok(Array2::from_elem((n_targets, n_times), false));
-        }
-
-        let mut result = results[0].clone();
-        for sub_result in &results[1..] {
-            for i in 0..n_targets {
-                for j in 0..n_times {
-                    result[[i, j]] = result[[i, j]] || sub_result[[i, j]];
-                }
-            }
-        }
-
-        Ok(result)
+        combine_child_masks(
+            self.constraints.iter().map(|c| &**c).collect(),
+            ephemeris,
+            target_ras,
+            target_decs,
+            time_indices,
+            None,
+            false,
+        )
     }
 
     fn in_constraint_batch_unit_vectors(
@@ -1594,14 +1692,7 @@ impl ConstraintEvaluator for OrEvaluator {
             return Ok(Some(Array2::from_elem((n_targets, n_times), false)));
         }
 
-        let mut result = results[0].clone();
-        for sub_result in &results[1..] {
-            for i in 0..n_targets {
-                for j in 0..n_times {
-                    result[[i, j]] = result[[i, j]] || sub_result[[i, j]];
-                }
-            }
-        }
+        let result = fold_masks(results, |a, b| a | b);
 
         Ok(Some(result))
     }
@@ -1650,14 +1741,7 @@ impl ConstraintEvaluator for OrEvaluator {
         if results.is_empty() {
             return Ok(Array2::from_elem((n_targets, n_times), false));
         }
-        let mut result = results[0].clone();
-        for sub_result in &results[1..] {
-            for i in 0..n_targets {
-                for j in 0..n_times {
-                    result[[i, j]] = result[[i, j]] || sub_result[[i, j]];
-                }
-            }
-        }
+        let result = fold_masks(results, |a, b| a | b);
         Ok(result)
     }
 
@@ -2095,28 +2179,13 @@ impl ConstraintEvaluator for NotEvaluator {
         target_decs: &[f64],
         time_indices: Option<&[usize]>,
     ) -> pyo3::PyResult<Array2<bool>> {
-        let times = ephemeris.get_times()?;
-        // Evaluate sub-constraint in batch
         let sub_result = self.constraint.in_constraint_batch(
             ephemeris,
             target_ras,
             target_decs,
             time_indices,
         )?;
-
-        let n_targets = target_ras.len();
-        // Use filtered time count if time_indices provided, otherwise full times
-        let n_times = time_indices.map(|idx| idx.len()).unwrap_or(times.len());
-        let mut result = Array2::from_elem((n_targets, n_times), false);
-
-        // NOT logic: invert all values
-        for i in 0..n_targets {
-            for j in 0..n_times {
-                result[[i, j]] = !sub_result[[i, j]];
-            }
-        }
-
-        Ok(result)
+        Ok(invert_mask(sub_result))
     }
 
     fn in_constraint_batch_unit_vectors(
@@ -2132,18 +2201,7 @@ impl ConstraintEvaluator for NotEvaluator {
             time_indices,
         )?;
 
-        let n_targets = sub_result.nrows();
-        let n_times = sub_result.ncols();
-        let mut result = Array2::from_elem((n_targets, n_times), false);
-
-        // NOT logic: invert all values
-        for i in 0..n_targets {
-            for j in 0..n_times {
-                result[[i, j]] = !sub_result[[i, j]];
-            }
-        }
-
-        Ok(Some(result))
+        Ok(Some(invert_mask(sub_result)))
     }
 
     fn in_constraint_batch_at_roll(
@@ -2154,7 +2212,6 @@ impl ConstraintEvaluator for NotEvaluator {
         time_indices: Option<&[usize]>,
         roll_deg: EvaluationRoll,
     ) -> pyo3::PyResult<Array2<bool>> {
-        let times = ephemeris.get_times()?;
         let sub_result = self.constraint.in_constraint_batch_at_roll(
             ephemeris,
             target_ras,
@@ -2162,15 +2219,7 @@ impl ConstraintEvaluator for NotEvaluator {
             time_indices,
             roll_deg,
         )?;
-        let n_targets = target_ras.len();
-        let n_times = time_indices.map(|idx| idx.len()).unwrap_or(times.len());
-        let mut result = Array2::from_elem((n_targets, n_times), false);
-        for i in 0..n_targets {
-            for j in 0..n_times {
-                result[[i, j]] = !sub_result[[i, j]];
-            }
-        }
-        Ok(result)
+        Ok(invert_mask(sub_result))
     }
 
     fn is_target_dependent(&self) -> bool {
@@ -2504,15 +2553,7 @@ impl ConstraintEvaluator for XorEvaluator {
         let results = results?;
 
         let n_targets = target_ras.len();
-        let mut result = Array2::from_elem((n_targets, n_times), false);
-
-        // XOR logic: violated when EXACTLY ONE sub-constraint is violated
-        for i in 0..n_targets {
-            for j in 0..n_times {
-                let violation_count = results.iter().filter(|r| r[[i, j]]).count();
-                result[[i, j]] = violation_count == 1;
-            }
-        }
+        let result = fold_children_by_count(&results, n_targets, n_times, |count| count == 1);
 
         Ok(result)
     }
@@ -2539,15 +2580,7 @@ impl ConstraintEvaluator for XorEvaluator {
         };
 
         let n_targets = target_unit_vectors.nrows();
-        let mut result = Array2::from_elem((n_targets, n_times), false);
-
-        // XOR logic: violated when EXACTLY ONE sub-constraint is violated
-        for i in 0..n_targets {
-            for j in 0..n_times {
-                let violation_count = results.iter().filter(|r| r[[i, j]]).count();
-                result[[i, j]] = violation_count == 1;
-            }
-        }
+        let result = fold_children_by_count(&results, n_targets, n_times, |count| count == 1);
 
         Ok(Some(result))
     }
@@ -2582,13 +2615,7 @@ impl ConstraintEvaluator for XorEvaluator {
             .collect();
         let results = results?;
         let n_targets = target_ras.len();
-        let mut result = Array2::from_elem((n_targets, n_times), false);
-        for i in 0..n_targets {
-            for j in 0..n_times {
-                let count = results.iter().filter(|r| r[[i, j]]).count();
-                result[[i, j]] = count == 1;
-            }
-        }
+        let result = fold_children_by_count(&results, n_targets, n_times, |count| count == 1);
         Ok(result)
     }
 
@@ -2908,22 +2935,9 @@ impl ConstraintEvaluator for AtLeastEvaluator {
         let results = results?;
 
         let n_targets = target_ras.len();
-        let mut result = Array2::from_elem((n_targets, n_times), false);
-
-        for i in 0..n_targets {
-            for j in 0..n_times {
-                let mut violation_count = 0usize;
-                for sub_result in &results {
-                    if sub_result[[i, j]] {
-                        violation_count += 1;
-                        if violation_count >= self.min_violated {
-                            break;
-                        }
-                    }
-                }
-                result[[i, j]] = violation_count >= self.min_violated;
-            }
-        }
+        let result = fold_children_by_count(&results, n_targets, n_times, |count| {
+            count >= self.min_violated
+        });
 
         Ok(result)
     }
@@ -2950,22 +2964,9 @@ impl ConstraintEvaluator for AtLeastEvaluator {
         };
 
         let n_targets = target_unit_vectors.nrows();
-        let mut result = Array2::from_elem((n_targets, n_times), false);
-
-        for i in 0..n_targets {
-            for j in 0..n_times {
-                let mut violation_count = 0usize;
-                for sub_result in &results {
-                    if sub_result[[i, j]] {
-                        violation_count += 1;
-                        if violation_count >= self.min_violated {
-                            break;
-                        }
-                    }
-                }
-                result[[i, j]] = violation_count >= self.min_violated;
-            }
-        }
+        let result = fold_children_by_count(&results, n_targets, n_times, |count| {
+            count >= self.min_violated
+        });
 
         Ok(Some(result))
     }
@@ -3000,21 +3001,9 @@ impl ConstraintEvaluator for AtLeastEvaluator {
             .collect();
         let results = results?;
         let n_targets = target_ras.len();
-        let mut result = Array2::from_elem((n_targets, n_times), false);
-        for i in 0..n_targets {
-            for j in 0..n_times {
-                let mut count = 0usize;
-                for sub_result in &results {
-                    if sub_result[[i, j]] {
-                        count += 1;
-                        if count >= self.min_violated {
-                            break;
-                        }
-                    }
-                }
-                result[[i, j]] = count >= self.min_violated;
-            }
-        }
+        let result = fold_children_by_count(&results, n_targets, n_times, |count| {
+            count >= self.min_violated
+        });
         Ok(result)
     }
 

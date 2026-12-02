@@ -116,6 +116,26 @@ const QUADRATURE_RTOL: f64 = 0.02;
 const MAX_REFINEMENTS: u32 = 4;
 /// Fewest cells worth spreading over the cores.
 const PARALLEL_MIN_CELLS: usize = 4;
+/// Fewest cells of a mask worth the device when GPU execution is enabled.
+/// Smaller grids were no faster there, or slower, on the backends measured.
+const DEVICE_MIN_CELLS: usize = 131_072;
+/// Times whose Earth samples are held on the device at once.
+const DEVICE_TIME_BLOCK: usize = 256;
+/// Fewest boresights per time, on average, for which a quadrature level is
+/// summed on the device. With fewer, sending each time's samples costs more
+/// than integrating its boresights here.
+const DEVICE_MIN_CELLS_PER_TIME: usize = 8;
+/// A single-precision sum is trusted to tell convergence only this far
+/// from `QUADRATURE_RTOL`, and to place the ratio only this far (as a
+/// fraction) from the limit. Its own error is below one part in 10^4
+/// (`device_sums_match_the_quadrature`), so these leave a factor of ten or
+/// more.
+const DEVICE_CHANGE_MARGIN: f64 = 2e-3;
+const DEVICE_RATIO_MARGIN: f64 = 2e-3;
+/// Widest span of a table's natural-log PST the device is given. Scaled to
+/// a peak of one, the smallest PST of such a table times a weight is still
+/// far above the smallest single-precision number.
+const DEVICE_MAX_LN_RANGE: f64 = 60.0;
 
 pub const VALUE_RATIO: &str = "stray_light_ratio";
 pub const VALUE_SUN: &str = "sun_stray_light_ratio";
@@ -476,6 +496,18 @@ impl PstTable {
         }
     }
 
+    /// Whether single precision holds the table's whole range once it is
+    /// scaled to a peak of one.
+    fn fits_single_precision(&self) -> bool {
+        let (low, high) = self
+            .ln_pst
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), &ln| {
+                (low.min(ln), high.max(ln))
+            });
+        high - low <= DEVICE_MAX_LN_RANGE
+    }
+
     /// PST toward off-axis angle `polar_deg`, azimuth `azimuth_deg`.
     #[inline]
     fn lookup(&self, polar_deg: f64, azimuth_deg: f64) -> f64 {
@@ -739,6 +771,63 @@ struct BodyReport {
     quadrature_error: f64,
 }
 
+/// A body whose report waits on its disk integral.
+struct Integrand {
+    /// The report so far.
+    report: BodyReport,
+    body: Body,
+    centre: Vec3,
+    /// Unit vector from the body to the Sun.
+    to_sun: Vec3,
+    occultation: Occultation,
+    in_field: bool,
+    /// The Earth hides part of the body.
+    partly: bool,
+    sin_radius: f64,
+    sun_distance_au: f64,
+}
+
+/// A boresight whose violation waits on the Earth's disk integral.
+struct EarthIntegral {
+    frame: Frame,
+    integrand: Box<Integrand>,
+    /// Scattered flux of the other two bodies.
+    sun_flux: f64,
+    moon_flux: f64,
+    per_zodi: f64,
+}
+
+/// What is known of one boresight's violation before the Earth's integral.
+enum Screened {
+    Decided(bool),
+    Earth(Box<EarthIntegral>),
+}
+
+/// One time's Earth samples on the device: the samples, the totals of the
+/// finer level, and what undoes the scaling of each level's weights.
+type HeldTime = (Vec<f32>, CapTotals, [f64; 2]);
+
+/// What single-precision sums of the Earth's integral settle.
+enum Verdict {
+    Decided(bool),
+    /// The quadrature has plainly not converged: sum the next level.
+    Deeper,
+    /// Too close to call: integrate in full.
+    Doubt,
+}
+
+/// The sums of one quadrature level that do not depend on the boresight.
+struct CapTotals {
+    weight: f64,
+    lit_solid_angle: f64,
+}
+
+/// One body after the work that needs no disk integral.
+enum BodySetup {
+    Done(BodyReport),
+    Integrate(Box<Integrand>),
+}
+
 /// Names of the per-body values, in the order `BodyReport::values`
 /// yields them.
 const BODY_VALUES: [&str; 12] = [
@@ -881,6 +970,190 @@ impl<'a> States<'a> {
     }
 }
 
+/// Visit the samples of one quadrature level over the sunlit, visible
+/// surface of a sphere centred on `centre` (km from the observer) and lit
+/// from the unit direction `to_sun`: `visit(p, range, weight, solid_angle)`
+/// with the unit direction and distance of the sample from the observer.
+///
+/// Longitude zero is the Sun's side. Only the longitudes holding sunlit
+/// surface are sampled, and each only between the terminator and the edge
+/// of the visible cap, so every sample is sunlit. The weight of a sample
+/// is `cos(i) dOmega`: the cosine of the solar incidence times the solid
+/// angle its patch of surface subtends at the observer.
+fn cap_samples(
+    centre: Vec3,
+    radius_km: f64,
+    to_sun: Vec3,
+    n_theta: usize,
+    n_phi: usize,
+    mut visit: impl FnMut(Vec3, f64, f64, f64),
+) {
+    let distance = norm(centre);
+    // Unit vector from the body's centre to the observer.
+    let toward = scaled(centre, -1.0 / distance);
+    let theta_max = (radius_km / distance).clamp(0.0, 1.0).acos();
+    // cos and sin of the phase angle, and the Sun's side of the cap.
+    let cos_alpha = dot(to_sun, toward);
+    let across = add_scaled(to_sun, toward, -cos_alpha);
+    let sin_alpha = norm(across);
+    let Some(phi_max) = lit_half_width(cos_alpha, sin_alpha, theta_max) else {
+        return;
+    };
+    let side = if sin_alpha > 1e-12 {
+        scaled(across, 1.0 / sin_alpha)
+    } else {
+        // Full phase: any direction across the line of sight will do.
+        let reference = if toward[2].abs() < 0.95 {
+            [0.0, 0.0, 1.0]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        unit(cross(reference, toward))
+    };
+    let third = cross(toward, side);
+    let d_phi = 2.0 * phi_max / n_phi as f64;
+    let radius2 = radius_km * radius_km;
+    for j in 0..n_phi {
+        let phi = -phi_max + (j as f64 + 0.5) * d_phi;
+        let (sin_phi, cos_phi) = phi.sin_cos();
+        // cos(i) = cos_alpha cos(theta) + toward_sun sin(theta).
+        let toward_sun = sin_alpha * cos_phi;
+        let (low, high) = if cos_alpha > 0.0 {
+            if toward_sun < 0.0 {
+                (0.0, theta_max.min((cos_alpha / -toward_sun).atan()))
+            } else {
+                (0.0, theta_max)
+            }
+        } else {
+            ((-cos_alpha / toward_sun).atan(), theta_max)
+        };
+        if high <= low {
+            continue;
+        }
+        let d_theta = (high - low) / n_theta as f64;
+        let outward = add_scaled(scaled(side, cos_phi), third, sin_phi);
+        for k in 0..n_theta {
+            let theta = low + (k as f64 + 0.5) * d_theta;
+            let (sin_theta, cos_theta) = theta.sin_cos();
+            let normal = add_scaled(scaled(toward, cos_theta), outward, sin_theta);
+            let point = add_scaled(centre, normal, radius_km);
+            let range = norm(point);
+            let cos_emission = (distance * cos_theta - radius_km) / range;
+            let solid_angle =
+                cos_emission * radius2 * sin_theta * d_theta * d_phi / (range * range);
+            let weight = (cos_alpha * cos_theta + toward_sun * sin_theta).max(0.0) * solid_angle;
+            visit(scaled(point, 1.0 / range), range, weight, solid_angle);
+        }
+    }
+}
+
+/// One quadrature level of an unobstructed sphere, laid out once for every
+/// boresight that views it from the same place at the same time.
+struct CapLevel {
+    /// Direction and weight of each sample, in quadrature order.
+    samples: Vec<(Vec3, f64)>,
+    /// Sum of the weights, and of the samples' solid angles.
+    weight: f64,
+    lit_solid_angle: f64,
+}
+
+/// The Earth's quadrature levels at one time, each laid out when first asked
+/// for. They depend on the observer and the Sun, not on the boresight.
+struct SharedCap {
+    centre: Vec3,
+    to_sun: Vec3,
+    levels: [std::sync::OnceLock<CapLevel>; MAX_REFINEMENTS as usize + 1],
+}
+
+impl SharedCap {
+    /// The Earth as seen at `earth` (km from the observer) with the Sun at
+    /// `sun`.
+    fn earth(earth: Vec3, sun: Vec3) -> Self {
+        Self {
+            centre: earth,
+            to_sun: unit(add_scaled(sun, earth, -1.0)),
+            levels: Default::default(),
+        }
+    }
+
+    /// Samples in refinement `k` of the Earth's starting grid.
+    fn device_count(k: u32) -> usize {
+        let (n_theta, n_phi) = Body::Earth.grid();
+        (n_theta << k) * (n_phi << k)
+    }
+
+    /// Refinement `k` as the device reads it, appended to `samples`: a
+    /// direction and a weight per sample in single precision, padded to
+    /// `device_count(k)` with samples of no weight. The weights are scaled
+    /// by a power of two to a largest value near one, which keeps their
+    /// products with a small PST clear of single-precision underflow.
+    /// Returns the level's totals and the factor that undoes the scaling.
+    /// The level is not kept: the deeper ones are large.
+    fn device_level(&self, k: u32, samples: &mut Vec<f32>) -> (CapTotals, f64) {
+        let (n_theta, n_phi) = Body::Earth.grid();
+        let start = samples.len();
+        let end = start + 4 * Self::device_count(k);
+        let mut totals = CapTotals {
+            weight: 0.0,
+            lit_solid_angle: 0.0,
+        };
+        let mut largest: f64 = 0.0;
+        let mut weights = Vec::with_capacity(Self::device_count(k));
+        cap_samples(
+            self.centre,
+            EARTH_MEAN_RADIUS_KM,
+            self.to_sun,
+            n_theta << k,
+            n_phi << k,
+            |p, _, weight, solid_angle| {
+                samples.extend(p.iter().map(|&v| v as f32));
+                samples.push(0.0);
+                weights.push(weight);
+                largest = largest.max(weight);
+                totals.weight += weight;
+                totals.lit_solid_angle += solid_angle;
+            },
+        );
+        let scale = if largest > 0.0 {
+            2f64.powi(-(largest.log2().floor() as i32) - 1)
+        } else {
+            1.0
+        };
+        for (i, weight) in weights.into_iter().enumerate() {
+            samples[start + 4 * i + 3] = (weight * scale) as f32;
+        }
+        while samples.len() < end {
+            samples.extend([1.0, 0.0, 0.0, 0.0]);
+        }
+        (totals, 1.0 / scale)
+    }
+
+    /// Refinement `k` of the Earth's starting grid.
+    fn level(&self, k: u32) -> &CapLevel {
+        self.levels[k as usize].get_or_init(|| {
+            let (n_theta, n_phi) = Body::Earth.grid();
+            let mut level = CapLevel {
+                samples: Vec::with_capacity((n_theta << k) * (n_phi << k)),
+                weight: 0.0,
+                lit_solid_angle: 0.0,
+            };
+            cap_samples(
+                self.centre,
+                EARTH_MEAN_RADIUS_KM,
+                self.to_sun,
+                n_theta << k,
+                n_phi << k,
+                |p, _, weight, solid_angle| {
+                    level.samples.push((p, weight));
+                    level.weight += weight;
+                    level.lit_solid_angle += solid_angle;
+                },
+            );
+            level
+        })
+    }
+}
+
 impl StrayLightEvaluator {
     fn format_name(&self) -> String {
         format!("StrayLight(max_ratio={})", self.max_ratio)
@@ -971,12 +1244,7 @@ impl StrayLightEvaluator {
     /// centred on `centre` (km from the observer) and lit from the unit
     /// direction `to_sun`: `n_theta` colatitudes from the sub-observer point
     /// at each of `n_phi` longitudes about it, both by the midpoint rule.
-    ///
-    /// Longitude zero is the Sun's side. Only the longitudes holding sunlit
-    /// surface are sampled, and each only between the terminator and the edge
-    /// of the visible cap, so every sample is sunlit. The weight of a sample
-    /// is `cos(i) dOmega`: the cosine of the solar incidence times the solid
-    /// angle its patch of surface subtends at the observer.
+    /// `cap_samples` describes the grid and the weights.
     #[allow(clippy::too_many_arguments)]
     fn cap_level(
         &self,
@@ -989,69 +1257,34 @@ impl StrayLightEvaluator {
         blocker: Option<Blocker>,
     ) -> DiskLevel {
         let mut level = DiskLevel::default();
-        let distance = norm(centre);
-        // Unit vector from the body's centre to the observer.
-        let toward = scaled(centre, -1.0 / distance);
-        let theta_max = (radius_km / distance).clamp(0.0, 1.0).acos();
-        // cos and sin of the phase angle, and the Sun's side of the cap.
-        let cos_alpha = dot(to_sun, toward);
-        let across = add_scaled(to_sun, toward, -cos_alpha);
-        let sin_alpha = norm(across);
-        let Some(phi_max) = lit_half_width(cos_alpha, sin_alpha, theta_max) else {
-            return level;
-        };
-        let side = if sin_alpha > 1e-12 {
-            scaled(across, 1.0 / sin_alpha)
-        } else {
-            // Full phase: any direction across the line of sight will do.
-            let reference = if toward[2].abs() < 0.95 {
-                [0.0, 0.0, 1.0]
-            } else {
-                [0.0, 1.0, 0.0]
-            };
-            unit(cross(reference, toward))
-        };
-        let third = cross(toward, side);
-        let d_phi = 2.0 * phi_max / n_phi as f64;
-        let radius2 = radius_km * radius_km;
-        for j in 0..n_phi {
-            let phi = -phi_max + (j as f64 + 0.5) * d_phi;
-            let (sin_phi, cos_phi) = phi.sin_cos();
-            // cos(i) = cos_alpha cos(theta) + toward_sun sin(theta).
-            let toward_sun = sin_alpha * cos_phi;
-            let (low, high) = if cos_alpha > 0.0 {
-                if toward_sun < 0.0 {
-                    (0.0, theta_max.min((cos_alpha / -toward_sun).atan()))
-                } else {
-                    (0.0, theta_max)
-                }
-            } else {
-                ((-cos_alpha / toward_sun).atan(), theta_max)
-            };
-            if high <= low {
-                continue;
-            }
-            let d_theta = (high - low) / n_theta as f64;
-            let outward = add_scaled(scaled(side, cos_phi), third, sin_phi);
-            for k in 0..n_theta {
-                let theta = low + (k as f64 + 0.5) * d_theta;
-                let (sin_theta, cos_theta) = theta.sin_cos();
-                let normal = add_scaled(scaled(toward, cos_theta), outward, sin_theta);
-                let point = add_scaled(centre, normal, radius_km);
-                let range = norm(point);
-                let cos_emission = (distance * cos_theta - radius_km) / range;
-                let solid_angle =
-                    cos_emission * radius2 * sin_theta * d_theta * d_phi / (range * range);
-                let weight =
-                    (cos_alpha * cos_theta + toward_sun * sin_theta).max(0.0) * solid_angle;
+        cap_samples(
+            centre,
+            radius_km,
+            to_sun,
+            n_theta,
+            n_phi,
+            |p, range, weight, solid_angle| {
                 level.weight += weight;
-                let p = scaled(point, 1.0 / range);
                 if blocker.is_some_and(|earth| earth.hides(p, range)) {
-                    continue;
+                    return;
                 }
                 level.weighted += weight * self.pst_toward(frame, p);
                 level.lit_solid_angle += solid_angle;
-            }
+            },
+        );
+        level
+    }
+
+    /// `cap_level` of an unobstructed sphere from samples laid out once: the
+    /// same sum, in the same order.
+    fn shared_cap_level(&self, frame: &Frame, cap: &CapLevel) -> DiskLevel {
+        let mut level = DiskLevel {
+            weighted: 0.0,
+            weight: cap.weight,
+            lit_solid_angle: cap.lit_solid_angle,
+        };
+        for &(p, weight) in &cap.samples {
+            level.weighted += weight * self.pst_toward(frame, p);
         }
         level
     }
@@ -1159,14 +1392,17 @@ impl StrayLightEvaluator {
         centre: Vec3,
         to_sun: Vec3,
         occultation: Occultation,
+        shared: Option<&SharedCap>,
     ) -> (DiskLevel, bool, f64) {
         let (n_a, n_b) = body.grid();
         let blocker = match occultation {
             Occultation::Sampled(blocker) => Some(blocker),
             _ => None,
         };
-        let whole = |k: u32| match body {
-            Body::Sun => self.sun_level(frame, centre, n_a << k, n_b << k, blocker),
+        let whole = |k: u32| match (body, shared) {
+            (Body::Sun, _) => self.sun_level(frame, centre, n_a << k, n_b << k, blocker),
+            // Nothing stands in front of the Earth.
+            (Body::Earth, Some(cap)) => self.shared_cap_level(frame, cap.level(k)),
             _ => self.cap_level(
                 frame,
                 centre,
@@ -1243,10 +1479,11 @@ impl StrayLightEvaluator {
         }
     }
 
+    /// Everything about one body that does not need its disk integral.
     /// `detail` asks for every reported quantity; without it only what the
     /// violation mask needs is computed. `earth` is the vector from the
     /// observer to the Earth's centre.
-    fn body_report(
+    fn body_setup(
         &self,
         frame: &Frame,
         body: Body,
@@ -1254,7 +1491,7 @@ impl StrayLightEvaluator {
         sun: Vec3,
         earth: Vec3,
         detail: bool,
-    ) -> BodyReport {
+    ) -> BodySetup {
         let radius = body.radius_km();
         let distance = norm(centre);
         let mut report = BodyReport {
@@ -1276,7 +1513,7 @@ impl StrayLightEvaluator {
         };
         // The observer is inside the body, or its position is not a number.
         if distance.is_nan() || distance <= radius {
-            return report;
+            return BodySetup::Done(report);
         }
         let sin_radius = radius / distance;
         report.angular_radius_deg = sin_radius.asin().to_degrees();
@@ -1319,13 +1556,13 @@ impl StrayLightEvaluator {
         let hidden = Self::hidden(body, centre, earth);
         if hidden == Hidden::All {
             nothing(&mut report, Status::Occulted);
-            return report;
+            return BodySetup::Done(report);
         }
         // Direct light is a pointing violation, not a stray-light level: the
         // integral is only worth its cost when the numbers are asked for.
         let in_field = report.limb_deg < self.in_field_deg;
         if in_field && !detail {
-            return report;
+            return BodySetup::Done(report);
         }
         if dark {
             // No sunlit surface is visible: nothing to integrate.
@@ -1337,7 +1574,7 @@ impl StrayLightEvaluator {
                 report.status = Status::InField;
                 report.flux = f64::NAN;
             }
-            return report;
+            return BodySetup::Done(report);
         }
         let tangent2 = dot(earth, earth) - EARTH_MEAN_RADIUS_KM * EARTH_MEAN_RADIUS_KM;
         let occultation = if hidden != Hidden::Partly {
@@ -1350,8 +1587,38 @@ impl StrayLightEvaluator {
                 tangent2,
             })
         };
-        let (disk, converged, error) =
-            self.disk_integral(frame, body, centre, unit(sunward), occultation);
+        BodySetup::Integrate(Box::new(Integrand {
+            report,
+            body,
+            centre,
+            to_sun: unit(sunward),
+            occultation,
+            in_field,
+            partly: hidden == Hidden::Partly,
+            sin_radius,
+            sun_distance_au,
+        }))
+    }
+
+    /// The report of a body from its disk integral: the level reached,
+    /// whether the quadrature converged, and its last relative change.
+    fn body_finish(
+        &self,
+        integrand: &Integrand,
+        disk: DiskLevel,
+        converged: bool,
+        error: f64,
+    ) -> BodyReport {
+        let Integrand {
+            body,
+            occultation,
+            in_field,
+            partly,
+            sin_radius,
+            sun_distance_au,
+            ..
+        } = *integrand;
+        let mut report = integrand.report;
         if body == Body::Earth {
             // Radiance (3 p / 2 pi) E_sun cos(i), with E_sun the Sun's
             // irradiance at the Earth, summed over the sky.
@@ -1368,7 +1635,7 @@ impl StrayLightEvaluator {
         report.flux = 10f64.powf(-0.4 * report.v_mag) * report.pst_mean;
         report.status = if in_field {
             Status::InField
-        } else if hidden == Hidden::Partly && disk.lit_solid_angle == 0.0 {
+        } else if partly && disk.lit_solid_angle == 0.0 {
             match (occultation, body) {
                 // The part of the Moon above the limb was sampled throughout
                 // and none of it is sunlit: its light is behind the Earth.
@@ -1386,14 +1653,242 @@ impl StrayLightEvaluator {
         report
     }
 
-    /// The model for one boresight and the bodies of one time.
-    fn report(&self, boresight: Vec3, bodies: &[Vec3; 3], mode: Mode) -> Report {
+    /// The report of one body. `detail` asks for every reported quantity;
+    /// without it only what the violation mask needs is computed. `earth` is
+    /// the vector from the observer to the Earth's centre, and `shared` the
+    /// Earth's quadrature if it was laid out for several boresights.
+    #[allow(clippy::too_many_arguments)]
+    fn body_report(
+        &self,
+        frame: &Frame,
+        body: Body,
+        centre: Vec3,
+        sun: Vec3,
+        earth: Vec3,
+        detail: bool,
+        shared: Option<&SharedCap>,
+    ) -> BodyReport {
+        match self.body_setup(frame, body, centre, sun, earth, detail) {
+            BodySetup::Done(report) => report,
+            BodySetup::Integrate(integrand) => {
+                let (disk, converged, error) = self.disk_integral(
+                    frame,
+                    body,
+                    integrand.centre,
+                    integrand.to_sun,
+                    integrand.occultation,
+                    shared,
+                );
+                self.body_finish(&integrand, disk, converged, error)
+            }
+        }
+    }
+
+    /// Scattered light per unit of body flux, in units of the zodiacal
+    /// background of surface brightness `zodi_v_mag_arcsec2`.
+    fn per_zodi(&self, zodi_v_mag_arcsec2: f64) -> f64 {
+        // NaN zodi (not tabulated) makes every ratio NaN: unknown.
+        self.conversion_factor / 10f64.powf(-0.4 * zodi_v_mag_arcsec2)
+    }
+
+    /// The violation of one boresight at one time as far as it can be told
+    /// without the Earth's disk integral: `report(..).cell.violated` where
+    /// that is already known, and otherwise what the integral is waited on
+    /// with.
+    fn screen(&self, boresight: Vec3, bodies: &[Vec3; 3], roll_deg: Option<f64>) -> Screened {
+        let sun = bodies[0];
+        let zodi_v_mag_arcsec2 = match self.zodi {
+            ZodiModel::Constant => self.zodi_v_mag_arcsec2,
+            ZodiModel::Table => {
+                let (longitude, latitude) = zodi_coordinates_deg(boresight, sun);
+                zodi_table_v_mag(longitude, latitude)
+            }
+        };
+        let per_zodi = self.per_zodi(zodi_v_mag_arcsec2);
+        // An unknown background leaves no valid ratio, whatever the bodies do.
+        if per_zodi.is_nan() {
+            return Screened::Decided(true);
+        }
+        let (frame, _) = self.frame(boresight, sun, roll_deg);
+        let earth = bodies[Body::Earth as usize];
+        let part = |body: Body| {
+            self.body_report(&frame, body, bodies[body as usize], sun, earth, false, None)
+        };
+        // The Sun and Moon are cheap. A body without a valid prediction is a
+        // violation by itself, and so is their light alone if it is already
+        // over the limit: the Earth can only add to it.
+        let sun_part = part(Body::Sun);
+        if !sun_part.status.is_valid() {
+            return Screened::Decided(true);
+        }
+        let moon_part = part(Body::Moon);
+        if !moon_part.status.is_valid() {
+            return Screened::Decided(true);
+        }
+        if per_zodi > 0.0 && (sun_part.flux + moon_part.flux) * per_zodi > self.max_ratio {
+            return Screened::Decided(true);
+        }
+        match self.body_setup(&frame, Body::Earth, earth, sun, earth, false) {
+            BodySetup::Done(report) => Screened::Decided(Self::over_limit(
+                self.max_ratio,
+                sun_part.flux,
+                &report,
+                moon_part.flux,
+                per_zodi,
+            )),
+            // A limb inside the table's first cell has no valid prediction,
+            // whatever its integral comes to.
+            BodySetup::Integrate(integrand)
+                if integrand.report.limb_deg < self.pst.first_cell_deg =>
+            {
+                Screened::Decided(true)
+            }
+            BodySetup::Integrate(integrand) => Screened::Earth(Box::new(EarthIntegral {
+                frame,
+                integrand,
+                sun_flux: sun_part.flux,
+                moon_flux: moon_part.flux,
+                per_zodi,
+            })),
+        }
+    }
+
+    /// Whether the three bodies together violate the limit, from the Earth's
+    /// finished report and the fluxes of the other two.
+    fn over_limit(
+        max_ratio: f64,
+        sun_flux: f64,
+        earth: &BodyReport,
+        moon_flux: f64,
+        per_zodi: f64,
+    ) -> bool {
+        if !earth.status.is_valid() {
+            return true;
+        }
+        let ratio = [sun_flux, earth.flux, moon_flux].iter().sum::<f64>() * per_zodi;
+        ratio.is_nan() || ratio > max_ratio
+    }
+
+    /// The violation of a boresight that waited on the Earth's integral.
+    /// `shared` is the Earth's quadrature at its time, if it was laid out for
+    /// several boresights.
+    fn conclude(&self, waiting: &EarthIntegral, shared: Option<&SharedCap>) -> bool {
+        let integrand = &waiting.integrand;
+        let (disk, converged, error) = self.disk_integral(
+            &waiting.frame,
+            Body::Earth,
+            integrand.centre,
+            integrand.to_sun,
+            integrand.occultation,
+            shared,
+        );
+        let earth = self.body_finish(integrand, disk, converged, error);
+        Self::over_limit(
+            self.max_ratio,
+            waiting.sun_flux,
+            &earth,
+            waiting.moon_flux,
+            waiting.per_zodi,
+        )
+    }
+
+    /// Whether the constraint is violated for one boresight and the bodies
+    /// of one time: `report(..).cell.violated`, stopping as soon as the
+    /// answer is known. `shared` is the Earth's quadrature at that time, if
+    /// it was laid out for several boresights.
+    fn violated(
+        &self,
+        boresight: Vec3,
+        bodies: &[Vec3; 3],
+        roll_deg: Option<f64>,
+        shared: Option<&SharedCap>,
+    ) -> bool {
+        match self.screen(boresight, bodies, roll_deg) {
+            Screened::Decided(violated) => violated,
+            Screened::Earth(waiting) => self.conclude(&waiting, shared),
+        }
+    }
+
+    /// What single-precision sums of the Earth's integral at two successive
+    /// quadrature levels say of a boresight's violation. `fine` is the sum
+    /// at refinement `level`, whose totals are `cap`, and `coarse` the sum
+    /// at the level before.
+    fn verdict_from_sums(
+        &self,
+        waiting: &EarthIntegral,
+        coarse: f64,
+        fine: f64,
+        cap: &CapTotals,
+        level: u32,
+    ) -> Verdict {
+        let change = if fine == coarse {
+            0.0
+        } else {
+            (fine - coarse).abs() / fine.abs()
+        };
+        if !change.is_finite() {
+            return Verdict::Doubt;
+        }
+        // Plainly not converged: refine, or at the last level report the
+        // quadrature as unconverged, which is a violation.
+        if change > QUADRATURE_RTOL + DEVICE_CHANGE_MARGIN {
+            return if level == MAX_REFINEMENTS {
+                Verdict::Decided(true)
+            } else {
+                Verdict::Deeper
+            };
+        }
+        if change > QUADRATURE_RTOL - DEVICE_CHANGE_MARGIN {
+            return Verdict::Doubt;
+        }
+        let disk = DiskLevel {
+            weighted: fine,
+            weight: cap.weight,
+            lit_solid_angle: cap.lit_solid_angle,
+        };
+        let earth = self.body_finish(&waiting.integrand, disk, true, change);
+        if !earth.status.is_valid() {
+            return Verdict::Doubt;
+        }
+        let ratio = [waiting.sun_flux, earth.flux, waiting.moon_flux]
+            .iter()
+            .sum::<f64>()
+            * waiting.per_zodi;
+        let clear = (ratio - self.max_ratio).abs()
+            > DEVICE_RATIO_MARGIN * ratio.abs().max(self.max_ratio.abs());
+        if ratio.is_finite() && clear {
+            Verdict::Decided(ratio > self.max_ratio)
+        } else {
+            Verdict::Doubt
+        }
+    }
+
+    /// The model for one boresight and the bodies of one time. `shared` is
+    /// the Earth's quadrature at that time, if it was laid out for several
+    /// boresights.
+    fn report(
+        &self,
+        boresight: Vec3,
+        bodies: &[Vec3; 3],
+        mode: Mode,
+        shared: Option<&SharedCap>,
+    ) -> Report {
         let detail = mode.detail;
         let sun = bodies[0];
         let (frame, roll_deg) = self.frame(boresight, sun, mode.roll_deg);
         let earth = bodies[Body::Earth as usize];
-        let parts = [Body::Sun, Body::Earth, Body::Moon]
-            .map(|body| self.body_report(&frame, body, bodies[body as usize], sun, earth, detail));
+        let parts = [Body::Sun, Body::Earth, Body::Moon].map(|body| {
+            let shared = shared.filter(|_| body == Body::Earth);
+            self.body_report(
+                &frame,
+                body,
+                bodies[body as usize],
+                sun,
+                earth,
+                detail,
+                shared,
+            )
+        });
         let (helio_ecliptic_longitude_deg, ecliptic_latitude_deg) =
             zodi_coordinates_deg(boresight, sun);
         let table_needed = detail || self.zodi == ZodiModel::Table;
@@ -1406,8 +1901,7 @@ impl StrayLightEvaluator {
             ZodiModel::Constant => self.zodi_v_mag_arcsec2,
             ZodiModel::Table => zodi_table_v_mag_arcsec2,
         };
-        // NaN zodi (not tabulated) makes every ratio NaN: unknown.
-        let per_zodi = self.conversion_factor / 10f64.powf(-0.4 * zodi_v_mag_arcsec2);
+        let per_zodi = self.per_zodi(zodi_v_mag_arcsec2);
         let ratio = if parts.iter().all(|part| part.status.is_valid()) {
             parts.iter().map(|part| part.flux).sum::<f64>() * per_zodi
         } else {
@@ -1465,16 +1959,16 @@ impl StrayLightEvaluator {
         values
     }
 
-    /// The model on the target x time grid, row-major (targets, then times),
-    /// keeping `keep(report)` of each cell.
+    /// `one(boresight, bodies, earth)` for every cell of the target x time
+    /// grid, row-major (targets, then times). `earth` is the Earth's
+    /// quadrature at the cell's time, laid out once for all of its targets.
     fn grid<T: Send>(
         &self,
         ephemeris: &dyn EphemerisBase,
         target_ras: &[f64],
         target_decs: &[f64],
         time_indices: Option<&[usize]>,
-        mode: Mode,
-        keep: impl Fn(&Report) -> T + Sync,
+        one: impl Fn(Vec3, &[Vec3; 3], &SharedCap) -> T + Sync,
     ) -> PyResult<(Vec<T>, usize)> {
         let states = States::of(ephemeris)?;
         let rows: Vec<usize> = match time_indices {
@@ -1488,10 +1982,54 @@ impl StrayLightEvaluator {
             .map(|(&ra, &dec)| radec_to_unit_vector(ra, dec))
             .collect();
         let n_times = rows.len();
-        let one = |index: usize| {
-            keep(&self.report(targets[index / n_times], &bodies[index % n_times], mode))
-        };
-        Ok((Self::each(targets.len() * n_times, one), n_times))
+        // Each time is worked through for every target while its Earth
+        // samples are held, so only the times in progress hold any.
+        let mut columns: Vec<std::vec::IntoIter<T>> = Self::each(n_times, |t| {
+            let bodies = &bodies[t];
+            let earth = SharedCap::earth(bodies[Body::Earth as usize], bodies[Body::Sun as usize]);
+            Self::each(targets.len(), |i| one(targets[i], bodies, &earth)).into_iter()
+        });
+        let mut cells = Vec::with_capacity(targets.len() * n_times);
+        for _ in 0..targets.len() {
+            for column in &mut columns {
+                cells.extend(column.next());
+            }
+        }
+        Ok((cells, n_times))
+    }
+
+    /// The violation mask and every reported value of each cell, from one
+    /// evaluation of the model.
+    fn mask_and_values(
+        &self,
+        ephemeris: &dyn EphemerisBase,
+        target_ras: &[f64],
+        target_decs: &[f64],
+        time_indices: Option<&[usize]>,
+        roll_deg: Option<f64>,
+    ) -> PyResult<super::core::MaskAndValues> {
+        let mode = Mode::VALUES.at_roll(roll_deg);
+        let (cells, n_times) = self.grid(
+            ephemeris,
+            target_ras,
+            target_decs,
+            time_indices,
+            |boresight, bodies, earth| {
+                let report = self.report(boresight, bodies, mode, Some(earth));
+                (report.cell.violated, Self::values(&report))
+            },
+        )?;
+        let shape = (target_ras.len(), n_times);
+        let violated = Array2::from_shape_fn(shape, |(i, j)| cells[i * n_times + j].0);
+        let values = Self::value_keys()
+            .into_iter()
+            .enumerate()
+            .map(|(key, name)| {
+                let grid = Array2::from_shape_fn(shape, |(i, j)| cells[i * n_times + j].1[key]);
+                (name, grid)
+            })
+            .collect();
+        Ok((violated, values))
     }
 }
 
@@ -1524,13 +2062,12 @@ impl StrayLightEvaluator {
             super::diagonal::time_indices(ephemeris, target_ras, target_decs, time_indices)?;
         let states = States::of(ephemeris)?;
         Ok(Self::each(indices.len(), |i| {
-            self.report(
+            self.violated(
                 radec_to_unit_vector(target_ras[i], target_decs[i]),
                 &states.bodies(indices[i]),
-                Mode::MASK.at_roll(rolls.and_then(|rolls| rolls[i])),
+                rolls.and_then(|rolls| rolls[i]),
+                None,
             )
-            .cell
-            .violated
         }))
     }
 
@@ -1544,18 +2081,204 @@ impl StrayLightEvaluator {
         time_indices: Option<&[usize]>,
         roll_deg: Option<f64>,
     ) -> PyResult<Array2<bool>> {
+        if super::gpu::enabled() {
+            if let Some(mask) =
+                self.device_mask(ephemeris, target_ras, target_decs, time_indices, roll_deg)?
+            {
+                return Ok(mask);
+            }
+        }
         let (violated, n_times) = self.grid(
             ephemeris,
             target_ras,
             target_decs,
             time_indices,
-            Mode::MASK.at_roll(roll_deg),
-            |report| report.cell.violated,
+            |boresight, bodies, earth| self.violated(boresight, bodies, roll_deg, Some(earth)),
         )?;
         Ok(
             Array2::from_shape_vec((target_ras.len(), n_times), violated)
                 .expect("one cell per target and time"),
         )
+    }
+
+    /// `mask` with the Earth's integral summed on the device in single
+    /// precision, level by level as the quadrature refines. A boresight the
+    /// sums leave in doubt (near the limit, or near the convergence
+    /// tolerance) is integrated in full as `mask` does, so the result is the
+    /// same. `None` for a grid too small to be worth it.
+    fn device_mask(
+        &self,
+        ephemeris: &dyn EphemerisBase,
+        target_ras: &[f64],
+        target_decs: &[f64],
+        time_indices: Option<&[usize]>,
+        roll_deg: Option<f64>,
+    ) -> PyResult<Option<Array2<bool>>> {
+        let states = States::of(ephemeris)?;
+        let rows: Vec<usize> = match time_indices {
+            Some(indices) => indices.to_vec(),
+            None => (0..states.observer.nrows()).collect(),
+        };
+        let (n_targets, n_times) = (target_ras.len(), rows.len());
+        if n_targets * n_times < DEVICE_MIN_CELLS || !self.pst.fits_single_precision() {
+            return Ok(None);
+        }
+        let bodies: Vec<[Vec3; 3]> = rows.iter().map(|&row| states.bodies(row)).collect();
+        let targets: Vec<Vec3> = target_ras
+            .iter()
+            .zip(target_decs)
+            .map(|(&ra, &dec)| radec_to_unit_vector(ra, dec))
+            .collect();
+        let table = super::gpu::StrayTable {
+            off_axis: &self.pst.off_axis.values,
+            azimuth: &self.pst.azimuth.values,
+            ln_pst: &self.pst.ln_pst,
+            floor: self.pst.floor,
+            symmetric: self.pst.symmetric,
+        };
+        let earth_at = |t: usize| {
+            SharedCap::earth(
+                bodies[t][Body::Earth as usize],
+                bodies[t][Body::Sun as usize],
+            )
+        };
+        // The device's ten values of a boresight: its frame and the slot of
+        // its time among the samples held.
+        let cell = |wait: &EarthIntegral, slot: usize, cells: &mut Vec<f32>| {
+            let frame = &wait.frame;
+            cells.extend(
+                [frame.boresight, frame.x, frame.y]
+                    .iter()
+                    .flatten()
+                    .map(|&v| v as f32),
+            );
+            cells.push(slot as f32);
+        };
+        let mut mask = Array2::from_elem((n_targets, n_times), false);
+        for start in (0..n_times).step_by(DEVICE_TIME_BLOCK) {
+            let block = start..(start + DEVICE_TIME_BLOCK).min(n_times);
+            // Every boresight as far as the Earth's integral.
+            let screened: Vec<Vec<Screened>> = Self::each(block.len(), |e| {
+                let bodies = &bodies[start + e];
+                Self::each(n_targets, |i| self.screen(targets[i], bodies, roll_deg))
+            });
+            // The boresights that wait on it, a time after another: target,
+            // time and the sum at the level before the one being summed.
+            let mut waiting: Vec<(usize, usize, &EarthIntegral, f64)> = Vec::new();
+            for (e, cells) in screened.iter().enumerate() {
+                for (i, cell) in cells.iter().enumerate() {
+                    match cell {
+                        Screened::Decided(violated) => mask[[i, start + e]] = *violated,
+                        Screened::Earth(wait) => waiting.push((i, start + e, wait, f64::NAN)),
+                    }
+                }
+            }
+            let mut doubtful: Vec<(usize, usize, &EarthIntegral)> = Vec::new();
+            // The first dispatch sums the starting grid and its refinement.
+            // Each later one sums one further refinement, for the boresights
+            // whose quadrature has plainly not converged.
+            for level in 1..=MAX_REFINEMENTS {
+                // A time's samples cost about as much to lay out and send as
+                // a few dozen of its boresights cost to integrate here.
+                let mut times_waiting = 0;
+                let mut last = None;
+                for &(_, t, ..) in &waiting {
+                    times_waiting += usize::from(last.replace(t) != Some(t));
+                }
+                if waiting.len() < DEVICE_MIN_CELLS_PER_TIME * times_waiting {
+                    doubtful.extend(waiting.drain(..).map(|(i, t, wait, _)| (i, t, wait)));
+                    break;
+                }
+                let (first, second) = match level {
+                    1 => (SharedCap::device_count(0), SharedCap::device_count(1)),
+                    _ => (0, SharedCap::device_count(level)),
+                };
+                // Times whose samples fit in about 16 MiB on the device.
+                let times_held = ((1 << 22) / (first + second)).max(1);
+                let mut deeper = Vec::new();
+                let mut from = 0;
+                while from < waiting.len() {
+                    // Whole times, in order, up to the number held at once.
+                    let mut to = from;
+                    let mut times = Vec::new();
+                    while to < waiting.len() {
+                        let t = waiting[to].1;
+                        if times.last() != Some(&t) {
+                            if times.len() == times_held {
+                                break;
+                            }
+                            times.push(t);
+                        }
+                        to += 1;
+                    }
+                    // Per time: the samples, the totals of the finer level,
+                    // and what undoes the scaling of each level's weights.
+                    let held: Vec<HeldTime> = Self::each(times.len(), |slot| {
+                        let earth = earth_at(times[slot]);
+                        let mut samples = Vec::with_capacity(4 * (first + second));
+                        let coarse = match level {
+                            1 => earth.device_level(0, &mut samples).1,
+                            _ => 1.0,
+                        };
+                        let (totals, fine) = earth.device_level(level, &mut samples);
+                        (samples, totals, [coarse, fine])
+                    });
+                    let samples: Vec<f32> = held
+                        .iter()
+                        .flat_map(|(samples, ..)| samples)
+                        .copied()
+                        .collect();
+                    let mut cells = Vec::with_capacity(10 * (to - from));
+                    let mut slot = 0;
+                    for &(_, t, wait, _) in &waiting[from..to] {
+                        if times[slot] != t {
+                            slot += 1;
+                        }
+                        cell(wait, slot, &mut cells);
+                    }
+                    let sums =
+                        super::gpu::dispatch_stray_sums(&table, first, second, &samples, &cells)?;
+                    let mut slot = 0;
+                    for (&(i, t, wait, before), &[coarse, fine]) in
+                        waiting[from..to].iter().zip(&sums)
+                    {
+                        if times[slot] != t {
+                            slot += 1;
+                        }
+                        let (_, totals, unscale) = &held[slot];
+                        let fine = fine * unscale[1];
+                        let coarse = match level {
+                            1 => coarse * unscale[0],
+                            _ => before,
+                        };
+                        match self.verdict_from_sums(wait, coarse, fine, totals, level) {
+                            Verdict::Decided(violated) => mask[[i, t]] = violated,
+                            Verdict::Deeper => deeper.push((i, t, wait, fine)),
+                            Verdict::Doubt => doubtful.push((i, t, wait)),
+                        }
+                    }
+                    from = to;
+                }
+                waiting = deeper;
+            }
+            debug_assert!(waiting.is_empty(), "the last level settles or doubts");
+            // The rest are integrated in full, a time's boresights sharing
+            // its Earth samples as `mask` shares them.
+            doubtful.sort_by_key(|&(_, t, _)| t);
+            let groups: Vec<&[(usize, usize, &EarthIntegral)]> =
+                doubtful.chunk_by(|a, b| a.1 == b.1).collect();
+            let settled: Vec<Vec<bool>> = Self::each(groups.len(), |g| {
+                let group = groups[g];
+                let earth = earth_at(group[0].1);
+                Self::each(group.len(), |k| self.conclude(group[k].2, Some(&earth)))
+            });
+            for (group, settled) in groups.iter().zip(settled) {
+                for (&(i, t, _), violated) in group.iter().zip(settled) {
+                    mask[[i, t]] = violated;
+                }
+            }
+        }
+        Ok(Some(mask))
     }
 
     /// Paired evaluation, the mask and the values of each element in one pass:
@@ -1577,6 +2300,7 @@ impl StrayLightEvaluator {
                 radec_to_unit_vector(target_ras[i], target_decs[i]),
                 &states.bodies(indices[i]),
                 Mode::VALUES.at_roll(rolls.and_then(|rolls| rolls[i])),
+                None,
             );
             (report.cell.violated, Self::values(&report))
         };
@@ -1660,8 +2384,7 @@ impl ConstraintEvaluator for StrayLightEvaluator {
             &[target_ra],
             &[target_dec],
             time_indices,
-            Mode::MASK,
-            |report| report.cell,
+            |boresight, bodies, earth| self.report(boresight, bodies, Mode::MASK, Some(earth)).cell,
         )?;
         let violations = track_violations(
             &times,
@@ -1753,26 +2476,32 @@ impl ConstraintEvaluator for StrayLightEvaluator {
         time_indices: Option<&[usize]>,
         target_roll: Option<f64>,
     ) -> PyResult<HashMap<String, Array2<f64>>> {
-        let (cells, n_times) = self.grid(
+        let (_, values) = self.mask_and_values(
             ephemeris,
             target_ras,
             target_decs,
             time_indices,
-            Mode::VALUES.at_roll(target_roll),
-            Self::values,
+            target_roll,
         )?;
-        Ok(Self::value_keys()
-            .into_iter()
-            .enumerate()
-            .map(|(key, name)| {
-                (
-                    name,
-                    Array2::from_shape_fn((target_ras.len(), n_times), |(i, j)| {
-                        cells[i * n_times + j][key]
-                    }),
-                )
-            })
-            .collect())
+        Ok(values)
+    }
+
+    fn fused_values_grid(
+        &self,
+        ephemeris: &dyn EphemerisBase,
+        target_ras: &[f64],
+        target_decs: &[f64],
+        time_indices: Option<&[usize]>,
+        target_roll: Option<f64>,
+    ) -> PyResult<Option<super::core::MaskAndValues>> {
+        self.mask_and_values(
+            ephemeris,
+            target_ras,
+            target_decs,
+            time_indices,
+            target_roll,
+        )
+        .map(Some)
     }
 
     fn name(&self) -> String {
@@ -1842,6 +2571,102 @@ mod tests {
             sun_v_mag_1au: config.sun_v_mag_1au,
             moon_v_mag_full: config.moon_v_mag_full,
         }
+    }
+
+    /// The device sums the Earth's integral in single precision. The margins
+    /// that decide when such a sum is trusted assume it is within a few parts
+    /// in 10^5 of the double-precision one.
+    #[test]
+    #[cfg(feature = "cubecl")]
+    #[ignore = "requires a hardware GPU adapter"]
+    fn device_sums_match_the_quadrature() {
+        // Steeper than the shared table, unevenly spaced, and near its floor
+        // far off axis.
+        let mut steep = table(false);
+        steep.off_axis_deg = vec![0.0, 0.5, 1.0, 2.0, 3.5, 6.0, 10.0, 20.0, 45.0, 90.0, 140.0];
+        steep.log10_pst = steep
+            .off_axis_deg
+            .iter()
+            .map(|&theta: &f64| {
+                steep
+                    .azimuth_deg
+                    .iter()
+                    .map(|&phi| Some(-1.0 - 2.0 * theta.sqrt() + 0.4 * phi.to_radians().sin()))
+                    .collect()
+            })
+            .collect();
+        let sun = [AU_TO_KM, 0.0, 0.0];
+        let mut worst: f64 = 0.0;
+        for (name, pst) in [
+            ("symmetric", table(true)),
+            ("full turn", table(false)),
+            ("steep", steep),
+        ] {
+            let mut worst_here: f64 = 0.0;
+            let evaluator = evaluator(&StrayLightConfig { pst, ..config() });
+            let table = crate::constraints::gpu::StrayTable {
+                off_axis: &evaluator.pst.off_axis.values,
+                azimuth: &evaluator.pst.azimuth.values,
+                ln_pst: &evaluator.pst.ln_pst,
+                floor: evaluator.pst.floor,
+                symmetric: evaluator.pst.symmetric,
+            };
+            // A low orbit near the terminator and a high one at a wide phase.
+            for earth in [[-1500.0, -6600.0, 900.0], [30_000.0, 9_000.0, -20_000.0]] {
+                let cap = SharedCap::earth(earth, sun);
+                let frames: Vec<Frame> = (0..240)
+                    .map(|i| {
+                        let z = 1.0 - 2.0 * (i as f64 + 0.5) / 240.0;
+                        let (sin, cos) = (i as f64 * 2.399_963).sin_cos();
+                        let r = (1.0 - z * z).sqrt();
+                        evaluator.frame([r * cos, r * sin, z], sun, None).0
+                    })
+                    .collect();
+                let cells: Vec<f32> = frames
+                    .iter()
+                    .flat_map(|frame| {
+                        [frame.boresight, frame.x, frame.y]
+                            .into_iter()
+                            .flatten()
+                            .chain([0.0])
+                    })
+                    .map(|v| v as f32)
+                    .collect();
+                for (levels, first, second) in [
+                    (
+                        [0, 1],
+                        SharedCap::device_count(0),
+                        SharedCap::device_count(1),
+                    ),
+                    ([2, 2], 0, SharedCap::device_count(2)),
+                ] {
+                    let mut samples = Vec::new();
+                    let coarse = match first {
+                        0 => 1.0,
+                        _ => cap.device_level(levels[0], &mut samples).1,
+                    };
+                    let unscale = [coarse, cap.device_level(levels[1], &mut samples).1];
+                    let sums = crate::constraints::gpu::dispatch_stray_sums(
+                        &table, first, second, &samples, &cells,
+                    )
+                    .unwrap();
+                    for (frame, sums) in frames.iter().zip(sums) {
+                        for (slot, &level) in levels.iter().enumerate().skip((first == 0) as usize)
+                        {
+                            let exact =
+                                evaluator.shared_cap_level(frame, cap.level(level)).weighted;
+                            assert!(exact > 0.0);
+                            worst_here =
+                                worst_here.max((sums[slot] * unscale[slot] / exact - 1.0).abs());
+                        }
+                    }
+                }
+            }
+            println!("{name}: worst relative error {worst_here:.2e}");
+            worst = worst.max(worst_here);
+        }
+        println!("worst relative error of a device sum: {worst:.2e}");
+        assert!(worst < 1e-4, "worst relative error {worst:e}");
     }
 
     #[test]
@@ -1914,7 +2739,7 @@ mod tests {
         // Sun-Earth-observer angle `phase_deg`, with the Sun 1 au from the Earth.
         let sun = add_scaled(earth, [-cos, sin, 0.0], AU_TO_KM);
         let (frame, _) = evaluator.frame(boresight, sun, None);
-        let report = evaluator.body_report(&frame, Body::Earth, earth, sun, earth, true);
+        let report = evaluator.body_report(&frame, Body::Earth, earth, sun, earth, true, None);
         let full = config.earth_albedo
             * 10f64.powf(-0.4 * config.sun_v_mag_1au)
             * (EARTH_MEAN_RADIUS_KM / distance_km).powi(2);
@@ -1986,7 +2811,15 @@ mod tests {
         let evaluator = evaluator(&config());
         let boresight = [0.0, 0.0, 1.0];
         let (frame, _) = evaluator.frame(boresight, sun_setting, None);
-        let half = evaluator.body_report(&frame, Body::Sun, sun_setting, sun_setting, earth, true);
+        let half = evaluator.body_report(
+            &frame,
+            Body::Sun,
+            sun_setting,
+            sun_setting,
+            earth,
+            true,
+            None,
+        );
         let whole = evaluator.body_report(
             &frame,
             Body::Sun,
@@ -1994,11 +2827,13 @@ mod tests {
             sun_setting,
             scaled(earth, -1.0),
             true,
+            None,
         );
         assert!(half.status == Status::Ok && whole.status == Status::Ok);
         assert!((half.lit_fraction - 0.5).abs() < 0.02);
         assert!((half.flux / whole.flux - 0.5).abs() < 0.05);
-        let gone = evaluator.body_report(&frame, Body::Sun, sun_behind, sun_behind, earth, true);
+        let gone =
+            evaluator.body_report(&frame, Body::Sun, sun_behind, sun_behind, earth, true, None);
         assert!(gone.status == Status::Occulted && gone.flux == 0.0);
     }
 
@@ -2014,7 +2849,7 @@ mod tests {
             let angle = limb - below * rho;
             let sun = scaled([angle.cos(), angle.sin(), 0.0], AU_TO_KM);
             let (frame, _) = evaluator.frame(boresight, sun, None);
-            evaluator.body_report(&frame, Body::Sun, sun, sun, earth, true)
+            evaluator.body_report(&frame, Body::Sun, sun, sun, earth, true, None)
         };
         let whole = at(-1.5);
         assert!(whole.status == Status::Ok && (whole.lit_fraction - 1.0).abs() < 1e-3);
@@ -2068,7 +2903,7 @@ mod tests {
         let (frame, _) = evaluator.frame(boresight, sun, None);
         // The Sun, half a degree across, 90 degrees off axis.
         let (disk, converged, _) =
-            evaluator.disk_integral(&frame, Body::Sun, sun, unit(sun), Occultation::None);
+            evaluator.disk_integral(&frame, Body::Sun, sun, unit(sun), Occultation::None, None);
         assert!(converged);
         assert_eq!(disk.lit_solid_angle, disk.weight);
         let centre = evaluator.pst_toward(&frame, unit(sun));

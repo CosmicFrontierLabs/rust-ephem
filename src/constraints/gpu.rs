@@ -1,5 +1,5 @@
 //! Optional CubeCL dispatch for angular masks and star catalogue searches.
-use super::angular_mask::{Angle, AngularBounds};
+use super::angular_mask::{Angle, AngularBounds, DirectionBounds};
 use ndarray::Array2;
 use pyo3::{exceptions::PyRuntimeError, PyResult};
 
@@ -51,6 +51,55 @@ pub(super) fn dispatch_angle_mask(
     #[cfg(not(feature = "cubecl"))]
     {
         let _ = (targets, times, row, angle, refine);
+        Err(PyRuntimeError::new_err(GPU_BUILD_REQUIRED))
+    }
+}
+
+/// The AND (`all`) or OR of `rules` in one kernel. `None` when the inputs
+/// are not bounded like unit vectors.
+pub(super) fn dispatch_fused_mask(
+    targets: &Array2<f64>,
+    rules: &[DirectionBounds],
+    all: bool,
+) -> PyResult<Option<Array2<bool>>> {
+    #[cfg(feature = "cubecl")]
+    return batch::fused_mask(targets, rules, all).map_err(PyRuntimeError::new_err);
+    #[cfg(not(feature = "cubecl"))]
+    {
+        let _ = (targets, rules, all);
+        Err(PyRuntimeError::new_err(GPU_BUILD_REQUIRED))
+    }
+}
+
+/// A point-source transmittance table as the stray-light kernel reads it:
+/// the natural log of the PST row by row over off-axis angle and azimuth,
+/// and the PST beyond the last row.
+#[cfg_attr(not(feature = "cubecl"), allow(dead_code))]
+pub(super) struct StrayTable<'a> {
+    pub(super) off_axis: &'a [f64],
+    pub(super) azimuth: &'a [f64],
+    pub(super) ln_pst: &'a [f64],
+    pub(super) floor: f64,
+    pub(super) symmetric: bool,
+}
+
+/// Sums of weight x PST over the Earth samples of two quadrature levels, in
+/// single precision, for each boresight of `cells` (ten values each: the
+/// telescope frame, then its epoch slot). `samples` holds `first + second`
+/// directions and weights per epoch slot.
+pub(super) fn dispatch_stray_sums(
+    table: &StrayTable<'_>,
+    first: usize,
+    second: usize,
+    samples: &[f32],
+    cells: &[f32],
+) -> PyResult<Vec<[f64; 2]>> {
+    #[cfg(feature = "cubecl")]
+    return batch::stray_sums(table, first, second, samples, cells)
+        .map_err(PyRuntimeError::new_err);
+    #[cfg(not(feature = "cubecl"))]
+    {
+        let _ = (table, first, second, samples, cells);
         Err(PyRuntimeError::new_err(GPU_BUILD_REQUIRED))
     }
 }

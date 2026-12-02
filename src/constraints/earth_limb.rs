@@ -55,55 +55,51 @@ struct EarthLimbEvaluator {
 }
 
 impl EarthLimbEvaluator {
+    /// The direction of the Earth's centre and the limb cosine bounds at
+    /// each selected epoch.
+    fn limb_bounds(
+        &self,
+        ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
+        time_indices: Option<&[usize]>,
+    ) -> PyResult<Vec<super::angular_mask::AngularBounds>> {
+        let (times_filtered, obs_filtered) =
+            extract_observer_ephemeris_data!(ephemeris, time_indices);
+        Ok((0..times_filtered.len())
+            .map(|t| {
+                let obs_pos = [
+                    obs_filtered[[t, 0]],
+                    obs_filtered[[t, 1]],
+                    obs_filtered[[t, 2]],
+                ];
+                let (min, max) = self.cos_bounds(vector_magnitude(&obs_pos));
+                let center = normalize_vector(&[-obs_pos[0], -obs_pos[1], -obs_pos[2]]);
+                (center, min, max)
+            })
+            .collect())
+    }
+
     fn mask_vectors(
         &self,
         ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
         target_unit_vectors: &Array2<f64>,
         time_indices: Option<&[usize]>,
     ) -> PyResult<Array2<bool>> {
-        // Extract and filter ephemeris data
-        let (times_filtered, obs_filtered) =
-            extract_observer_ephemeris_data!(ephemeris, time_indices);
-        // Earth radius in km
-
+        let bounds = self.limb_bounds(ephemeris, time_indices)?;
         if target_unit_vectors.ncols() != 3 {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "target_unit_vectors must have shape (N, 3)",
             ));
         }
 
-        let n_times = times_filtered.len();
-
-        // Pre-compute cosine thresholds and center unit vectors for each time point.
-        let mut cos_thresholds = vec![0.0; n_times];
-        let mut cos_max_thresholds = vec![None; n_times];
-        let mut center_units = vec![[0.0; 3]; n_times];
-
-        for t in 0..n_times {
-            let obs_pos = [
-                obs_filtered[[t, 0]],
-                obs_filtered[[t, 1]],
-                obs_filtered[[t, 2]],
-            ];
-
-            let r = vector_magnitude(&obs_pos);
-            (cos_thresholds[t], cos_max_thresholds[t]) = self.cos_bounds(r);
-            center_units[t] = normalize_vector(&[-obs_pos[0], -obs_pos[1], -obs_pos[2]]);
-        }
-
         // On an apparent view the catalogue cosine becomes the apparent one.
         if let Some(corrections) = super::core::target_corrections_at(ephemeris, time_indices) {
-            return super::core::apparent_mask(
-                target_unit_vectors,
-                &center_units,
-                &corrections,
-                |t| (cos_thresholds[t], cos_max_thresholds[t]),
-            );
+            let centers: Vec<[f64; 3]> = bounds.iter().map(|bound| bound.0).collect();
+            return super::core::apparent_mask(target_unit_vectors, &centers, &corrections, |t| {
+                (bounds[t].1, bounds[t].2)
+            });
         }
 
-        super::angular_mask::direction_mask(target_unit_vectors, n_times, |t| {
-            (center_units[t], cos_thresholds[t], cos_max_thresholds[t])
-        })
+        super::angular_mask::direction_mask(target_unit_vectors, bounds.len(), |t| bounds[t])
     }
 
     /// Angle (degrees) from the Earth's centre to its limb as seen from an
@@ -335,29 +331,29 @@ impl ConstraintEvaluator for EarthLimbEvaluator {
             limb_offsets[t] = self.limb_offset_deg(vector_magnitude(&obs_pos));
         }
 
-        let mut earth_limb_angle_deg = Array2::<f64>::zeros((n_targets, n_times));
         // On an apparent view the catalogue cosine becomes the apparent one.
-        if let Some(corrections) = super::core::target_corrections_at(ephemeris, time_indices) {
-            earth_limb_angle_deg = super::core::apparent_cosine_grid(
+        let earth_limb_angle_deg = if let Some(corrections) =
+            super::core::target_corrections_at(ephemeris, time_indices)
+        {
+            super::core::apparent_cosine_grid(
                 &target_vectors,
                 &center_units,
                 &corrections,
                 |t, cos_angle| cos_angle.clamp(-1.0, 1.0).acos().to_degrees() - limb_offsets[t],
-            );
+            )
         } else {
-            for i in 0..n_targets {
+            super::core::value_grid(n_targets, n_times, |i, row| {
                 let target_vec = [
                     target_vectors[[i, 0]],
                     target_vectors[[i, 1]],
                     target_vectors[[i, 2]],
                 ];
-                for t in 0..n_times {
+                for (t, cell) in row.iter_mut().enumerate() {
                     let cos_angle = dot_product(&target_vec, &center_units[t]);
-                    earth_limb_angle_deg[[i, t]] =
-                        cos_angle.clamp(-1.0, 1.0).acos().to_degrees() - limb_offsets[t];
+                    *cell = cos_angle.clamp(-1.0, 1.0).acos().to_degrees() - limb_offsets[t];
                 }
-            }
-        }
+            })
+        };
 
         let mut values = HashMap::new();
         values.insert("earth_limb_angle_deg".to_string(), earth_limb_angle_deg);
@@ -383,6 +379,20 @@ impl ConstraintEvaluator for EarthLimbEvaluator {
 
     fn applies_target_corrections(&self) -> bool {
         true
+    }
+
+    fn direction_bounds(
+        &self,
+        ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
+        time_indices: Option<&[usize]>,
+    ) -> PyResult<Option<super::angular_mask::DirectionBounds>> {
+        if super::core::target_corrections_at(ephemeris, time_indices).is_some() {
+            return Ok(None);
+        }
+        Ok(Some(super::angular_mask::DirectionBounds {
+            epochs: self.limb_bounds(ephemeris, time_indices)?,
+            angle: super::angular_mask::Angle::Direction,
+        }))
     }
 
     fn in_constraint_batch_unit_vectors(

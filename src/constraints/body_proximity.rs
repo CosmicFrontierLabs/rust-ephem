@@ -232,15 +232,24 @@ impl BodyProximityEvaluator {
         body: &Array2<f64>,
         observer: &Array2<f64>,
     ) -> pyo3::PyResult<Array2<bool>> {
+        let epochs = self.circle_bounds(body, observer);
+        super::angular_mask::angular_grid(targets, &epochs, super::angular_mask::Angle::Direction)
+    }
+
+    /// The body's direction and the circle's cosine bounds at each epoch.
+    fn circle_bounds(
+        &self,
+        body: &Array2<f64>,
+        observer: &Array2<f64>,
+    ) -> Vec<super::angular_mask::AngularBounds> {
         let min = self.min_angle_deg.to_radians().cos();
         let max = self.max_angle_deg.map(|v| v.to_radians().cos());
-        let epochs: Vec<_> = (0..body.nrows())
+        (0..body.nrows())
             .map(|t| match Self::relative_direction(body, observer, t) {
                 Some(direction) => (direction, min, max),
                 None => ([0.0; 3], 1.0, None),
             })
-            .collect();
-        super::angular_mask::angular_grid(targets, &epochs, super::angular_mask::Angle::Direction)
+            .collect()
     }
 
     fn polygon_mask(
@@ -532,6 +541,26 @@ impl ConstraintEvaluator for BodyProximityEvaluator {
 
         let targets = radec_to_unit_vectors_batch(target_ras, target_decs);
         self.circle_mask(&targets, &body_positions_slice, &observer_positions_slice)
+    }
+
+    fn direction_bounds(
+        &self,
+        ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
+        time_indices: Option<&[usize]>,
+    ) -> pyo3::PyResult<Option<super::angular_mask::DirectionBounds>> {
+        if self.fov_polygon.is_some() {
+            return Ok(None);
+        }
+        let mut body = self.body_positions(ephemeris)?;
+        let mut observer = ephemeris.get_gcrs_positions()?;
+        if let Some(indices) = time_indices {
+            body = body.select(ndarray::Axis(0), indices);
+            observer = observer.select(ndarray::Axis(0), indices);
+        }
+        Ok(Some(super::angular_mask::DirectionBounds {
+            epochs: self.circle_bounds(&body, &observer),
+            angle: super::angular_mask::Angle::Direction,
+        }))
     }
 
     fn in_constraint_batch_unit_vectors(

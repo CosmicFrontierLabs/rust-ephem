@@ -807,6 +807,9 @@ impl EvaluationRoll {
     }
 }
 
+/// A violation mask with the named value grids computed alongside it.
+pub type MaskAndValues = (Array2<bool>, HashMap<String, Array2<f64>>);
+
 /// A roll-independent leaf that computes its mask and its continuous value together.
 pub struct LeafValueGrid {
     pub violated: Array2<bool>,
@@ -823,6 +826,21 @@ pub trait ConstraintEvaluator: Send + Sync {
         _target_decs: &[f64],
         _time_indices: Option<&[usize]>,
     ) -> PyResult<Option<LeafValueGrid>> {
+        Ok(None)
+    }
+
+    /// The violation mask and the named values of a leaf that computes both
+    /// in one evaluation, at spacecraft roll `target_roll` or without one. The
+    /// mask is the one `in_constraint_batch` (or `in_constraint_batch_at_roll`)
+    /// returns, and the values those of `compute_named_values_at_roll`.
+    fn fused_values_grid(
+        &self,
+        _ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
+        _target_ras: &[f64],
+        _target_decs: &[f64],
+        _time_indices: Option<&[usize]>,
+        _target_roll: Option<f64>,
+    ) -> PyResult<Option<MaskAndValues>> {
         Ok(None)
     }
 
@@ -1276,6 +1294,17 @@ pub trait ConstraintEvaluator: Send + Sync {
         self.in_constraint_batch(ephemeris, target_ras, target_decs, time_indices)
     }
 
+    /// The per-epoch directions and cosine bounds of this rule, when its
+    /// batch mask on `ephemeris` is exactly that bounds test of each target's
+    /// catalogue unit vector. AND and OR evaluate such children in one pass.
+    fn direction_bounds(
+        &self,
+        _ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
+        _time_indices: Option<&[usize]>,
+    ) -> PyResult<Option<super::angular_mask::DirectionBounds>> {
+        Ok(None)
+    }
+
     /// Sweep `n_roll_samples` roll angles and return targets that are violated at *every* roll
     /// (i.e., no clear roll exists).  Used by `in_constraint_batch(target_rolls=None)`.
     ///
@@ -1708,65 +1737,66 @@ pub(crate) fn compute_angle_deg_batch_on(
     )
 }
 
+/// A targets x times grid of values. `fill(i, row)` writes the row of target
+/// `i`. Rows are shared across the cores for a large grid.
+pub(crate) fn value_grid(
+    n_targets: usize,
+    n_times: usize,
+    fill: impl Fn(usize, &mut [f64]) + Sync,
+) -> Array2<f64> {
+    use rayon::prelude::*;
+
+    let mut cells = vec![0.0; n_targets * n_times];
+    if n_times > 0 {
+        let row = |(i, row): (usize, &mut [f64])| fill(i, row);
+        if should_parallelize(cells.len(), PARALLEL_MIN_GRID_CELLS) {
+            cells.par_chunks_mut(n_times).enumerate().for_each(row);
+        } else {
+            cells.chunks_mut(n_times).enumerate().for_each(row);
+        }
+    }
+    Array2::from_shape_vec((n_targets, n_times), cells).expect("one cell per target and time")
+}
+
+/// The angle in degrees between each target's unit vector (a row of
+/// `targets`) and each of `directions`.
+pub(crate) fn angle_deg_grid(targets: &Array2<f64>, directions: &[[f64; 3]]) -> Array2<f64> {
+    value_grid(targets.nrows(), directions.len(), |i, row| {
+        let target = [targets[[i, 0]], targets[[i, 1]], targets[[i, 2]]];
+        for (cell, unit) in row.iter_mut().zip(directions) {
+            let cos_angle = target[0] * unit[0] + target[1] * unit[1] + target[2] * unit[2];
+            *cell = cos_angle.clamp(-1.0, 1.0).acos().to_degrees();
+        }
+    })
+}
+
 pub(crate) fn compute_angle_deg_batch(
     target_ras: &[f64],
     target_decs: &[f64],
     body_positions: &Array2<f64>,
     observer_positions: &Array2<f64>,
 ) -> Array2<f64> {
-    let n_targets = target_ras.len();
-    let n_times = body_positions.nrows();
     let target_vectors =
         crate::utils::vector_math::radec_to_unit_vectors_batch(target_ras, target_decs);
-
-    let mut result = Array2::<f64>::zeros((n_targets, n_times));
-
-    for t in 0..n_times {
-        let body_pos = [
-            body_positions[[t, 0]],
-            body_positions[[t, 1]],
-            body_positions[[t, 2]],
-        ];
-        let obs_pos = [
-            observer_positions[[t, 0]],
-            observer_positions[[t, 1]],
-            observer_positions[[t, 2]],
-        ];
-
-        let body_rel = [
-            body_pos[0] - obs_pos[0],
-            body_pos[1] - obs_pos[1],
-            body_pos[2] - obs_pos[2],
-        ];
-        let body_dist =
-            (body_rel[0] * body_rel[0] + body_rel[1] * body_rel[1] + body_rel[2] * body_rel[2])
-                .sqrt();
-        let body_unit = if body_dist > 0.0 {
-            [
-                body_rel[0] / body_dist,
-                body_rel[1] / body_dist,
-                body_rel[2] / body_dist,
-            ]
-        } else {
-            [1.0, 0.0, 0.0]
-        };
-
-        for target_idx in 0..n_targets {
-            let target_vec = [
-                target_vectors[[target_idx, 0]],
-                target_vectors[[target_idx, 1]],
-                target_vectors[[target_idx, 2]],
-            ];
-
-            let cos_angle = target_vec[0] * body_unit[0]
-                + target_vec[1] * body_unit[1]
-                + target_vec[2] * body_unit[2];
-
-            result[[target_idx, t]] = cos_angle.clamp(-1.0, 1.0).acos().to_degrees();
-        }
-    }
-
-    result
+    let bodies: Vec<[f64; 3]> = (0..body_positions.nrows())
+        .map(|t| {
+            let body_rel: [f64; 3] =
+                std::array::from_fn(|j| body_positions[[t, j]] - observer_positions[[t, j]]);
+            let body_dist =
+                (body_rel[0] * body_rel[0] + body_rel[1] * body_rel[1] + body_rel[2] * body_rel[2])
+                    .sqrt();
+            if body_dist > 0.0 {
+                [
+                    body_rel[0] / body_dist,
+                    body_rel[1] / body_dist,
+                    body_rel[2] / body_dist,
+                ]
+            } else {
+                [1.0, 0.0, 0.0]
+            }
+        })
+        .collect();
+    angle_deg_grid(&target_vectors, &bodies)
 }
 
 // Helper function for tracking violation windows

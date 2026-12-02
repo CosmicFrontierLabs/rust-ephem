@@ -37,7 +37,11 @@ pub(super) type GroupedRolls<'a> = (&'a [f64], &'a std::collections::BTreeMap<u6
 
 /// Cells of the target x time grid evaluated at a time when only a summary
 /// of each target's row is kept.
-const REDUCE_BLOCK_CELLS: usize = 1 << 22;
+const REDUCE_BLOCK_CELLS: usize = 1 << 24;
+
+/// Fewest cells of such a block whose rows are summarised across the cores.
+/// Scanning a row costs about a nanosecond per cell or less.
+const REDUCE_PARALLEL_MIN_CELLS: usize = 262_144;
 
 /// Cells of an apparent grid evaluated as paired elements in one call.
 const APPARENT_PAIRED_BLOCK_CELLS: usize = 1 << 20;
@@ -501,11 +505,13 @@ impl PyConstraint {
         Ok(result)
     }
 
-    /// Hand `reduce` each row of the grid `in_constraint_batch` returns, in
-    /// target order, without holding the grid: targets are evaluated in blocks
-    /// of about `REDUCE_BLOCK_CELLS` cells. Returns the number of times.
+    /// Summarise each row of the grid `in_constraint_batch` returns with
+    /// `summarise`, and hand the summaries to `collect` in target order,
+    /// without holding the grid: targets are evaluated in blocks of about
+    /// `REDUCE_BLOCK_CELLS` cells, and a block's rows are summarised across
+    /// the cores. Returns the number of times.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn reduce_rows(
+    pub(super) fn reduce_rows<T: Send>(
         &self,
         py: Python,
         ephemeris: &Py<PyAny>,
@@ -516,7 +522,8 @@ impl PyConstraint {
         target_rolls: Option<Vec<f64>>,
         n_roll_samples: usize,
         apparent: bool,
-        mut reduce: impl FnMut(ndarray::ArrayView1<bool>),
+        summarise: impl Fn(&[bool]) -> T + Sync,
+        mut collect: impl FnMut(T),
     ) -> PyResult<usize> {
         Self::validate_n_roll_samples(n_roll_samples)?;
         let target_ras = extract_f64s(target_ras, "target_ras")?;
@@ -557,7 +564,21 @@ impl PyConstraint {
                     n_roll_samples,
                     apparent,
                 )?;
-                mask.rows().into_iter().for_each(&mut reduce);
+                let summaries: Vec<T> = match mask.as_slice() {
+                    Some(cells) if n_times > 0 => {
+                        if should_parallelize(cells.len(), REDUCE_PARALLEL_MIN_CELLS) {
+                            cells.par_chunks(n_times).map(&summarise).collect()
+                        } else {
+                            cells.chunks(n_times).map(&summarise).collect()
+                        }
+                    }
+                    _ => mask
+                        .rows()
+                        .into_iter()
+                        .map(|row| summarise(&row.to_vec()))
+                        .collect(),
+                };
+                summaries.into_iter().for_each(&mut collect);
             }
             Ok(n_times)
         })
@@ -1095,6 +1116,15 @@ impl PyConstraint {
                 named,
                 HashMap::from([(grid.key.to_owned(), grid.values)]),
             )
+        } else if let Some((violated, values)) = evaluator.fused_values_grid(
+            ephemeris,
+            target_ras,
+            target_decs,
+            time_indices,
+            target_roll,
+        )? {
+            let tag = crate::constraints::core::value_key_prefix(&evaluator.name());
+            (violated.clone(), HashMap::from([(tag, violated)]), values)
         } else {
             let swept = if let Some(roll) = target_roll {
                 evaluator.in_constraint_batch_with_causes(

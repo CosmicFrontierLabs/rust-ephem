@@ -252,6 +252,25 @@ impl ConstraintEvaluator for SunProximityEvaluator {
         true
     }
 
+    fn direction_bounds(
+        &self,
+        ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
+        time_indices: Option<&[usize]>,
+    ) -> PyResult<Option<super::angular_mask::DirectionBounds>> {
+        if super::core::target_corrections_at(ephemeris, time_indices).is_some() {
+            return Ok(None);
+        }
+        let (times, sun, observer) = extract_standard_ephemeris_data!(ephemeris, time_indices);
+        let min = self.min_angle_deg.to_radians().cos();
+        let max = self.max_angle_deg.map(|max| max.to_radians().cos());
+        Ok(Some(super::angular_mask::DirectionBounds {
+            epochs: (0..times.len())
+                .map(|t| (geometric_sun_direction(&sun, &observer, t), min, max))
+                .collect(),
+            angle: super::angular_mask::Angle::Direction,
+        }))
+    }
+
     fn in_constraint_batch_unit_vectors(
         &self,
         ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,

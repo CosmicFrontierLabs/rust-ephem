@@ -281,6 +281,28 @@ impl ConstraintEvaluator for MoonProximityEvaluator {
         true
     }
 
+    fn direction_bounds(
+        &self,
+        ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
+        time_indices: Option<&[usize]>,
+    ) -> PyResult<Option<super::angular_mask::DirectionBounds>> {
+        if ephemeris.target_corrections().is_some() {
+            return Ok(None);
+        }
+        let (_times, moon, observer) =
+            extract_body_ephemeris_data!(ephemeris, time_indices, get_moon_positions_at_indices);
+        Ok(Some(super::angular_mask::DirectionBounds {
+            epochs: (0..moon.nrows())
+                .map(|t| {
+                    let (unit, dist) = moon_direction(&moon, &observer, t);
+                    let (min, max) = self.cos_thresholds(self.limb_offset_deg(dist));
+                    (unit, min, max)
+                })
+                .collect(),
+            angle: super::angular_mask::Angle::Direction,
+        }))
+    }
+
     fn in_constraint_batch_unit_vectors(
         &self,
         ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
@@ -330,12 +352,19 @@ impl ConstraintEvaluator for MoonProximityEvaluator {
         );
         let mut values = HashMap::new();
         if self.from_limb {
-            let mut limb_angle_deg = angle_deg.clone();
-            for t in 0..moon_positions_slice.nrows() {
-                let (_, dist) = moon_direction(&moon_positions_slice, &observer_positions_slice, t);
-                let offset = self.limb_offset_deg(dist);
-                limb_angle_deg.column_mut(t).mapv_inplace(|a| a - offset);
-            }
+            let offsets: Vec<f64> = (0..moon_positions_slice.nrows())
+                .map(|t| {
+                    let (_, dist) =
+                        moon_direction(&moon_positions_slice, &observer_positions_slice, t);
+                    self.limb_offset_deg(dist)
+                })
+                .collect();
+            let limb_angle_deg =
+                super::core::value_grid(angle_deg.nrows(), angle_deg.ncols(), |i, row| {
+                    for (t, cell) in row.iter_mut().enumerate() {
+                        *cell = angle_deg[[i, t]] - offsets[t];
+                    }
+                });
             values.insert("moon_limb_angle_deg".to_string(), limb_angle_deg);
         }
         values.insert("moon_angle_deg".to_string(), angle_deg);
