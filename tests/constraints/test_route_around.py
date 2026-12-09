@@ -234,6 +234,32 @@ def crossing(
     )
 
 
+def test_equal_length_detours_do_not_turn_on_rounding(
+    ephemeris: GroundEphemeris,
+) -> None:
+    # Either side of an arc through the Sun is clear and the same length: the
+    # last bits of the endpoints must not decide which side is returned.
+    constraint = SunConstraint(min_angle=45)
+    a, b = crossing(ephemeris)
+    first = constraint.route_around(ephemeris, *a, *b, index=3, grow_margin=True)
+    assert first.waypoint is not None
+    normal = unit(np.cross(vec(*a), vec(*b)))
+    assert float(vec(*first.waypoint) @ normal) > 0
+    rng = np.random.default_rng(7)
+    for _ in range(200):
+        d = rng.uniform(-1e-12, 1e-12, 4)
+        result = constraint.route_around(
+            ephemeris,
+            a[0] + d[0],
+            a[1] + d[1],
+            b[0] + d[2],
+            b[1] + d[3],
+            index=3,
+            grow_margin=True,
+        )
+        assert result.waypoint == pytest.approx(first.waypoint, rel=0, abs=1e-6)
+
+
 @pytest.mark.parametrize("samples", [2, 4])
 def test_faithful_mode_returns_an_optimal_reference_candidate(
     ephemeris: GroundEphemeris, samples: int

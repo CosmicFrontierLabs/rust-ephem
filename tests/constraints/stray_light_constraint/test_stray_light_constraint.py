@@ -139,6 +139,22 @@ class ReferenceTable:
             log = np.concatenate([log, log[:, :1]], axis=1)
         self.azimuth, self.log = azimuth, log
 
+    def max_between(self, low_deg: float, high_deg: float) -> float:
+        """The largest PST of the rows bracketing the off-axis angles from
+        `low_deg` to `high_deg`, at any azimuth."""
+        if low_deg > self.off_axis[-1]:
+            return float(10.0**self.floor_log)
+        top = len(self.off_axis) - 2
+
+        def row(deg: float) -> int:
+            clamped = min(max(deg, self.off_axis[0]), self.off_axis[-1])
+            return int(
+                min(max(np.searchsorted(self.off_axis, clamped, "right") - 1, 0), top)
+            )
+
+        first, last = row(low_deg), row(max(high_deg, low_deg)) + 1
+        return float(10.0 ** np.max(self.log[first : last + 1]))
+
     def __call__(self, polar: Array, azimuth: Array) -> Array:
         if self.symmetric:
             folded = np.abs(azimuth) % 360.0
@@ -513,6 +529,7 @@ class Reference:
             "pst_mean": np.nan,
             "lit_fraction": np.nan,
             "quadrature_error": np.nan,
+            "flux_is_upper_bound": 0.0,
             "status": float(status_of.IN_FIELD),
         }
         dark = False
@@ -611,24 +628,56 @@ class Reference:
             if above_limb and name == "moon"
             else status_of.UNCONVERGED
         )
-        status = (
-            status_of.IN_FIELD
-            if in_field
-            else unseen
-            if partly and current.lit == 0
-            else status_of.FIRST_CELL
-            if limb < self.c.pst.off_axis_deg[1]
-            else status_of.UNCONVERGED
-            if not converged
-            else status_of.OK
-        )
+        first_cell = limb < self.c.pst.off_axis_deg[1]
+        mean = current.mean
+        if in_field:
+            status = status_of.IN_FIELD
+        elif partly and current.lit == 0:
+            status = unseen
+        elif first_cell:
+            status = status_of.FIRST_CELL
+        elif not converged and partly:
+            status = status_of.UNCONVERGED
+        else:
+            status = status_of.OK
+            if not converged:
+                # An upper bound: all of the body's light at the largest PST
+                # the table holds over its disk.
+                mean = self.pst.max_between(limb, separation + rho)
+                info["flux_is_upper_bound"] = 1.0
+        if status == status_of.UNCONVERGED and partly and not first_cell:
+            # A partly hidden body that did not converge takes the level of
+            # the whole body with nothing in front of it.
+
+            def bare(k: int) -> Level:
+                if name == "sun":
+                    return self.sun_level(b, y, x, centre, n_a << k, n_b << k, None)
+                return self.cap_level(
+                    b, y, x, centre, radius, unit(sunward), n_a << k, n_b << k, None
+                )
+
+            whole_disk = bare(0)
+            for k in range(1, 5):
+                finer = bare(k)
+                new, old = signal(finer), signal(whole_disk)
+                whole_change = 0.0 if new == old else abs(new - old) / abs(new)
+                whole_disk = finer
+                if whole_change <= 0.02:
+                    break
+            status = status_of.OK
+            info["flux_is_upper_bound"] = 1.0
+            mean = (
+                whole_disk.mean
+                if whole_change <= 0.02
+                else self.pst.max_between(limb, separation + rho)
+            )
         info.update(
-            pst_mean=current.mean,
+            pst_mean=mean,
             lit_fraction=min(current.lit / disk, 1.0),
             quadrature_error=change,
             status=float(status),
         )
-        flux = float(10.0 ** (-0.4 * info["v_mag"]) * current.mean)
+        flux = float(10.0 ** (-0.4 * info["v_mag"]) * mean)
         return flux, status.is_valid, info
 
     def __call__(
@@ -692,7 +741,7 @@ def reference_values(
 def assert_values_match(values: dict[str, Any], expected: dict[str, Array]) -> None:
     """Every reported value against the reference."""
     assert set(values) == set(expected)
-    assert len(values) == 5 + 4 + 3 * 12
+    assert len(values) == 5 + 4 + 3 * 13
     for key, reference in expected.items():
         mine = np.asarray(values[key])
         if key.endswith("azimuth_deg") or key == "roll_deg":
@@ -2321,3 +2370,53 @@ class TestStrayLightConstraintModel:
         config["pst"]["log10_pst"] = [[-1.0], [-2.0]]
         # The remaining fields take their defaults.
         assert "StrayLight" in repr(re.Constraint.from_json(json.dumps(config)))
+
+
+def test_a_disk_across_the_last_row_is_bounded_not_rejected(ephem: Any) -> None:
+    """Beyond its last off-axis row the table is its floor. An Earth lying
+    across that row is a step the quadrature may not settle on: the Earth
+    then takes all of its light at the largest PST over its disk, an upper
+    bound, and the pointing keeps a prediction."""
+    off_axis = np.arange(0.0, 141.0, 5.0)
+    log = np.full((len(off_axis), 2), -6.0)
+    log[0, 0] = -12.0  # the floor, six decades below the last row
+    table = PointSourceTransmittance(
+        off_axis_deg=off_axis.tolist(),
+        azimuth_deg=[0.0, 180.0],
+        log10_pst=log.tolist(),
+        azimuth_symmetric=True,
+    )
+    constraint = StrayLightConstraint(pst=table, conversion_factor=CONVERSION)
+    bodies = bodies_at(ephem, np.arange(N))
+    distance = np.linalg.norm(bodies["earth"], axis=1)
+    near = np.flatnonzero(distance < 60000.0)[::7][:6]
+    assert len(near) >= 3
+    ra, dec, rows = [], [], []
+    for row in near:
+        earth, sun = bodies["earth"][row], bodies["sun"][row]
+        nadir = unit(earth)
+        across = unit(np.cross(nadir, unit(sun)))
+        radius = np.degrees(np.arcsin(RADIUS_KM["earth"] / distance[row]))
+        # From half the disk inside the last row to a sliver of it.
+        for offset in np.concatenate(
+            [np.linspace(0.0, 0.9, 10), np.linspace(0.9, 0.999, 40)]
+        ):
+            angle = np.radians(140.0 + offset * radius)
+            a, d = radec_of(np.cos(angle) * nadir + np.sin(angle) * across)
+            ra.append(a)
+            dec.append(d)
+            rows.append(int(row))
+    result = evaluate(constraint, ephem, np.array(ra), np.array(dec), rows)
+    values = result.constraint_values
+    expected = reference_values(constraint, ephem, np.array(ra), np.array(dec), rows)
+    assert_values_match(values, expected)
+    status = re.StrayLightStatus
+    earth = np.asarray(values["earth_status"]).astype(int)
+    assert status.UNCONVERGED not in earth
+    bounded = (earth == status.OK) & (
+        np.asarray(values["earth_quadrature_error"]) > 0.02
+    )
+    assert bounded.any()
+    np.testing.assert_array_equal(values["earth_flux_is_upper_bound"], bounded)
+    np.testing.assert_allclose(np.asarray(values["earth_pst_mean"])[bounded], 1e-6)
+    assert np.isfinite(np.asarray(values["earth_stray_light_ratio"])[bounded]).all()
