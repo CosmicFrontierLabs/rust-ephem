@@ -2512,7 +2512,8 @@ class StrayLightStatus(int, Enum):
     ``sun_status``, ``earth_status`` and ``moon_status`` values of
     :class:`StrayLightConstraint`."""
 
-    #: A converged prediction.
+    #: A converged prediction, or an upper bound where the integral over the
+    #: body did not converge.
     OK = 0
     #: No sunlit surface is visible. The body contributes nothing; it counts
     #: as a prediction.
@@ -2521,7 +2522,8 @@ class StrayLightStatus(int, Enum):
     IN_FIELD = 2
     #: The nearest limb is inside the first off-axis cell of the table.
     FIRST_CELL = 3
-    #: The integral over the body did not converge.
+    #: The integral over the body did not converge and no upper bound could be
+    #: given.
     UNCONVERGED = 4
     #: The Earth hides the whole body. It contributes nothing; it counts as a
     #: prediction.

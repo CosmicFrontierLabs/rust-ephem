@@ -86,9 +86,11 @@
 //! no sunlit surface, or wholly hidden by the Earth, is valid and contributes
 //! nothing; neither needs the integral.
 //!
-//! A body the Earth partly hides, whose integral over the part in view did
-//! not converge, is given the level of the whole body with nothing in front
-//! of it where that integral converges: an upper bound on what it sends.
+//! A body whose integral did not converge is given an upper bound, so the
+//! status stays valid and `<body>_quadrature_error` is above the tolerance.
+//! One the Earth partly hides takes the level of the whole body with nothing
+//! in front of it. A whole body takes all of its light at the largest PST the
+//! table holds over the off-axis angles of its disk.
 
 use super::core::{
     track_violations, ConstraintConfig, ConstraintEvaluator, ConstraintResult, EvaluationRoll,
@@ -538,6 +540,23 @@ impl PstTable {
             + u * ((1.0 - v) * at(i + 1, j) + v * at(i + 1, j + 1)))
         .exp()
     }
+
+    /// The largest PST the table gives anywhere from off-axis angle `low_deg`
+    /// to `high_deg`, at any azimuth. The lookup interpolates between the
+    /// rows that bracket an angle, so the largest entry of those rows bounds
+    /// it.
+    fn max_between(&self, low_deg: f64, high_deg: f64) -> f64 {
+        if low_deg > self.off_axis.last() {
+            return self.floor;
+        }
+        let clamp = |deg: f64| deg.clamp(self.off_axis.first(), self.off_axis.last());
+        let first = self.off_axis.bracket(clamp(low_deg)).0;
+        let last = self.off_axis.bracket(clamp(high_deg.max(low_deg))).0 + 1;
+        self.ln_pst[first * self.columns..(last + 1) * self.columns]
+            .iter()
+            .fold(f64::NEG_INFINITY, |max, &ln| max.max(ln))
+            .exp()
+    }
 }
 
 // ─── Zodiacal light ───────────────────────────────────────────────────────────
@@ -725,7 +744,8 @@ enum Occultation {
 /// are what `<body>_status` reports.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Status {
-    /// A converged prediction.
+    /// A converged prediction, or an upper bound where the quadrature did
+    /// not converge.
     Ok = 0,
     /// No sunlit surface is visible: no contribution. Valid.
     Dark = 1,
@@ -733,7 +753,7 @@ enum Status {
     InField = 2,
     /// The nearest limb is inside the first off-axis cell of the table.
     FirstCell = 3,
-    /// The quadrature did not converge.
+    /// The quadrature did not converge and the body has no upper bound.
     Unconverged = 4,
     /// The Earth hides the whole body: no contribution. Valid.
     Occulted = 5,
@@ -1649,9 +1669,20 @@ impl StrayLightEvaluator {
             }
         } else if report.limb_deg < self.pst.first_cell_deg {
             Status::FirstCell
-        } else if !converged {
+        } else if !converged && partly {
             Status::Unconverged
         } else {
+            if !converged {
+                // The levels did not agree, as where the disk lies across
+                // the table's last row. All of the body's light at the
+                // largest PST the table holds over the disk is an upper
+                // bound, and the body's level.
+                report.pst_mean = self.pst.max_between(
+                    report.limb_deg,
+                    report.separation_deg + report.angular_radius_deg,
+                );
+                report.flux = 10f64.powf(-0.4 * report.v_mag) * report.pst_mean;
+            }
             Status::Ok
         };
         report
@@ -1860,11 +1891,11 @@ impl StrayLightEvaluator {
         if !change.is_finite() {
             return Verdict::Doubt;
         }
-        // Plainly not converged: refine, or at the last level report the
-        // quadrature as unconverged, which is a violation.
+        // Plainly not converged: refine, or at the last level leave it to
+        // the integral here, which bounds a body that does not converge.
         if change > QUADRATURE_RTOL + DEVICE_CHANGE_MARGIN {
             return if level == MAX_REFINEMENTS {
-                Verdict::Decided(true)
+                Verdict::Doubt
             } else {
                 Verdict::Deeper
             };

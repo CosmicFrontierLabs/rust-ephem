@@ -1666,13 +1666,17 @@ constants, so this one number is all the radiometry the constraint needs.
 
    Integer enum behind ``sun_status``, ``earth_status`` and ``moon_status``.
 
-   - ``OK`` (0): a converged prediction
+   - ``OK`` (0): a converged prediction, or an upper bound where the integral
+     over the body did not converge (``<body>_quadrature_error`` is then above
+     the tolerance): the whole body's light where the Earth hides part of it,
+     else all of its light at the largest PST the table holds over its disk
    - ``DARK`` (1): no sunlit surface is visible; the body contributes
      nothing, which counts as a prediction
    - ``IN_FIELD`` (2): the nearest limb is within ``in_field_deg`` of the boresight
    - ``FIRST_CELL`` (3): the nearest limb is inside the first off-axis cell of
      the table
-   - ``UNCONVERGED`` (4): the integral over the body did not converge
+   - ``UNCONVERGED`` (4): the integral over the body did not converge and no
+     upper bound could be given
    - ``OCCULTED`` (5): the Earth hides the whole body; it contributes nothing,
      which counts as a prediction
 
