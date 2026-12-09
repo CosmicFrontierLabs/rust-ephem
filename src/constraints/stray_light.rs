@@ -85,6 +85,10 @@
 //! cell of the table, or when the quadrature did not converge. A body showing
 //! no sunlit surface, or wholly hidden by the Earth, is valid and contributes
 //! nothing; neither needs the integral.
+//!
+//! A body the Earth partly hides, whose integral over the part in view did
+//! not converge, is given the level of the whole body with nothing in front
+//! of it where that integral converges: an upper bound on what it sends.
 
 use super::core::{
     track_violations, ConstraintConfig, ConstraintEvaluator, ConstraintResult, EvaluationRoll,
@@ -1679,7 +1683,34 @@ impl StrayLightEvaluator {
                     integrand.occultation,
                     shared,
                 );
-                self.body_finish(&integrand, disk, converged, error)
+                let report = self.body_finish(&integrand, disk, converged, error);
+                if report.status != Status::Unconverged || !integrand.partly || integrand.in_field {
+                    return report;
+                }
+                // The Earth's limb across a thin crescent can leave the
+                // integral unsettled. The whole body, with nothing in front
+                // of it, sends at least as much: where its integral
+                // converges, that is the body's level, an upper bound.
+                let whole = Integrand {
+                    report: integrand.report,
+                    occultation: Occultation::None,
+                    partly: false,
+                    ..*integrand
+                };
+                let (disk, converged, error) = self.disk_integral(
+                    frame,
+                    body,
+                    whole.centre,
+                    whole.to_sun,
+                    whole.occultation,
+                    shared,
+                );
+                let bound = self.body_finish(&whole, disk, converged, error);
+                if bound.status == Status::Ok {
+                    bound
+                } else {
+                    report
+                }
             }
         }
     }
