@@ -2621,8 +2621,9 @@ class StrayLightConstraint(RustConstraintMixin):
     **Validity.** There is no prediction, and the constraint is violated, when
     a body's nearest limb is within ``in_field_deg`` of the boresight (direct
     light), when that limb lies inside the first off-axis cell of the table,
-    when the integral over a body does not converge, or when the tabulated
-    zodi has no entry for the pointing. ``constraint_values`` are NaN in those
+    when a body's integral fails to converge and no upper bound is available,
+    or when the tabulated zodi has no entry for the pointing.
+    ``constraint_values`` are NaN in those
     cases. A body showing no sunlit surface, or wholly hidden by the Earth, is
     a valid prediction of zero.
 
@@ -2647,6 +2648,11 @@ class StrayLightConstraint(RustConstraintMixin):
       brightness-weighted mean over the body, hidden parts counting as zero);
       ``lit_fraction`` (the part of the disk that is sunlit and in view);
       ``quadrature_error``; and ``status`` (a :class:`StrayLightStatus` value).
+
+    Each body's ``flux_is_upper_bound`` is 1 when its flux and stray-light
+    ratio use a conservative bound and 0 otherwise. In that case ``pst_mean``
+    is the PST used for the bound. Both ``lit_fraction`` and
+    ``quadrature_error`` describe the original visible-disk integral.
 
     The per-body values are filled in even where the body has no prediction. A
     body's scattered flux in V = 0 sources is ``10**(-0.4 * v_mag) * pst_mean``.

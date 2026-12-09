@@ -1537,8 +1537,7 @@ not the offset's own ``roll_deg``: the table's orientation is set by
   a pointing violation rather than a stray-light level);
 - that limb lies inside the first off-axis cell of the table, where the table
   is an order-of-magnitude guide only;
-- the integral over the body does not converge (the table changes too
-  abruptly across it).
+- the integral over the body fails to converge and no upper bound is available.
 
 With ``zodi="table"`` the zodi itself has no entry within about 60 degrees of
 the Sun near the ecliptic. In every one of these cases the constraint is
@@ -1650,11 +1649,15 @@ constants, so this one number is all the radiometry the constraint needs.
    - ``azimuth_deg``: table azimuth of the centre, -180 to 180
    - ``pst_center``, ``pst_mean``: PST toward the centre, and its
      brightness-weighted mean over the body, parts hidden by the Earth
-     counting as zero
+     counting as zero. When a flux bound is used, ``pst_mean`` is the PST
+     used to calculate that bound
    - ``lit_fraction``: fraction of the disk's solid angle that is sunlit and
      in view
    - ``quadrature_error``: relative change of the flux between the last two
-     levels of the integral; NaN where no integral was needed
+     levels of the original visible-disk integral (NaN where no integral was needed)
+   - ``flux_is_upper_bound``: 1 if the body's reported flux and stray-light
+     ratio use a conservative upper bound, otherwise 0. Both
+     ``lit_fraction`` and ``quadrature_error`` still describe the visible disk
    - ``status``: a :py:class:`StrayLightStatus` value
 
    The per-body values are reported even where the body has no prediction. A
@@ -1666,10 +1669,10 @@ constants, so this one number is all the radiometry the constraint needs.
 
    Integer enum behind ``sun_status``, ``earth_status`` and ``moon_status``.
 
-   - ``OK`` (0): a converged prediction, or an upper bound where the integral
-     over the body did not converge (``<body>_quadrature_error`` is then above
-     the tolerance): the whole body's light where the Earth hides part of it,
-     else all of its light at the largest PST the table holds over its disk
+   - ``OK`` (0): a converged prediction or a flux upper bound, identified by
+     ``<body>_flux_is_upper_bound``. A partly hidden body can use its unobstructed
+     flux. If the unobstructed integral fails to converge, the evaluator uses
+     the largest tabulated PST over the disk
    - ``DARK`` (1): no sunlit surface is visible; the body contributes
      nothing, which counts as a prediction
    - ``IN_FIELD`` (2): the nearest limb is within ``in_field_deg`` of the boresight

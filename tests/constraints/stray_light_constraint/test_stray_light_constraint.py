@@ -529,6 +529,7 @@ class Reference:
             "pst_mean": np.nan,
             "lit_fraction": np.nan,
             "quadrature_error": np.nan,
+            "flux_is_upper_bound": 0.0,
             "status": float(status_of.IN_FIELD),
         }
         dark = False
@@ -628,7 +629,7 @@ class Reference:
             else status_of.UNCONVERGED
         )
         first_cell = limb < self.c.pst.off_axis_deg[1]
-        mean, lit, error = current.mean, current.lit, change
+        mean = current.mean
         if in_field:
             status = status_of.IN_FIELD
         elif partly and current.lit == 0:
@@ -643,6 +644,7 @@ class Reference:
                 # An upper bound: all of the body's light at the largest PST
                 # the table holds over its disk.
                 mean = self.pst.max_between(limb, separation + rho)
+                info["flux_is_upper_bound"] = 1.0
         if status == status_of.UNCONVERGED and partly and not first_cell:
             # A partly hidden body that did not converge takes the level of
             # the whole body with nothing in front of it.
@@ -655,24 +657,24 @@ class Reference:
                 )
 
             whole_disk = bare(0)
-            error = np.inf
             for k in range(1, 5):
                 finer = bare(k)
                 new, old = signal(finer), signal(whole_disk)
-                error = 0.0 if new == old else abs(new - old) / abs(new)
+                whole_change = 0.0 if new == old else abs(new - old) / abs(new)
                 whole_disk = finer
-                if error <= 0.02:
+                if whole_change <= 0.02:
                     break
-            status, lit = status_of.OK, whole_disk.lit
+            status = status_of.OK
+            info["flux_is_upper_bound"] = 1.0
             mean = (
                 whole_disk.mean
-                if error <= 0.02
+                if whole_change <= 0.02
                 else self.pst.max_between(limb, separation + rho)
             )
         info.update(
             pst_mean=mean,
-            lit_fraction=min(lit / disk, 1.0),
-            quadrature_error=error,
+            lit_fraction=min(current.lit / disk, 1.0),
+            quadrature_error=change,
             status=float(status),
         )
         flux = float(10.0 ** (-0.4 * info["v_mag"]) * mean)
@@ -739,7 +741,7 @@ def reference_values(
 def assert_values_match(values: dict[str, Any], expected: dict[str, Array]) -> None:
     """Every reported value against the reference."""
     assert set(values) == set(expected)
-    assert len(values) == 5 + 4 + 3 * 12
+    assert len(values) == 5 + 4 + 3 * 13
     for key, reference in expected.items():
         mine = np.asarray(values[key])
         if key.endswith("azimuth_deg") or key == "roll_deg":
@@ -2415,5 +2417,6 @@ def test_a_disk_across_the_last_row_is_bounded_not_rejected(ephem: Any) -> None:
         np.asarray(values["earth_quadrature_error"]) > 0.02
     )
     assert bounded.any()
+    np.testing.assert_array_equal(values["earth_flux_is_upper_bound"], bounded)
     np.testing.assert_allclose(np.asarray(values["earth_pst_mean"])[bounded], 1e-6)
     assert np.isfinite(np.asarray(values["earth_stray_light_ratio"])[bounded]).all()
