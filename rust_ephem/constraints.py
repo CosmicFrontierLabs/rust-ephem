@@ -2065,6 +2065,76 @@ class DaytimeConstraint(RustConstraintMixin):
     )
 
 
+class LSTConstraint(RustConstraintMixin):
+    """Local sidereal time (LST) interval constraint
+
+    Satisfied while the local sidereal time at the observing site lies inside a
+    window, and violated otherwise. The window repeats every sidereal day, so
+    one constraint expresses "the same range of right ascensions is crossing
+    the meridian" across many nights without a UTC window per date.
+
+    The constraint depends only on the observer's longitude and the time. It is
+    independent of the target coordinates.
+
+    Conventions:
+
+    * **Interval.** The window is closed: it runs forward in sidereal time from
+      ``start_hours`` to ``end_hours`` and includes both endpoints. If
+      ``end_hours`` is less than ``start_hours`` the window wraps through 0 h,
+      so ``start_hours=22, end_hours=2`` spans four sidereal hours and admits
+      23 h, 0 h and 1 h while excluding 12 h.
+    * **0 h and 24 h.** Both name the same instant, and either is accepted for
+      an endpoint: ``22 -> 24`` is the same window as ``22 -> 0``. The one
+      special pair is ``start_hours=0, end_hours=24``, which is the whole
+      sidereal day and is never violated.
+    * **Equal endpoints.** Any other pair naming a single instant (``5 -> 5``,
+      ``0 -> 0``, ``24 -> 24``, ``24 -> 0``) describes a window of zero width
+      and is rejected.
+    * **Mean or apparent.** LST is *apparent*: Greenwich apparent sidereal time
+      (IAU 2006 precession with IAU 2000A nutation, from UT1) plus the
+      observer's longitude. It differs from mean sidereal time by the equation
+      of the equinoxes, at most about 1.2 s.
+    * **Longitude.** Geodetic longitude in degrees, positive east of Greenwich.
+      It is taken from the ephemeris at each time: for a ``GroundEphemeris``
+      it is the site longitude, and for any other ephemeris it is the
+      longitude of the point beneath the observer. Polar motion is neglected.
+
+    The per-sample LST is reported in sidereal hours, in [0, 24), as
+    ``lst_hours``.
+
+    Attributes:
+        type: Always "lst"
+        start_hours: Start of the allowed window in sidereal hours (0-24)
+        end_hours: End of the allowed window in sidereal hours (0-24)
+    """
+
+    type: Literal["lst"] = "lst"
+    start_hours: float = Field(
+        ...,
+        ge=0.0,
+        le=24.0,
+        description="Start of the allowed LST window in sidereal hours (inclusive)",
+    )
+    end_hours: float = Field(
+        ...,
+        ge=0.0,
+        le=24.0,
+        description="End of the allowed LST window in sidereal hours (inclusive); "
+        "less than start_hours wraps through 0 h",
+    )
+
+    @model_validator(mode="after")
+    def validate_window(self) -> LSTConstraint:
+        full_day = self.start_hours == 0.0 and self.end_hours == 24.0
+        if not full_day and self.start_hours % 24.0 == self.end_hours % 24.0:
+            raise ValueError(
+                "start_hours and end_hours name the same instant, which leaves a "
+                "window of zero width; use start_hours=0 and end_hours=24 for the "
+                "whole sidereal day"
+            )
+        return self
+
+
 class AirmassConstraint(RustConstraintMixin):
     """Airmass constraint
 
@@ -2774,6 +2844,7 @@ ConstraintConfig = (
     | EarthLimbConstraint
     | BodyConstraint
     | DaytimeConstraint
+    | LSTConstraint
     | AirmassConstraint
     | MoonPhaseConstraint
     | SolarRollConstraint
