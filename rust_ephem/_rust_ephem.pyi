@@ -811,6 +811,9 @@ class Constraint:
             {"type": "airmass", "max_airmass": 2.0}
             {"type": "moon_phase", "max_illumination": 0.5}
             {"type": "saa", "polygon": [[-60, -20], [-30, -60], [0, -60], [0, -20]]}
+            {"type": "site_conditions", "max_seeing_arcsec": 0.8, "samples": [
+                {"valid_from": "2024-03-20T03:00:00Z", "valid_until": "2024-03-20T04:00:00Z",
+                 "seeing_arcsec": 0.7}]}
             {"type": "alt_az", "min_altitude": 10.0}
             {"type": "and", "constraints": [ ... ]}
             {"type": "or", "constraints": [ ... ]}

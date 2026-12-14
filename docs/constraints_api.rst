@@ -858,6 +858,8 @@ Import all constraint models:
        DaytimeConstraint,
        MoonPhaseConstraint,
        SAAConstraint,
+       SiteConditionsConstraint,
+       SiteConditionSample,
        OrbitRamConstraint,
        OrbitPoleConstraint,
        AndConstraint,
@@ -1202,6 +1204,152 @@ South Atlantic Anomaly constraint with polygon-defined region.
 
       # To require being in SAA region, use NOT
       require_saa = ~SAAConstraint(polygon=saa_polygon)
+
+SiteConditionsConstraint
+^^^^^^^^^^^^^^^^^^^^^^^^
+
+Site-condition constraint limiting a ground-based observation by seeing,
+transparency and precipitable water vapour (PWV). The limits are independent: set
+one, or any combination.
+
+.. py:class:: SiteConditionsConstraint(max_seeing_arcsec=None, min_transparency=None, max_pwv_mm=None, site=None, samples=[])
+
+   :param float max_seeing_arcsec: Largest acceptable seeing, as image full width at half maximum in arcseconds, optional
+   :param str min_transparency: Worst acceptable transparency: ``"thin_cloud"``, ``"clear"`` or ``"photometric"``, optional
+   :param float max_pwv_mm: Largest acceptable PWV, as column depth in millimetres, optional
+   :param str site: Identifier of the site the limits apply to, optional
+   :param list samples: Measured or forecast conditions, as :py:class:`SiteConditionSample`
+
+   At least one limit is required. The constraint is satisfied at a time only when
+   every limit that is set is met.
+
+   .. list-table::
+      :header-rows: 1
+      :widths: 20 25 15 40
+
+      * - Condition
+        - Field
+        - Units
+        - Example
+      * - Seeing (FWHM)
+        - ``max_seeing_arcsec``
+        - arcsec
+        - Limit 0.8: 0.8 passes, 0.9 fails
+      * - Transparency
+        - ``min_transparency``
+        - scale
+        - Limit ``clear``: clear and photometric pass, thin cloud fails
+      * - PWV
+        - ``max_pwv_mm``
+        - mm
+        - Limit 2: 2.0 passes, 2.1 fails
+
+   All limits are inclusive. The units are part of each field name, so they
+   travel with the thresholds through JSON.
+
+   **Transparency scale**, from worst to best:
+
+   * ``"thin_cloud"``: thin cloud is present and extinction is variable
+   * ``"clear"``: no visible cloud, but extinction is not guaranteed stable
+   * ``"photometric"``: clear with stable extinction, fit for absolute photometry
+
+   **Associating a value with a site and a time of validity.** The library does
+   not measure or forecast the atmosphere. The caller supplies ``samples``:
+
+.. py:class:: SiteConditionSample(valid_from, valid_until, seeing_arcsec=None, transparency=None, pwv_mm=None, site=None, source=None)
+
+   :param datetime valid_from: Start of validity, inclusive. Must be timezone-aware.
+   :param datetime valid_until: End of validity, exclusive. Must be timezone-aware and later than ``valid_from``.
+   :param float seeing_arcsec: Seeing FWHM in arcseconds, optional
+   :param str transparency: ``"thin_cloud"``, ``"clear"`` or ``"photometric"``, optional
+   :param float pwv_mm: PWV column depth in millimetres, optional
+   :param str site: Identifier of the site the sample belongs to, optional
+   :param str source: ``"measured"`` or ``"forecast"``, optional. Does not affect evaluation.
+
+   A sample carries at least one quantity and is valid over the half-open interval
+   ``valid_from <= t < valid_until``, so consecutive samples can share an endpoint.
+
+   * **Choosing a sample.** At each evaluated time, each quantity is taken from the
+     sample that provides it and is valid then. If several qualify, the one whose
+     validity began most recently wins, and a tie goes to the later one in the
+     list. The three quantities are resolved independently, so seeing can come
+     from one sample and PWV from another.
+   * **Sites.** A sample whose ``site`` differs from the constraint's is ignored. A
+     sample without a ``site``, or a constraint without one, matches anything. The
+     identifier is the caller's own and is not compared with the ephemeris
+     location.
+   * **New data.** ``constraint.with_samples(samples)`` returns the same limits
+     and site with the samples replaced.
+
+   **Missing or expired samples.** A limit can only be established by a valid
+   sample. Where a limit is set and no sample provides that quantity (none was
+   supplied, it belongs to another site, or the time falls outside every validity
+   period), the constraint is violated for that time. A valid seeing measurement
+   alone therefore cannot satisfy a combined seeing and PWV requirement.
+
+   ``constraint_values`` on a result reports which case applies:
+
+   .. list-table::
+      :header-rows: 1
+      :widths: 35 65
+
+      * - Value
+        - Meaning
+      * - ``seeing_arcsec``, ``pwv_mm``
+        - The value in force, NaN where no valid sample provides it
+      * - ``transparency_rank``
+        - 0 thin cloud, 1 clear, 2 photometric; NaN where no valid sample provides it
+      * - ``seeing_missing``, ``transparency_missing``, ``pwv_missing``
+        - 1 where that limit is set and no valid sample provides the quantity
+      * - ``site_conditions_missing``
+        - 1 where any of the three is missing
+
+   Because a missing sample counts as a violation, negating this constraint with
+   ``~`` would turn missing data into a pass.
+
+   The constraint depends only on time, so every target gets the same result.
+   There is no ``Constraint.site_conditions`` factory; build the native constraint
+   with ``Constraint.from_json``.
+
+   **Example:**
+
+   .. code-block:: python
+
+      from datetime import datetime, timezone
+      from rust_ephem import SiteConditionsConstraint, SiteConditionSample
+
+      utc = timezone.utc
+      limits = SiteConditionsConstraint(
+          max_seeing_arcsec=0.8,
+          max_pwv_mm=2.0,
+          site="cerro-example",
+      )
+
+      # Two samples from the same night: conditions degrade at 05:00
+      night = limits.with_samples([
+          SiteConditionSample(
+              valid_from=datetime(2024, 3, 20, 3, tzinfo=utc),
+              valid_until=datetime(2024, 3, 20, 5, tzinfo=utc),
+              seeing_arcsec=0.7, pwv_mm=1.5,
+              site="cerro-example", source="measured",
+          ),
+          SiteConditionSample(
+              valid_from=datetime(2024, 3, 20, 5, tzinfo=utc),
+              valid_until=datetime(2024, 3, 20, 7, tzinfo=utc),
+              seeing_arcsec=1.1, pwv_mm=1.6,
+              site="cerro-example", source="forecast",
+          ),
+      ])
+
+      result = night.evaluate(ephem, target_ra, target_dec)
+      result.constraint_array                             # False until 05:00, then True
+      result.constraint_values["site_conditions_missing"] # 1 after 07:00
+
+      # JSON form
+      # {"type": "site_conditions", "max_seeing_arcsec": 0.8, "max_pwv_mm": 2.0,
+      #  "site": "cerro-example", "samples": [{"valid_from": "2024-03-20T03:00:00Z",
+      #  "valid_until": "2024-03-20T05:00:00Z", "seeing_arcsec": 0.7, "pwv_mm": 1.5, ...}]}
+      json_str = night.model_dump_json()
 
 AltAzConstraint
 ^^^^^^^^^^^^^^^
@@ -2457,6 +2605,11 @@ by :py:meth:`evaluate`, :py:meth:`evaluate_batch`, and
    * - ``DaytimeConstraint``
      - ``sun_altitude_deg``
      -
+   * - ``SiteConditionsConstraint``
+     - ``seeing_arcsec``, ``transparency_rank``, ``pwv_mm``, ``seeing_missing``,
+       ``transparency_missing``, ``pwv_missing``, ``site_conditions_missing``
+     - Quantities are NaN where no valid sample provides them; the ``*_missing``
+       flags are 1 where a limit cannot be established
    * - ``MoonPhaseConstraint``
      - ``moon_illumination_frac``, ``moon_distance_deg``
      -

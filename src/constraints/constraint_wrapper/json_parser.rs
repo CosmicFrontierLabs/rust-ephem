@@ -11,6 +11,7 @@ use crate::constraints::moon_proximity::MoonProximityConfig;
 use crate::constraints::orbit_pole::OrbitPoleConfig;
 use crate::constraints::orbit_ram::OrbitRamConfig;
 use crate::constraints::saa::SAAConfig;
+use crate::constraints::site_conditions::SiteConditionsConfig;
 use crate::constraints::solar_roll::{default_panel_normal, SolarRollConfig};
 use crate::constraints::stray_light::StrayLightConfig;
 use crate::constraints::sun_proximity::SunProximityConfig;
@@ -210,6 +211,9 @@ enum ConstraintSpec {
     },
     #[serde(rename = "stray_light")]
     StrayLight(Box<StrayLightConfig>),
+    /// Seeing, transparency and PWV limits against supplied samples.
+    #[serde(rename = "site_conditions")]
+    SiteConditions(Box<SiteConditionsConfig>),
 }
 
 impl ConstraintSpec {
@@ -505,6 +509,14 @@ impl ConstraintSpec {
                 panel_normal,
             }
             .to_evaluator()),
+            ConstraintSpec::SiteConditions(config) => {
+                config.validate().map_err(|message| {
+                    pyo3::exceptions::PyValueError::new_err(format!(
+                        "Invalid site_conditions constraint: {message}"
+                    ))
+                })?;
+                Ok(config.to_evaluator())
+            }
             ConstraintSpec::StrayLight(config) => {
                 config.validate().map_err(|message| {
                     pyo3::exceptions::PyValueError::new_err(format!(

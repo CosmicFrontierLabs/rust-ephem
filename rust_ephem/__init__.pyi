@@ -167,6 +167,12 @@ from rust_ephem.constraints import (
     SAAConstraint as SAAConstraint,
 )
 from rust_ephem.constraints import (
+    SiteConditionSample as SiteConditionSample,
+)
+from rust_ephem.constraints import (
+    SiteConditionsConstraint as SiteConditionsConstraint,
+)
+from rust_ephem.constraints import (
     SolarRollConstraint as SolarRollConstraint,
 )
 from rust_ephem.constraints import (
@@ -177,6 +183,9 @@ from rust_ephem.constraints import (
 )
 from rust_ephem.constraints import (
     SunConstraint as SunConstraint,
+)
+from rust_ephem.constraints import (
+    TransparencyLevel as TransparencyLevel,
 )
 from rust_ephem.constraints import (
     XorConstraint as XorConstraint,
@@ -251,11 +260,14 @@ __all__ = [
     "PositionVelocityData",
     "SAAConstraint",
     "SPICEEphemeris",
+    "SiteConditionSample",
+    "SiteConditionsConstraint",
     "SolarRollConstraint",
     "StrayLightConstraint",
     "StrayLightStatus",
     "SunConstraint",
     "TLEEphemeris",
+    "TransparencyLevel",
     "VisibilityWindow",
     "XorConstraint",
     "constraint_to_toml_document",

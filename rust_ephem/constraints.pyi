@@ -378,6 +378,28 @@ class SAAConstraint(RustConstraintMixin):
     type: Literal["saa"] = "saa"
     polygon: list[tuple[float, float]]
 
+TransparencyLevel: TypeAlias = Literal["thin_cloud", "clear", "photometric"]
+
+class SiteConditionSample(BaseModel):
+    valid_from: datetime
+    valid_until: datetime
+    seeing_arcsec: float | None = None
+    transparency: TransparencyLevel | None = None
+    pwv_mm: float | None = None
+    site: str | None = None
+    source: Literal["measured", "forecast"] | None = None
+
+class SiteConditionsConstraint(RustConstraintMixin):
+    type: Literal["site_conditions"] = "site_conditions"
+    max_seeing_arcsec: float | None = None
+    min_transparency: TransparencyLevel | None = None
+    max_pwv_mm: float | None = None
+    site: str | None = None
+    samples: list[SiteConditionSample] = ...
+    def with_samples(
+        self, samples: Sequence[SiteConditionSample]
+    ) -> SiteConditionsConstraint: ...
+
 class AltAzConstraint(RustConstraintMixin):
     type: Literal["alt_az"] = "alt_az"
     min_altitude: float | None = None
@@ -495,6 +517,7 @@ ConstraintConfig: TypeAlias = (
     | SolarRollConstraint
     | StrayLightConstraint
     | SAAConstraint
+    | SiteConditionsConstraint
     | AltAzConstraint
     | OrbitRamConstraint
     | OrbitPoleConstraint

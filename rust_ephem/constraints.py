@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, Literal, SupportsFloat, cast
 import numpy as np
 import numpy.typing as npt
 from pydantic import (
+    AwareDatetime,
     BaseModel,
     ConfigDict,
     Field,
@@ -2169,6 +2170,204 @@ class SAAConstraint(RustConstraintMixin):
     )
 
 
+TransparencyLevel = Literal["thin_cloud", "clear", "photometric"]
+"""Sky transparency, ordered from worst to best.
+
+``"thin_cloud"``: thin cloud is present; extinction is variable.
+``"clear"``: no visible cloud, but extinction is not guaranteed stable.
+``"photometric"``: clear with stable extinction, fit for absolute photometry.
+"""
+
+
+class SiteConditionSample(BaseModel):
+    """One measured or forecast set of atmospheric conditions at a site.
+
+    A sample ties values to a site and a period of validity. It is valid over
+    the half-open interval ``valid_from <= t < valid_until``, so consecutive
+    samples can share an endpoint without overlapping. It may carry any subset
+    of the three quantities; a quantity it leaves out is not provided by this
+    sample.
+
+    Attributes:
+        valid_from: Start of validity (inclusive). Must be timezone-aware.
+        valid_until: End of validity (exclusive). Must be timezone-aware and
+            later than ``valid_from``.
+        seeing_arcsec: Seeing as image full width at half maximum, in arcseconds
+        transparency: Sky transparency: "thin_cloud", "clear" or "photometric"
+        pwv_mm: Precipitable water vapour as column depth, in millimetres
+        site: Identifier of the site the sample belongs to, optional. A sample
+            naming a different site from the constraint is ignored; a sample
+            naming no site applies to any site.
+        source: "measured" or "forecast", optional. Carried for the caller; it
+            does not affect evaluation.
+    """
+
+    valid_from: AwareDatetime = Field(
+        ..., description="Start of validity (inclusive), timezone-aware"
+    )
+    valid_until: AwareDatetime = Field(
+        ..., description="End of validity (exclusive), timezone-aware"
+    )
+    seeing_arcsec: float | None = Field(
+        default=None,
+        gt=0.0,
+        allow_inf_nan=False,
+        description="Seeing as image FWHM in arcseconds",
+    )
+    transparency: TransparencyLevel | None = Field(
+        default=None,
+        description="Sky transparency: thin_cloud, clear or photometric",
+    )
+    pwv_mm: float | None = Field(
+        default=None,
+        ge=0.0,
+        allow_inf_nan=False,
+        description="Precipitable water vapour column depth in millimetres",
+    )
+    site: str | None = Field(
+        default=None, description="Identifier of the site the sample belongs to"
+    )
+    source: Literal["measured", "forecast"] | None = Field(
+        default=None, description="Whether the sample was measured or forecast"
+    )
+
+    @model_validator(mode="after")
+    def validate_sample(self) -> SiteConditionSample:
+        if self.valid_until <= self.valid_from:
+            raise ValueError("valid_until must be later than valid_from")
+        if (
+            self.seeing_arcsec is None
+            and self.transparency is None
+            and self.pwv_mm is None
+        ):
+            raise ValueError(
+                "at least one of seeing_arcsec, transparency or pwv_mm is required"
+            )
+        return self
+
+
+class SiteConditionsConstraint(RustConstraintMixin):
+    """Site-condition constraint: seeing, transparency and water vapour
+
+    Limits a ground-based observation by atmospheric conditions that vary over
+    a night. Any combination of the three limits can be set; each is checked
+    independently and the constraint is satisfied only when every limit that
+    is set is met.
+
+    * Seeing: ``max_seeing_arcsec``, image full width at half maximum in
+      arcseconds. Satisfied when the seeing is at or below the limit.
+    * Transparency: ``min_transparency``, on a three-level scale. Satisfied
+      when the level is at or better than the limit.
+    * PWV: ``max_pwv_mm``, precipitable water vapour as column depth in
+      millimetres. Satisfied when the depth is at or below the limit.
+
+    All limits are inclusive: with a 0.8 arcsec seeing limit, 0.8 passes and
+    0.9 fails. The transparency scale runs ``thin_cloud`` < ``clear`` <
+    ``photometric``, so a limit of ``clear`` admits clear and photometric and
+    rejects thin cloud.
+
+    **Supplying conditions.** The library does not measure or forecast the
+    atmosphere. The caller supplies ``samples``, each a
+    :class:`SiteConditionSample` tying values to a site and a period of
+    validity. At each evaluated time, each quantity is taken from the sample
+    that provides it and is valid then; if several are, the one whose validity
+    began most recently wins (a tie goes to the later one in the list). The
+    three quantities are resolved independently, so they may come from
+    different samples. Use :meth:`with_samples` to evaluate the same limits
+    against new measurements.
+
+    **Sites.** ``site`` names the site the limits apply to. A sample whose own
+    ``site`` differs is ignored. A sample without a ``site``, or a constraint
+    without one, matches anything. The identifier is the caller's; it is not
+    compared with the ephemeris location.
+
+    **Missing data.** A limit can only be established by a valid sample. When
+    a limit is set and no sample provides that quantity at the evaluated time,
+    whether because none was supplied, it is for another site, or the time is
+    outside every validity period, the constraint is reported as violated for
+    that time. A valid seeing measurement alone therefore cannot satisfy a
+    combined seeing and PWV requirement. Because a missing sample counts as a
+    violation, negating this constraint with ``~`` would turn missing data
+    into a pass.
+
+    **Reported values.** ``constraint_values`` on a result tells a missing
+    sample apart from a limit that was exceeded:
+
+    * ``seeing_arcsec``, ``transparency_rank`` (0 thin cloud, 1 clear,
+      2 photometric) and ``pwv_mm``: the value in force at each time, NaN when
+      no valid sample provides it.
+    * ``seeing_missing``, ``transparency_missing`` and ``pwv_missing``: 1 where
+      that limit is set and no valid sample provides the quantity, else 0.
+    * ``site_conditions_missing``: 1 where any of the three is missing.
+
+    The constraint depends only on time, not on the target.
+
+    Attributes:
+        type: Always "site_conditions"
+        max_seeing_arcsec: Largest acceptable seeing FWHM in arcseconds, optional
+        min_transparency: Worst acceptable transparency, optional
+        max_pwv_mm: Largest acceptable precipitable water vapour in mm, optional
+        site: Identifier of the site the limits apply to, optional
+        samples: Measured or forecast conditions to evaluate against
+    """
+
+    type: Literal["site_conditions"] = "site_conditions"
+    max_seeing_arcsec: float | None = Field(
+        default=None,
+        gt=0.0,
+        allow_inf_nan=False,
+        description="Largest acceptable seeing FWHM in arcseconds (inclusive)",
+    )
+    min_transparency: TransparencyLevel | None = Field(
+        default=None,
+        description="Worst acceptable transparency (inclusive) on the scale "
+        "thin_cloud < clear < photometric",
+    )
+    max_pwv_mm: float | None = Field(
+        default=None,
+        ge=0.0,
+        allow_inf_nan=False,
+        description="Largest acceptable precipitable water vapour in millimetres "
+        "(inclusive)",
+    )
+    site: str | None = Field(
+        default=None, description="Identifier of the site the limits apply to"
+    )
+    samples: list[SiteConditionSample] = Field(
+        default_factory=list,
+        description="Measured or forecast conditions, each with a validity period",
+    )
+
+    @model_validator(mode="after")
+    def validate_limits(self) -> SiteConditionsConstraint:
+        if (
+            self.max_seeing_arcsec is None
+            and self.min_transparency is None
+            and self.max_pwv_mm is None
+        ):
+            raise ValueError(
+                "at least one of max_seeing_arcsec, min_transparency or "
+                "max_pwv_mm is required"
+            )
+        return self
+
+    def with_samples(
+        self, samples: Sequence[SiteConditionSample]
+    ) -> SiteConditionsConstraint:
+        """Return a copy of these limits evaluated against ``samples``.
+
+        The limits and site are kept and the samples are replaced, so the same
+        requirement can be re-evaluated as new measurements or forecasts arrive.
+        """
+        return SiteConditionsConstraint(
+            max_seeing_arcsec=self.max_seeing_arcsec,
+            min_transparency=self.min_transparency,
+            max_pwv_mm=self.max_pwv_mm,
+            site=self.site,
+            samples=list(samples),
+        )
+
+
 class AltAzConstraint(RustConstraintMixin):
     """Altitude/Azimuth constraint
 
@@ -2781,6 +2980,7 @@ ConstraintConfig = (
     | OrbitRamConstraint
     | OrbitPoleConstraint
     | SAAConstraint
+    | SiteConditionsConstraint
     | AltAzConstraint
     | BrightStarConstraint
     | AndConstraint
