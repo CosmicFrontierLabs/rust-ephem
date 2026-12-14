@@ -208,14 +208,15 @@ Factory Methods
       # Target must be between airmass 1.2 and 2.5
       constraint = Constraint.airmass(2.5, min_airmass=1.2)
 
-.. py:staticmethod:: Constraint.daytime(twilight="civil")
+.. py:staticmethod:: Constraint.daytime(twilight="civil", max_sun_altitude=None)
 
    Create a daytime constraint that prevents observations during daylight hours.
 
    :param str twilight: Twilight definition ("civil", "nautical", "astronomical", or "none")
+   :param float max_sun_altitude: Largest solar altitude in degrees at which observing is allowed (-90 to 90), optional. Replaces the twilight preset when given.
    :returns: A new Constraint instance
    :rtype: Constraint
-   :raises ValueError: If twilight type is invalid
+   :raises ValueError: If twilight type is invalid or max_sun_altitude is out of range
 
    Twilight definitions:
 
@@ -223,6 +224,27 @@ Factory Methods
    * ``"nautical"``: Nautical twilight (-12° below horizon)
    * ``"astronomical"``: Astronomical twilight (-18° below horizon)
    * ``"none"``: Strict daytime only (Sun above horizon)
+
+   **Numeric solar-altitude threshold:**
+
+   ``max_sun_altitude`` gives the day/night boundary directly, as the largest solar
+   altitude at which observing is allowed.
+
+   * Units and sign: degrees, positive above the horizon and negative below it.
+   * Valid range: -90 to 90 inclusive. Values outside it, and non-finite values,
+     raise an error.
+   * Comparison: the constraint is violated while the Sun's altitude is strictly
+     greater than the threshold. With a threshold of -10° it passes at -11° and
+     -10° and is violated at -9°. The same comparison applies at dawn and dusk.
+   * With a twilight preset: the numeric threshold takes precedence and the preset
+     is ignored. The preset is still carried in the serialized form, so a payload
+     holding both evaluates on ``max_sun_altitude`` alone.
+   * Equivalence: ``max_sun_altitude=-6``, ``-12`` and ``-18`` give the same
+     violations as the ``"civil"``, ``"nautical"`` and ``"astronomical"`` presets.
+   * Omitted or ``null``: the twilight preset applies, as before.
+
+   The solar altitude is the geometric altitude of the Sun's centre at the
+   observer, without refraction. It is reported per sample as ``sun_altitude_deg``.
 
    **Example:**
 
@@ -233,6 +255,9 @@ Factory Methods
 
       # Use nautical twilight definition
       constraint = Constraint.daytime(twilight="nautical")
+
+      # Observe only once the Sun is 10° or more below the horizon
+      constraint = Constraint.daytime(max_sun_altitude=-10.0)
 
 .. py:staticmethod:: Constraint.moon_phase(max_illumination, min_illumination=None, min_distance=None, max_distance=None, enforce_when_below_horizon=False, moon_visibility="full")
 
@@ -1094,14 +1119,16 @@ DaytimeConstraint
 
 Daytime constraint preventing observations during daylight hours.
 
-.. py:class:: DaytimeConstraint(twilight="civil")
+.. py:class:: DaytimeConstraint(twilight="civil", max_sun_altitude=None)
 
    :param str twilight: Twilight definition ("civil", "nautical", "astronomical", or "none", default: "civil")
+   :param float max_sun_altitude: Largest solar altitude in degrees at which observing is allowed (-90 to 90), optional. Replaces the twilight preset when given.
 
    **Attributes:**
 
    - ``type``: Always ``"daytime"`` (Literal)
    - ``twilight``: Twilight definition
+   - ``max_sun_altitude``: Numeric solar-altitude threshold in degrees (optional)
 
    Twilight definitions:
 
@@ -1109,6 +1136,27 @@ Daytime constraint preventing observations during daylight hours.
    * ``"nautical"``: Nautical twilight (-12° below horizon)
    * ``"astronomical"``: Astronomical twilight (-18° below horizon)
    * ``"none"``: Strict daytime only (Sun above horizon)
+
+   **Numeric solar-altitude threshold:**
+
+   ``max_sun_altitude`` gives the day/night boundary directly, as the largest solar
+   altitude at which observing is allowed.
+
+   * Units and sign: degrees, positive above the horizon and negative below it.
+   * Valid range: -90 to 90 inclusive. Values outside it, and non-finite values,
+     raise an error.
+   * Comparison: the constraint is violated while the Sun's altitude is strictly
+     greater than the threshold. With a threshold of -10° it passes at -11° and
+     -10° and is violated at -9°. The same comparison applies at dawn and dusk.
+   * With a twilight preset: the numeric threshold takes precedence and the preset
+     is ignored. The preset is still carried in the serialized form, so a payload
+     holding both evaluates on ``max_sun_altitude`` alone.
+   * Equivalence: ``max_sun_altitude=-6``, ``-12`` and ``-18`` give the same
+     violations as the ``"civil"``, ``"nautical"`` and ``"astronomical"`` presets.
+   * Omitted or ``null``: the twilight preset applies, as before.
+
+   The solar altitude is the geometric altitude of the Sun's centre at the
+   observer, without refraction. It is reported per sample as ``sun_altitude_deg``.
 
    **Example:**
 
@@ -1121,6 +1169,9 @@ Daytime constraint preventing observations during daylight hours.
 
       # Use nautical twilight definition
       daytime = DaytimeConstraint(twilight="nautical")
+
+      # Observe only once the Sun is 10° or more below the horizon
+      daytime = DaytimeConstraint(max_sun_altitude=-10.0)
 
 MoonPhaseConstraint
 ^^^^^^^^^^^^^^^^^^^

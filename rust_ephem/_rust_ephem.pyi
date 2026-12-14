@@ -550,12 +550,18 @@ class Constraint:
         """
 
     @staticmethod
-    def daytime(twilight: str = "civil") -> Constraint:
+    def daytime(
+        twilight: str = "civil", max_sun_altitude: float | None = None
+    ) -> Constraint:
         """
         Create a daytime visibility constraint.
 
         Args:
             twilight: Twilight definition ("civil", "nautical", "astronomical", "none")
+            max_sun_altitude: Largest solar altitude in degrees (-90 to 90) at which
+                observing is allowed. Positive is above the horizon, negative below.
+                When given it replaces the twilight preset. A Sun exactly at the
+                threshold is allowed.
 
         Returns:
             A new Constraint instance
@@ -808,6 +814,7 @@ class Constraint:
             {"type": "earth_limb", "min_angle": 10.0}
             {"type": "body", "body": "Mars", "min_angle": 45.0}
             {"type": "daytime", "twilight": "civil"}
+            {"type": "daytime", "max_sun_altitude": -10.0}
             {"type": "airmass", "max_airmass": 2.0}
             {"type": "moon_phase", "max_illumination": 0.5}
             {"type": "saa", "polygon": [[-60, -20], [-30, -60], [0, -60], [0, -20]]}

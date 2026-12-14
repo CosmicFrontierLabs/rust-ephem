@@ -322,6 +322,9 @@ impl PyConstraint {
     ///
     /// Args:
     ///     twilight (str, optional): Twilight definition - "civil", "nautical", "astronomical", or "none" (default: "civil")
+    ///     max_sun_altitude (float, optional): Largest solar altitude in degrees at which
+    ///         observing is allowed, from -90 to 90. Positive is above the horizon and
+    ///         negative below it. When given it replaces the twilight preset.
     ///
     /// Returns:
     ///     Constraint: A new constraint object
@@ -331,9 +334,12 @@ impl PyConstraint {
     ///     - "nautical": Nautical twilight (-12° below horizon)
     ///     - "astronomical": Astronomical twilight (-18° below horizon)
     ///     - "none": Strict daytime only (Sun above horizon)
-    #[pyo3(signature=(twilight="civil"))]
+    ///
+    /// The constraint is violated while the Sun is strictly above the threshold, so a
+    /// Sun exactly at the threshold is allowed.
+    #[pyo3(signature=(twilight="civil", max_sun_altitude=None))]
     #[staticmethod]
-    fn daytime(twilight: &str) -> PyResult<Self> {
+    fn daytime(twilight: &str, max_sun_altitude: Option<f64>) -> PyResult<Self> {
         let twilight_type = match twilight.to_lowercase().as_str() {
             "civil" => TwilightType::Civil,
             "nautical" => TwilightType::Nautical,
@@ -348,7 +354,11 @@ impl PyConstraint {
 
         let config = DaytimeConfig {
             twilight: twilight_type,
+            max_sun_altitude,
         };
+        config
+            .validate()
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
 
         let twilight_str = match config.twilight {
             TwilightType::Civil => "civil",
@@ -357,11 +367,14 @@ impl PyConstraint {
             TwilightType::None => "none",
         };
 
-        let config_json = serde_json::json!({
+        let mut json_obj = serde_json::json!({
             "type": "daytime",
             "twilight": twilight_str
-        })
-        .to_string();
+        });
+        if let Some(threshold) = max_sun_altitude {
+            json_obj["max_sun_altitude"] = serde_json::json!(threshold);
+        }
+        let config_json = json_obj.to_string();
 
         Ok(PyConstraint {
             evaluator: config.to_evaluator(),

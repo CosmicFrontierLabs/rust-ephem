@@ -117,6 +117,9 @@ enum ConstraintSpec {
     Daytime {
         #[serde(default)]
         twilight: TwilightSpec,
+        /// Numeric solar-altitude threshold in degrees; replaces `twilight`.
+        #[serde(default)]
+        max_sun_altitude: Option<f64>,
     },
     #[serde(rename = "airmass")]
     Airmass {
@@ -315,10 +318,21 @@ impl ConstraintSpec {
                 roll_deg,
             }
             .to_evaluator()),
-            ConstraintSpec::Daytime { twilight } => Ok(DaytimeConfig {
-                twilight: twilight.into(),
+            ConstraintSpec::Daytime {
+                twilight,
+                max_sun_altitude,
+            } => {
+                let config = DaytimeConfig {
+                    twilight: twilight.into(),
+                    max_sun_altitude,
+                };
+                config.validate().map_err(|message| {
+                    pyo3::exceptions::PyValueError::new_err(format!(
+                        "Invalid daytime constraint: {message}"
+                    ))
+                })?;
+                Ok(config.to_evaluator())
             }
-            .to_evaluator()),
             ConstraintSpec::Airmass {
                 min_airmass,
                 max_airmass,
