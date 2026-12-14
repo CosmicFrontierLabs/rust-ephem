@@ -562,6 +562,28 @@ class Constraint:
         """
 
     @staticmethod
+    def lst(start_hours: float, end_hours: float) -> Constraint:
+        """
+        Create a local sidereal time (LST) interval constraint.
+
+        Satisfied while the local apparent sidereal time at the observing site lies
+        in the closed window running forward from ``start_hours`` to ``end_hours``.
+        The constraint does not depend on the target.
+
+        Args:
+            start_hours: Start of the window in sidereal hours (0-24), inclusive
+            end_hours: End of the window in sidereal hours (0-24), inclusive. A value
+                less than ``start_hours`` wraps the window through 0 h.
+
+        Returns:
+            A new Constraint instance
+
+        Raises:
+            ValueError: If an endpoint is outside 0-24, or both name the same
+                instant (other than ``start_hours=0, end_hours=24``, the whole day)
+        """
+
+    @staticmethod
     def airmass(
         min_airmass: float | None = None, max_airmass: float | None = None
     ) -> Constraint:
@@ -809,6 +831,7 @@ class Constraint:
             {"type": "body", "body": "Mars", "min_angle": 45.0}
             {"type": "daytime", "twilight": "civil"}
             {"type": "airmass", "max_airmass": 2.0}
+            {"type": "lst", "start_hours": 22.0, "end_hours": 2.0}
             {"type": "moon_phase", "max_illumination": 0.5}
             {"type": "saa", "polygon": [[-60, -20], [-30, -60], [0, -60], [0, -20]]}
             {"type": "alt_az", "min_altitude": 10.0}

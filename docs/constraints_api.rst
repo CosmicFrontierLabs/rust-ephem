@@ -234,6 +234,58 @@ Factory Methods
       # Use nautical twilight definition
       constraint = Constraint.daytime(twilight="nautical")
 
+.. py:staticmethod:: Constraint.lst(start_hours, end_hours)
+
+   Create a local sidereal time (LST) interval constraint. It is satisfied while
+   the LST at the observing site lies inside the window and violated otherwise.
+   Because the window repeats every sidereal day, one constraint covers many
+   nights without a UTC window for each date.
+
+   :param float start_hours: Start of the allowed window in sidereal hours (0-24)
+   :param float end_hours: End of the allowed window in sidereal hours (0-24)
+   :returns: A new Constraint instance
+   :rtype: Constraint
+   :raises ValueError: If an endpoint is outside 0-24 or the endpoints name the same instant
+
+   **Conventions:**
+
+   * **Interval.** The window is closed. It runs forward in sidereal time from
+     ``start_hours`` to ``end_hours`` and includes both endpoints. If
+     ``end_hours`` is less than ``start_hours`` the window wraps through 0 h:
+     ``start_hours=22, end_hours=2`` spans four sidereal hours, admits 23 h, 0 h
+     and 1 h, and excludes 12 h.
+   * **0 h and 24 h.** Both name the same instant and either is accepted for an
+     endpoint, so ``22 -> 24`` is the same window as ``22 -> 0``. The pair
+     ``start_hours=0, end_hours=24`` is the whole sidereal day and is never
+     violated.
+   * **Equal endpoints.** Any other pair naming a single instant (``5 -> 5``,
+     ``0 -> 0``, ``24 -> 24``, ``24 -> 0``) is a window of zero width and raises
+     an error.
+   * **Mean or apparent.** LST is apparent: Greenwich apparent sidereal time
+     (IAU 2006 precession, IAU 2000A nutation, from UT1) plus the observer's
+     longitude. It differs from mean sidereal time by the equation of the
+     equinoxes, at most about 1.2 s.
+   * **Longitude sign.** Geodetic longitude in degrees, positive east of
+     Greenwich. It is read from the ephemeris at each time: the site longitude
+     for a ``GroundEphemeris``, otherwise the longitude of the point beneath the
+     observer. Polar motion is neglected.
+
+   The constraint depends only on longitude and time, so every target gets the
+   same result. The LST of each sample is reported in sidereal hours, in
+   [0, 24), as ``lst_hours``.
+
+   **Example:**
+
+   .. code-block:: python
+
+      # Observe while right ascensions of 22 h to 2 h cross the meridian
+      constraint = Constraint.lst(22.0, 2.0)
+
+      # The same window as JSON
+      constraint = Constraint.from_json(
+          '{"type": "lst", "start_hours": 22.0, "end_hours": 2.0}'
+      )
+
 .. py:staticmethod:: Constraint.moon_phase(max_illumination, min_illumination=None, min_distance=None, max_distance=None, enforce_when_below_horizon=False, moon_visibility="full")
 
    Create a Moon phase constraint with optional distance filtering.
@@ -856,6 +908,7 @@ Import all constraint models:
        EclipseConstraint,
        AirmassConstraint,
        DaytimeConstraint,
+       LSTConstraint,
        MoonPhaseConstraint,
        SAAConstraint,
        OrbitRamConstraint,
@@ -1121,6 +1174,64 @@ Daytime constraint preventing observations during daylight hours.
 
       # Use nautical twilight definition
       daytime = DaytimeConstraint(twilight="nautical")
+
+LSTConstraint
+^^^^^^^^^^^^^
+
+Local sidereal time interval constraint for the observing site.
+
+.. py:class:: LSTConstraint(start_hours, end_hours)
+
+   :param float start_hours: Start of the allowed window in sidereal hours (0-24)
+   :param float end_hours: End of the allowed window in sidereal hours (0-24)
+
+   **Attributes:**
+
+   - ``type``: Always ``"lst"`` (Literal)
+   - ``start_hours``: Start of the allowed window in sidereal hours
+   - ``end_hours``: End of the allowed window in sidereal hours
+
+   **Conventions:**
+
+   * **Interval.** The window is closed. It runs forward in sidereal time from
+     ``start_hours`` to ``end_hours`` and includes both endpoints. If
+     ``end_hours`` is less than ``start_hours`` the window wraps through 0 h:
+     ``start_hours=22, end_hours=2`` spans four sidereal hours, admits 23 h, 0 h
+     and 1 h, and excludes 12 h.
+   * **0 h and 24 h.** Both name the same instant and either is accepted for an
+     endpoint, so ``22 -> 24`` is the same window as ``22 -> 0``. The pair
+     ``start_hours=0, end_hours=24`` is the whole sidereal day and is never
+     violated.
+   * **Equal endpoints.** Any other pair naming a single instant (``5 -> 5``,
+     ``0 -> 0``, ``24 -> 24``, ``24 -> 0``) is a window of zero width and raises
+     an error.
+   * **Mean or apparent.** LST is apparent: Greenwich apparent sidereal time
+     (IAU 2006 precession, IAU 2000A nutation, from UT1) plus the observer's
+     longitude. It differs from mean sidereal time by the equation of the
+     equinoxes, at most about 1.2 s.
+   * **Longitude sign.** Geodetic longitude in degrees, positive east of
+     Greenwich. It is read from the ephemeris at each time: the site longitude
+     for a ``GroundEphemeris``, otherwise the longitude of the point beneath the
+     observer. Polar motion is neglected.
+
+   The constraint depends only on longitude and time, so every target gets the
+   same result. The LST of each sample is reported in sidereal hours, in
+   [0, 24), as ``lst_hours``.
+
+   **Example:**
+
+   .. code-block:: python
+
+      from rust_ephem.constraints import LSTConstraint, SunConstraint
+
+      # Observe while right ascensions of 22 h to 2 h cross the meridian
+      window = LSTConstraint(start_hours=22.0, end_hours=2.0)
+
+      # JSON form: {"type": "lst", "start_hours": 22.0, "end_hours": 2.0}
+      json_str = window.model_dump_json()
+
+      # Combine with a target-dependent constraint
+      combined = window | SunConstraint(min_angle=45.0)
 
 MoonPhaseConstraint
 ^^^^^^^^^^^^^^^^^^^
@@ -2457,6 +2568,9 @@ by :py:meth:`evaluate`, :py:meth:`evaluate_batch`, and
    * - ``DaytimeConstraint``
      - ``sun_altitude_deg``
      -
+   * - ``LSTConstraint``
+     - ``lst_hours``
+     - Local apparent sidereal time in hours, in [0, 24)
    * - ``MoonPhaseConstraint``
      - ``moon_illumination_frac``, ``moon_distance_deg``
      -

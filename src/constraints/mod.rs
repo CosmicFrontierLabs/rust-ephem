@@ -27,6 +27,7 @@ pub mod bright_star;
 pub mod daytime;
 pub mod earth_limb;
 pub mod eclipse;
+pub mod lst;
 pub mod moon_phase;
 pub mod moon_proximity;
 pub mod orbit_pole;
