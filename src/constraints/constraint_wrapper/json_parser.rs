@@ -350,14 +350,21 @@ impl ConstraintSpec {
                 min_azimuth,
                 max_azimuth,
                 polygon,
-            } => Ok(AltAzConfig {
-                min_altitude,
-                max_altitude,
-                min_azimuth,
-                max_azimuth,
-                polygon,
+            } => {
+                let config = AltAzConfig {
+                    min_altitude,
+                    max_altitude,
+                    min_azimuth,
+                    max_azimuth,
+                    polygon,
+                };
+                config.validate().map_err(|message| {
+                    pyo3::exceptions::PyValueError::new_err(format!(
+                        "Invalid alt_az constraint: {message}"
+                    ))
+                })?;
+                Ok(config.to_evaluator())
             }
-            .to_evaluator()),
             ConstraintSpec::And { constraints } => {
                 if constraints.is_empty() {
                     return Err(pyo3::exceptions::PyValueError::new_err(

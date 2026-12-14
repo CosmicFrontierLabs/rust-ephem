@@ -70,7 +70,7 @@ class TestConstraintStaticMethods:
     def test_alt_az_invalid_angles(self) -> None:
         """Test alt-az constraint with invalid angles."""
         with pytest.raises(ValueError):
-            rust_ephem.Constraint.alt_az(min_altitude=-10.0)
+            rust_ephem.Constraint.alt_az(min_altitude=-90.5)
 
         with pytest.raises(ValueError):
             rust_ephem.Constraint.alt_az(max_altitude=100.0)

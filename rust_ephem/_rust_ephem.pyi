@@ -633,7 +633,8 @@ class Constraint:
         Create an altitude/azimuth constraint.
 
         Args:
-            min_altitude: Minimum allowed altitude in degrees (0-90), optional
+            min_altitude: Minimum allowed altitude in degrees (-90 to 90), optional.
+                Negative values admit directions below the local horizontal plane.
             max_altitude: Maximum allowed altitude in degrees (0-90), optional
             min_azimuth: Minimum allowed azimuth in degrees (0-360), optional
             max_azimuth: Maximum allowed azimuth in degrees (0-360), optional

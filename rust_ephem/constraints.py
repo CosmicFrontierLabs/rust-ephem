@@ -2178,8 +2178,12 @@ class AltAzConstraint(RustConstraintMixin):
 
     Attributes:
         type: Always "alt_az"
-        min_altitude: Minimum allowed altitude in degrees (0-90), optional
-        max_altitude: Maximum allowed altitude in degrees (0-90), optional
+        min_altitude: Minimum allowed altitude in degrees (-90 to 90), optional.
+            Negative values admit directions below the local horizontal
+            plane, as seen from an elevated site whose visible horizon is
+            depressed. The bound is inclusive.
+        max_altitude: Maximum allowed altitude in degrees (0-90), optional.
+            The bound is inclusive and must exceed ``min_altitude``.
         min_azimuth: Minimum allowed azimuth in degrees (0-360), optional
         max_azimuth: Maximum allowed azimuth in degrees (0-360), optional
         polygon: List of (altitude, azimuth) pairs defining allowed region, optional
@@ -2187,7 +2191,11 @@ class AltAzConstraint(RustConstraintMixin):
 
     type: Literal["alt_az"] = "alt_az"
     min_altitude: float | None = Field(
-        default=None, ge=0.0, le=90.0, description="Minimum allowed altitude in degrees"
+        default=None,
+        ge=-90.0,
+        le=90.0,
+        description="Minimum allowed altitude in degrees; negative is below the "
+        "local horizontal plane",
     )
     max_altitude: float | None = Field(
         default=None, ge=0.0, le=90.0, description="Maximum allowed altitude in degrees"
@@ -2202,6 +2210,16 @@ class AltAzConstraint(RustConstraintMixin):
         default=None,
         description="List of (altitude, azimuth) pairs in degrees defining allowed region",
     )
+
+    @model_validator(mode="after")
+    def validate_altitude_bounds(self) -> AltAzConstraint:
+        if (
+            self.min_altitude is not None
+            and self.max_altitude is not None
+            and self.max_altitude <= self.min_altitude
+        ):
+            raise ValueError("max_altitude must be greater than min_altitude")
+        return self
 
 
 class SolarRollConstraint(RustConstraintMixin):

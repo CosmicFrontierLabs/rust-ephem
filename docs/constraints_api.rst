@@ -302,7 +302,7 @@ Factory Methods
    coordinate system. Can use simple altitude/azimuth ranges or define a custom
    polygon region in altitude/azimuth space.
 
-   :param float min_altitude: Minimum allowed altitude in degrees (0-90)
+   :param float min_altitude: Minimum allowed altitude in degrees (-90 to 90), optional
    :param float max_altitude: Maximum allowed altitude in degrees (0-90), optional
    :param float min_azimuth: Minimum allowed azimuth in degrees (0-360), optional
    :param float max_azimuth: Maximum allowed azimuth in degrees (0-360), optional
@@ -313,8 +313,25 @@ Factory Methods
 
    **Coordinate System:**
 
-   * Altitude: Angular distance from horizon (0° = horizon, 90° = zenith)
+   * Altitude: Angular distance from the local horizontal plane (0° = horizontal, 90° = zenith, negative = below horizontal)
    * Azimuth: Angular distance from North, measured eastward (0° = North, 90° = East, 180° = South, 270° = West)
+
+   **Signed minimum altitude:**
+
+   ``min_altitude`` is signed and spans [-90°, +90°]. On an elevated platform the
+   visible horizon lies below the local horizontal plane, so a negative lower bound
+   admits directions a few degrees below horizontal. Both altitude bounds are
+   inclusive: with ``min_altitude=-5`` and ``max_altitude=20`` altitudes of -5°, 0°
+   and +20° satisfy the limits, while -6° and +21° violate them. ``max_altitude``
+   stays in [0°, 90°] and must be greater than ``min_altitude``; out-of-range and
+   inverted bounds raise an error from the Pydantic model, from
+   ``Constraint.alt_az`` and from ``Constraint.from_json``. The sign is kept when
+   the constraint is serialized, with or without an upper bound.
+
+   The altitude limits describe the pointing range only. They do not model terrain
+   or structures: combine them with a separate obstruction constraint (for example
+   an azimuth range or a polygon), which can still exclude a direction that lies
+   inside the altitude interval.
 
    **Polygon Mode:**
 
@@ -344,6 +361,9 @@ Factory Methods
 
       # Combine polygon with additional altitude constraint
       constraint = Constraint.alt_az(min_altitude=35.0, polygon=observing_region)
+
+      # Elevated site: admit pointings down to 5° below horizontal
+      constraint = Constraint.alt_az(min_altitude=-5.0, max_altitude=20.0)
 
 .. py:staticmethod:: Constraint.orbit_ram(min_angle, max_angle=None)
 
@@ -1210,7 +1230,7 @@ Altitude/Azimuth constraint restricting observations based on local horizon coor
 
 .. py:class:: AltAzConstraint(min_altitude, max_altitude=None, min_azimuth=None, max_azimuth=None, polygon=None)
 
-   :param float min_altitude: Minimum allowed altitude in degrees (0-90)
+   :param float min_altitude: Minimum allowed altitude in degrees (-90 to 90), optional
    :param float max_altitude: Maximum allowed altitude in degrees (0-90), optional
    :param float min_azimuth: Minimum allowed azimuth in degrees (0-360), optional
    :param float max_azimuth: Maximum allowed azimuth in degrees (0-360), optional
@@ -1219,7 +1239,7 @@ Altitude/Azimuth constraint restricting observations based on local horizon coor
    **Attributes:**
 
    - ``type``: Always ``"alt_az"`` (Literal)
-   - ``min_altitude``: Minimum allowed altitude in degrees
+   - ``min_altitude``: Minimum allowed altitude in degrees, signed (optional)
    - ``max_altitude``: Maximum allowed altitude in degrees (optional)
    - ``min_azimuth``: Minimum allowed azimuth in degrees (optional)
    - ``max_azimuth``: Maximum allowed azimuth in degrees (optional)
@@ -1227,8 +1247,25 @@ Altitude/Azimuth constraint restricting observations based on local horizon coor
 
    **Coordinate System:**
 
-   * Altitude: Angular distance from horizon (0° = horizon, 90° = zenith)
+   * Altitude: Angular distance from the local horizontal plane (0° = horizontal, 90° = zenith, negative = below horizontal)
    * Azimuth: Angular distance from North, measured eastward (0° = North, 90° = East, 180° = South, 270° = West)
+
+   **Signed minimum altitude:**
+
+   ``min_altitude`` is signed and spans [-90°, +90°]. On an elevated platform the
+   visible horizon lies below the local horizontal plane, so a negative lower bound
+   admits directions a few degrees below horizontal. Both altitude bounds are
+   inclusive: with ``min_altitude=-5`` and ``max_altitude=20`` altitudes of -5°, 0°
+   and +20° satisfy the limits, while -6° and +21° violate them. ``max_altitude``
+   stays in [0°, 90°] and must be greater than ``min_altitude``; out-of-range and
+   inverted bounds raise an error from the Pydantic model, from
+   ``Constraint.alt_az`` and from ``Constraint.from_json``. The sign is kept when
+   the constraint is serialized, with or without an upper bound.
+
+   The altitude limits describe the pointing range only. They do not model terrain
+   or structures: combine them with a separate obstruction constraint (for example
+   an azimuth range or a polygon), which can still exclude a direction that lies
+   inside the altitude interval.
 
    **Polygon Mode:**
 
@@ -1264,6 +1301,12 @@ Altitude/Azimuth constraint restricting observations based on local horizon coor
 
       # Combine polygon with additional altitude constraint
       alt_az = AltAzConstraint(min_altitude=35.0, polygon=observing_window)
+
+      # Elevated site: admit pointings down to 5° below horizontal, and
+      # separately exclude an obstruction covering the eastern sky
+      limits = AltAzConstraint(min_altitude=-5.0, max_altitude=20.0)
+      obstruction = AltAzConstraint(min_azimuth=180.0, max_azimuth=360.0)
+      alt_az = limits | obstruction
 
 OrbitRamConstraint
 ^^^^^^^^^^^^^^^^^^
