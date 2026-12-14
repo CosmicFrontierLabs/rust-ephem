@@ -35,6 +35,7 @@ from .ephemeris import Ephemeris
 
 if TYPE_CHECKING:
     from astropy.time import Time  # type: ignore[import-untyped]
+    from typing_extensions import Self
 
 #: Default number of roll-angle samples used when sweeping spacecraft roll in
 #: :meth:`~RustConstraintMixin.instantaneous_field_of_regard` when ``target_roll``
@@ -268,8 +269,72 @@ def _roll(value: SupportsFloat, index: int) -> float:
         ) from None
 
 
+ConstraintStatus = Literal["required", "preferred"]
+"""How a scheduler should treat a violation of a constraint.
+
+``"required"``: a violation makes the observation ineligible.
+``"preferred"``: a violation leaves the observation eligible; the constraint
+only records that a preference was not met.
+"""
+
+
 class RustConstraintMixin(BaseModel):
-    """Base class for Rust constraint configurations"""
+    """Base class for Rust constraint configurations
+
+    Every constraint, leaf or combinator, carries a ``status`` of
+    ``"required"`` (the default) or ``"preferred"``. The status is metadata for
+    whoever interprets the result. It never changes how a constraint is
+    evaluated: the violations, masks and values are identical either way.
+
+    * ``"required"``: a violation makes the observation ineligible.
+    * ``"preferred"``: a violation leaves the observation eligible and records
+      only that the preference was not met.
+
+    A payload that omits ``status`` reads back as ``"required"``, which is how
+    every constraint was interpreted before the field existed.
+
+    On a combinator the status describes the result of the whole expression.
+    Children keep any status of their own through serialization, but a child's
+    status is not consulted when its parent is evaluated: the parent combines
+    the children's pass/fail results exactly as it would without statuses. To
+    have a required term and a preferred term interpreted separately, keep them
+    as separate constraints rather than children of one combinator.
+    """
+
+    status: ConstraintStatus = Field(
+        default="required",
+        description="How to treat a violation: 'required' makes the observation "
+        "ineligible, 'preferred' leaves it eligible with the preference unmet",
+    )
+
+    @property
+    def is_required(self) -> bool:
+        """Whether a violation of this constraint makes an observation ineligible."""
+        return self.status == "required"
+
+    @property
+    def is_preferred(self) -> bool:
+        """Whether this constraint is a preference rather than a requirement."""
+        return self.status == "preferred"
+
+    def _with_status(self, status: ConstraintStatus) -> Self:
+        updated = self.model_copy(update={"status": status})
+        # The copy must not reuse a native constraint built from the old JSON.
+        updated._rust_constraint = None
+        updated._rust_sweep_constraint = None
+        return updated
+
+    def as_required(self) -> Self:
+        """Return a copy of this constraint marked ``"required"``."""
+        return self._with_status("required")
+
+    def as_preferred(self) -> Self:
+        """Return a copy of this constraint marked ``"preferred"``.
+
+        On a combinator the preference applies to the whole expression; the
+        children keep whatever status they already had.
+        """
+        return self._with_status("preferred")
 
     def to_toml(self) -> str:
         """Serialize this constraint config to an annotated TOML string.
@@ -2803,6 +2868,12 @@ BoresightOffsetConstraint.model_rebuild()
 
 # Type adapter for ConstraintConfig union
 CombinedConstraintConfig: TypeAdapter[ConstraintConfig] = TypeAdapter(ConstraintConfig)
+
+# Type adapter for a list of constraints, such as one required and one
+# preferred constraint that a scheduler interprets separately.
+ConstraintListConfig: TypeAdapter[list[ConstraintConfig]] = TypeAdapter(
+    list[ConstraintConfig]
+)
 
 
 class VisibilityWindowResult(BaseModel):

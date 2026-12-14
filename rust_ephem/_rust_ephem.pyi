@@ -787,6 +787,35 @@ class Constraint:
             A new offset-wrapped Constraint
         """
 
+    @property
+    def status(self) -> str:
+        """
+        How a violation of this constraint should be treated.
+
+        Returns:
+            ``"required"`` (a violation makes the observation ineligible) or
+            ``"preferred"`` (a violation leaves it eligible with the preference
+            unmet). A constraint whose JSON omits ``status`` is ``"required"``.
+
+        The status never changes how the constraint is evaluated. On a combinator
+        it describes the result of the whole expression.
+        """
+
+    def with_status(self, status: str) -> Constraint:
+        """
+        Return a copy of this constraint with the given status.
+
+        Args:
+            status: ``"required"`` or ``"preferred"``
+
+        Returns:
+            A new Constraint that evaluates identically and whose JSON carries
+            the status. Statuses on nested constraints are left unchanged.
+
+        Raises:
+            ValueError: If status is not ``"required"`` or ``"preferred"``
+        """
+
     @staticmethod
     def from_json(json_str: str) -> Constraint:
         """

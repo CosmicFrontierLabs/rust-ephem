@@ -517,12 +517,113 @@ impl ConstraintSpec {
     }
 }
 
+/// Status of a constraint that does not state one.
+pub(super) const DEFAULT_STATUS: &str = "required";
+
+/// The statuses a constraint can carry.
+const STATUSES: [&str; 2] = ["required", "preferred"];
+
+/// Check a status string, returning it on success.
+pub(super) fn validate_status(status: &str) -> PyResult<&str> {
+    if STATUSES.contains(&status) {
+        Ok(status)
+    } else {
+        Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "Invalid constraint status '{status}': expected 'required' or 'preferred'"
+        )))
+    }
+}
+
+/// The status of the constraint at the root of `value`.
+///
+/// A constraint that omits `status`, or gives it as null, is required.
+pub(super) fn constraint_status(value: &serde_json::Value) -> PyResult<&str> {
+    match value.get("status") {
+        None | Some(serde_json::Value::Null) => Ok(DEFAULT_STATUS),
+        Some(serde_json::Value::String(status)) => validate_status(status),
+        Some(other) => Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "Invalid constraint status {other}: expected 'required' or 'preferred'"
+        ))),
+    }
+}
+
+/// Check the status of a constraint and of every constraint nested in it.
+///
+/// The status is metadata for whoever interprets a result. Evaluators never
+/// see it, so it is validated here and otherwise carried in the JSON untouched.
+fn validate_statuses(value: &serde_json::Value) -> PyResult<()> {
+    constraint_status(value)?;
+    if let Some(children) = value.get("constraints").and_then(|c| c.as_array()) {
+        for child in children {
+            validate_statuses(child)?;
+        }
+    }
+    if let Some(child) = value.get("constraint").filter(|c| c.is_object()) {
+        validate_statuses(child)?;
+    }
+    Ok(())
+}
+
 // Helper function to parse constraint JSON into evaluator
 pub(super) fn parse_constraint_json(
     value: &serde_json::Value,
 ) -> PyResult<Box<dyn ConstraintEvaluator>> {
+    validate_statuses(value)?;
     let spec: ConstraintSpec = serde_json::from_value(value.clone()).map_err(|e| {
         pyo3::exceptions::PyValueError::new_err(format!("Invalid constraint JSON: {e}"))
     })?;
     spec.into_evaluator()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn status_defaults_to_required() {
+        assert_eq!(
+            constraint_status(&json!({"type": "sun", "min_angle": 45.0})).unwrap(),
+            "required"
+        );
+        assert_eq!(
+            constraint_status(&json!({"type": "sun", "min_angle": 45.0, "status": null})).unwrap(),
+            "required"
+        );
+    }
+
+    #[test]
+    fn status_reads_both_values() {
+        for status in ["required", "preferred"] {
+            let value = json!({"type": "sun", "min_angle": 45.0, "status": status});
+            assert_eq!(constraint_status(&value).unwrap(), status);
+            assert!(validate_statuses(&value).is_ok());
+        }
+    }
+
+    #[test]
+    fn nested_statuses_are_checked() {
+        let good = json!({
+            "type": "and",
+            "status": "preferred",
+            "constraints": [
+                {"type": "sun", "min_angle": 45.0, "status": "required"},
+                {"type": "not", "constraint": {"type": "moon", "min_angle": 5.0}},
+            ],
+        });
+        assert!(validate_statuses(&good).is_ok());
+        assert_eq!(constraint_status(&good).unwrap(), "preferred");
+
+        let bad_child = json!({
+            "type": "and",
+            "constraints": [{"type": "sun", "min_angle": 45.0, "status": "optional"}],
+        });
+        assert!(validate_statuses(&bad_child).is_err());
+
+        let bad_wrapped = json!({
+            "type": "not",
+            "constraint": {"type": "sun", "min_angle": 45.0, "status": 1},
+        });
+        assert!(validate_statuses(&bad_wrapped).is_err());
+    }
 }

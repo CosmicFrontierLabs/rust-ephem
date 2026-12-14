@@ -186,6 +186,9 @@ def _resolve_ast(
     )  # pragma: no cover
 
 
+_COMBINATOR_TYPES = frozenset({"and", "or", "xor", "not", "at_least"})
+
+
 def parse_constraint_toml(text: str) -> ConstraintConfig:
     """Parse a TOML string (as produced by :func:`constraint_to_toml_string`) back
     into the matching :data:`~rust_ephem.constraints.ConstraintConfig` model."""
@@ -194,7 +197,13 @@ def parse_constraint_toml(text: str) -> ConstraintConfig:
 
     if "expression" in parsed:
         ast = _ExpressionParser(parsed["expression"]).parse()
-        return CombinedConstraintConfig.validate_python(_resolve_ast(ast, definitions))
+        root = _resolve_ast(ast, definitions)
+        # A status beside ``expression`` belongs to the outermost combinator.
+        # When the expression is a single definition, that definition's own
+        # status is kept.
+        if "status" in parsed and root.get("type") in _COMBINATOR_TYPES:
+            root["status"] = parsed["status"]
+        return CombinedConstraintConfig.validate_python(root)
 
     if "constraint_expression" in parsed:
         root = {
