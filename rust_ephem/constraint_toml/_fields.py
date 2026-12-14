@@ -17,6 +17,7 @@ import annotated_types
 import tomlkit
 from pydantic import BaseModel
 from pydantic.fields import FieldInfo
+from pydantic_core import PydanticUndefined
 
 from ..constraints import RustConstraintMixin
 
@@ -87,9 +88,12 @@ def _normalize_scalar(value: Any) -> Any:
     if isinstance(value, Enum):
         return value.value
     if isinstance(value, BaseModel):
+        # TOML has no null: an unset field of a nested model is left out, and
+        # reads back as its default.
         return {
             name: _normalize_scalar(getattr(value, name))
             for name in type(value).model_fields
+            if getattr(value, name) is not None
         }
     if isinstance(value, (tuple, list)):
         # TOML has no null: an empty entry of a numeric table is written as nan.
@@ -107,7 +111,12 @@ def _field_comment(field_info: FieldInfo) -> str:
     choices = _choices_note(field_info.annotation)
     if choices:
         parts.append(f"({choices})")
-    if not field_info.is_required() and field_info.default is not None:
+    # A default_factory field has no literal default to show.
+    if (
+        not field_info.is_required()
+        and field_info.default is not None
+        and field_info.default is not PydanticUndefined
+    ):
         parts.append(f"[default: {_normalize_scalar(field_info.default)!r}]")
     return " ".join(parts)
 

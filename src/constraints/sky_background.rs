@@ -1,0 +1,751 @@
+/// Sky-background constraint implementation: a surface-brightness limit in
+/// mag/arcsec² and a limit relative to zodiacal light, evaluated against
+/// supplied samples.
+use super::core::{ConstraintConfig, ConstraintEvaluator, ConstraintResult, ConstraintViolation};
+use chrono::{DateTime, Utc};
+use ndarray::Array2;
+use pyo3::PyResult;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+/// How the zodiacal reference brightness in the denominator is obtained.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ZodiReference {
+    /// Each sample supplies `zodi_brightness` for its own direction and time.
+    #[default]
+    Sample,
+    /// One value, `zodi_reference_brightness`, for every direction and time.
+    Constant,
+}
+
+/// Whether a sample was measured or modelled. Carried for the caller; it does
+/// not affect evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SampleSource {
+    Measured,
+    Forecast,
+    Model,
+}
+
+/// One measured or modelled sky brightness in a band.
+///
+/// Valid over the half-open interval `valid_from <= t < valid_until`. When
+/// `ra_deg`, `dec_deg` and `radius_deg` are given, it applies only to targets
+/// within `radius_deg` of that direction; otherwise it applies to any target.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkyBrightnessSample {
+    /// Start of validity (inclusive).
+    pub valid_from: DateTime<Utc>,
+    /// End of validity (exclusive).
+    pub valid_until: DateTime<Utc>,
+    /// Observing band the values are in.
+    pub band: String,
+    /// Total sky surface brightness in mag/arcsec².
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sky_mag_arcsec2: Option<f64>,
+    /// Total sky surface brightness in the constraint's linear unit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sky_brightness: Option<f64>,
+    /// Zodiacal-light surface brightness in the constraint's linear unit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zodi_brightness: Option<f64>,
+    /// Right ascension of the direction the sample describes, in degrees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ra_deg: Option<f64>,
+    /// Declination of the direction the sample describes, in degrees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dec_deg: Option<f64>,
+    /// Angular radius around the direction within which the sample applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius_deg: Option<f64>,
+    /// Whether the sample was measured, forecast or modelled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<SampleSource>,
+}
+
+/// Configuration for the sky-background constraint.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkyBackgroundConfig {
+    /// Observing band the limits are stated in. Samples in another band are ignored.
+    pub band: String,
+    /// The sky may be no brighter than this many mag/arcsec². Larger
+    /// magnitudes are fainter, so the limit is met when the sky's magnitude
+    /// is greater than or equal to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_sky_mag_arcsec2: Option<f64>,
+    /// Largest allowed ratio of sky brightness to the zodiacal reference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_zodi_ratio: Option<f64>,
+    /// How the zodiacal reference is obtained.
+    #[serde(default)]
+    pub zodi_reference: ZodiReference,
+    /// The constant zodiacal reference, in `brightness_unit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zodi_reference_brightness: Option<f64>,
+    /// Linear surface-brightness unit of `sky_brightness`, `zodi_brightness`
+    /// and `zodi_reference_brightness`, for example "MJy/sr".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brightness_unit: Option<String>,
+    /// Measured or modelled sky brightness to evaluate the limits against.
+    #[serde(default)]
+    pub samples: Vec<SkyBrightnessSample>,
+}
+
+impl SkyBackgroundConfig {
+    /// Check the limits and samples shared by every way of building the constraint.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.band.trim().is_empty() {
+            return Err("band must not be empty".to_string());
+        }
+        if self.min_sky_mag_arcsec2.is_none() && self.max_zodi_ratio.is_none() {
+            return Err(
+                "at least one of min_sky_mag_arcsec2 or max_zodi_ratio is required".to_string(),
+            );
+        }
+        if self.min_sky_mag_arcsec2.is_some_and(|v| !v.is_finite()) {
+            return Err("min_sky_mag_arcsec2 must be a finite number".to_string());
+        }
+        if self
+            .max_zodi_ratio
+            .is_some_and(|v| !(v.is_finite() && v > 0.0))
+        {
+            return Err("max_zodi_ratio must be a finite number greater than 0".to_string());
+        }
+        if self
+            .zodi_reference_brightness
+            .is_some_and(|v| !(v.is_finite() && v >= 0.0))
+        {
+            return Err(
+                "zodi_reference_brightness must be a finite number of at least 0".to_string(),
+            );
+        }
+        if self.max_zodi_ratio.is_some() {
+            if self
+                .brightness_unit
+                .as_ref()
+                .is_none_or(|unit| unit.trim().is_empty())
+            {
+                return Err("brightness_unit is required with max_zodi_ratio".to_string());
+            }
+            if self.zodi_reference == ZodiReference::Constant
+                && self.zodi_reference_brightness.is_none()
+            {
+                return Err(
+                    "zodi_reference_brightness is required when zodi_reference is 'constant'"
+                        .to_string(),
+                );
+            }
+        }
+        for (index, sample) in self.samples.iter().enumerate() {
+            let fail = |message: &str| Err(format!("samples[{index}]: {message}"));
+            if sample.valid_until <= sample.valid_from {
+                return fail("valid_until must be later than valid_from");
+            }
+            if sample.band.trim().is_empty() {
+                return fail("band must not be empty");
+            }
+            if sample.sky_mag_arcsec2.is_none()
+                && sample.sky_brightness.is_none()
+                && sample.zodi_brightness.is_none()
+            {
+                return fail(
+                    "at least one of sky_mag_arcsec2, sky_brightness or zodi_brightness is required",
+                );
+            }
+            if sample.sky_mag_arcsec2.is_some_and(|v| !v.is_finite()) {
+                return fail("sky_mag_arcsec2 must be a finite number");
+            }
+            for (name, value) in [
+                ("sky_brightness", sample.sky_brightness),
+                ("zodi_brightness", sample.zodi_brightness),
+            ] {
+                if value.is_some_and(|v| !(v.is_finite() && v >= 0.0)) {
+                    return fail(&format!("{name} must be a finite number of at least 0"));
+                }
+            }
+            match (sample.ra_deg, sample.dec_deg, sample.radius_deg) {
+                (None, None, None) => {}
+                (Some(ra), Some(dec), Some(radius)) => {
+                    if !(ra.is_finite() && (0.0..=360.0).contains(&ra)) {
+                        return fail("ra_deg must be between 0 and 360");
+                    }
+                    if !(dec.is_finite() && (-90.0..=90.0).contains(&dec)) {
+                        return fail("dec_deg must be between -90 and 90");
+                    }
+                    if !(radius.is_finite() && radius > 0.0 && radius <= 180.0) {
+                        return fail("radius_deg must be greater than 0 and at most 180");
+                    }
+                }
+                _ => return fail("ra_deg, dec_deg and radius_deg must be given together"),
+            }
+        }
+        Ok(())
+    }
+}
+
+impl ConstraintConfig for SkyBackgroundConfig {
+    fn to_evaluator(&self) -> Box<dyn ConstraintEvaluator> {
+        Box::new(SkyBackgroundEvaluator {
+            config: self.clone(),
+        })
+    }
+}
+
+// Reasons the limits are not established as met. Several can hold at once.
+const TOO_BRIGHT: u8 = 1;
+const SKY_MAG_MISSING: u8 = 1 << 1;
+const RATIO_EXCEEDED: u8 = 1 << 2;
+const SKY_BRIGHTNESS_MISSING: u8 = 1 << 3;
+const ZODI_REFERENCE_MISSING: u8 = 1 << 4;
+const ZODI_REFERENCE_ZERO: u8 = 1 << 5;
+const UNEVALUABLE: u8 =
+    SKY_MAG_MISSING | SKY_BRIGHTNESS_MISSING | ZODI_REFERENCE_MISSING | ZODI_REFERENCE_ZERO;
+
+/// The sky in force for one target at one time, compared with the limits.
+#[derive(Debug, Clone, Copy)]
+struct Sky {
+    sky_mag_arcsec2: Option<f64>,
+    sky_brightness: Option<f64>,
+    zodi_brightness: Option<f64>,
+    /// `sky_brightness / zodi_brightness`, when both exist and the reference is not zero.
+    ratio: Option<f64>,
+    /// Bitmask of the reasons the limits are not established as met.
+    reasons: u8,
+}
+
+/// Angular separation of two directions, in degrees.
+fn separation_deg(ra1: f64, dec1: f64, ra2: f64, dec2: f64) -> f64 {
+    let (ra1, dec1, ra2, dec2) = (
+        ra1.to_radians(),
+        dec1.to_radians(),
+        ra2.to_radians(),
+        dec2.to_radians(),
+    );
+    let half_dec = ((dec2 - dec1) / 2.0).sin();
+    let half_ra = ((ra2 - ra1) / 2.0).sin();
+    let a = half_dec * half_dec + dec1.cos() * dec2.cos() * half_ra * half_ra;
+    (2.0 * a.sqrt().min(1.0).asin()).to_degrees()
+}
+
+/// Evaluator for the sky-background constraint.
+struct SkyBackgroundEvaluator {
+    config: SkyBackgroundConfig,
+}
+
+impl SkyBackgroundEvaluator {
+    /// Whether any sample is tied to a direction, which makes the result
+    /// depend on the target.
+    fn has_directional_samples(&self) -> bool {
+        self.config.samples.iter().any(|s| s.radius_deg.is_some())
+    }
+
+    /// The value of one quantity in force for a target at `time`.
+    ///
+    /// Among the samples in the constraint's band that provide the quantity,
+    /// are valid at `time` and cover the target's direction, the one whose
+    /// validity began most recently wins; a tie goes to the sample listed later.
+    fn value_at(
+        &self,
+        time: &DateTime<Utc>,
+        ra: f64,
+        dec: f64,
+        quantity: impl Fn(&SkyBrightnessSample) -> Option<f64>,
+    ) -> Option<f64> {
+        let mut best: Option<(DateTime<Utc>, f64)> = None;
+        for sample in &self.config.samples {
+            if sample.band != self.config.band {
+                continue;
+            }
+            if *time < sample.valid_from || *time >= sample.valid_until {
+                continue;
+            }
+            if let (Some(sample_ra), Some(sample_dec), Some(radius)) =
+                (sample.ra_deg, sample.dec_deg, sample.radius_deg)
+            {
+                if separation_deg(ra, dec, sample_ra, sample_dec) > radius {
+                    continue;
+                }
+            }
+            let Some(value) = quantity(sample) else {
+                continue;
+            };
+            if best.is_none_or(|(from, _)| sample.valid_from >= from) {
+                best = Some((sample.valid_from, value));
+            }
+        }
+        best.map(|(_, value)| value)
+    }
+
+    fn sky_at(&self, time: &DateTime<Utc>, ra: f64, dec: f64) -> Sky {
+        let sky_mag_arcsec2 = self.value_at(time, ra, dec, |s| s.sky_mag_arcsec2);
+        let sky_brightness = self.value_at(time, ra, dec, |s| s.sky_brightness);
+        let zodi_brightness = match self.config.zodi_reference {
+            ZodiReference::Sample => self.value_at(time, ra, dec, |s| s.zodi_brightness),
+            ZodiReference::Constant => self.config.zodi_reference_brightness,
+        };
+        let ratio = match (sky_brightness, zodi_brightness) {
+            (Some(sky), Some(zodi)) if zodi > 0.0 => Some(sky / zodi),
+            _ => None,
+        };
+
+        let mut reasons = 0;
+        if let Some(limit) = self.config.min_sky_mag_arcsec2 {
+            match sky_mag_arcsec2 {
+                // Larger magnitudes are fainter: brighter than the limit is smaller.
+                Some(value) if value < limit => reasons |= TOO_BRIGHT,
+                Some(_) => {}
+                None => reasons |= SKY_MAG_MISSING,
+            }
+        }
+        if let Some(limit) = self.config.max_zodi_ratio {
+            if sky_brightness.is_none() {
+                reasons |= SKY_BRIGHTNESS_MISSING;
+            }
+            match zodi_brightness {
+                None => reasons |= ZODI_REFERENCE_MISSING,
+                Some(zodi) if zodi <= 0.0 => reasons |= ZODI_REFERENCE_ZERO,
+                Some(_) => {}
+            }
+            if ratio.is_some_and(|value| value > limit) {
+                reasons |= RATIO_EXCEEDED;
+            }
+        }
+        Sky {
+            sky_mag_arcsec2,
+            sky_brightness,
+            zodi_brightness,
+            ratio,
+            reasons,
+        }
+    }
+
+    /// The sky for every target at every time, as rows of targets.
+    fn grid(&self, times: &[DateTime<Utc>], ras: &[f64], decs: &[f64]) -> Vec<Vec<Sky>> {
+        if !self.has_directional_samples() {
+            // Every target sees the same samples: evaluate one row and repeat it.
+            let row: Vec<Sky> = times
+                .iter()
+                .map(|time| self.sky_at(time, 0.0, 0.0))
+                .collect();
+            return vec![row; ras.len()];
+        }
+        ras.iter()
+            .zip(decs)
+            .map(|(&ra, &dec)| {
+                times
+                    .iter()
+                    .map(|time| self.sky_at(time, ra, dec))
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn describe(&self, sky: &Sky) -> String {
+        let band = &self.config.band;
+        let unit = self.config.brightness_unit.as_deref().unwrap_or("");
+        let mut parts = Vec::new();
+        let reasons = sky.reasons;
+        if reasons & TOO_BRIGHT != 0 {
+            parts.push(format!(
+                "sky {} mag/arcsec2 in {band} is brighter than limit {} mag/arcsec2",
+                sky.sky_mag_arcsec2.unwrap_or(f64::NAN),
+                self.config.min_sky_mag_arcsec2.unwrap_or(f64::NAN)
+            ));
+        }
+        if reasons & SKY_MAG_MISSING != 0 {
+            parts.push(format!("no valid {band} sky brightness in mag/arcsec2"));
+        }
+        if reasons & RATIO_EXCEEDED != 0 {
+            parts.push(format!(
+                "sky is {} times the zodiacal reference in {band}, above limit {}",
+                sky.ratio.unwrap_or(f64::NAN),
+                self.config.max_zodi_ratio.unwrap_or(f64::NAN)
+            ));
+        }
+        if reasons & SKY_BRIGHTNESS_MISSING != 0 {
+            parts.push(format!("no valid {band} sky brightness in {unit}"));
+        }
+        if reasons & ZODI_REFERENCE_MISSING != 0 {
+            parts.push(format!("no valid {band} zodiacal reference in {unit}"));
+        }
+        if reasons & ZODI_REFERENCE_ZERO != 0 {
+            parts.push(format!("{band} zodiacal reference brightness is zero"));
+        }
+        format!("Sky background: {}", parts.join("; "))
+    }
+
+    /// Violation windows, split wherever the reason changes so that each
+    /// description holds for its whole window.
+    fn violations(&self, times: &[DateTime<Utc>], row: &[Sky]) -> Vec<ConstraintViolation> {
+        let mut violations = Vec::new();
+        let mut start: Option<usize> = None;
+        for i in 0..=times.len() {
+            let reasons = row.get(i).map_or(0, |sky| sky.reasons);
+            if let Some(begin) = start {
+                if reasons != row[begin].reasons {
+                    violations.push(ConstraintViolation {
+                        start_time_internal: times[begin],
+                        end_time_internal: times[i - 1],
+                        max_severity: 1.0,
+                        description: self.describe(&row[begin]),
+                    });
+                    start = None;
+                }
+            }
+            if start.is_none() && reasons != 0 {
+                start = Some(i);
+            }
+        }
+        violations
+    }
+
+    fn format_name(&self) -> String {
+        let mut parts = vec![format!("band={}", self.config.band)];
+        if let Some(limit) = self.config.min_sky_mag_arcsec2 {
+            parts.push(format!("min_sky_mag={limit}mag/arcsec2"));
+        }
+        if let Some(limit) = self.config.max_zodi_ratio {
+            parts.push(format!("max_zodi_ratio={limit}"));
+        }
+        format!("SkyBackgroundConstraint({})", parts.join(", "))
+    }
+
+    /// Per-time values for one target, reported alongside the mask.
+    ///
+    /// A quantity is NaN where no valid sample provides it. Each flag is 1
+    /// where the named problem keeps a limit from being evaluated.
+    fn named_rows(row: &[Sky]) -> [(&'static str, Vec<f64>); 9] {
+        let value = |get: fn(&Sky) -> Option<f64>| -> Vec<f64> {
+            row.iter().map(|sky| get(sky).unwrap_or(f64::NAN)).collect()
+        };
+        let flag = |bits: u8| -> Vec<f64> {
+            row.iter()
+                .map(|sky| f64::from(u8::from(sky.reasons & bits != 0)))
+                .collect()
+        };
+        [
+            ("sky_mag_arcsec2", value(|sky| sky.sky_mag_arcsec2)),
+            ("sky_brightness", value(|sky| sky.sky_brightness)),
+            ("zodi_brightness", value(|sky| sky.zodi_brightness)),
+            ("sky_zodi_ratio", value(|sky| sky.ratio)),
+            ("sky_mag_missing", flag(SKY_MAG_MISSING)),
+            ("sky_brightness_missing", flag(SKY_BRIGHTNESS_MISSING)),
+            ("zodi_reference_missing", flag(ZODI_REFERENCE_MISSING)),
+            ("zodi_reference_zero", flag(ZODI_REFERENCE_ZERO)),
+            ("sky_background_unevaluable", flag(UNEVALUABLE)),
+        ]
+    }
+
+    fn mask(grid: &[Vec<Sky>], n_times: usize) -> Array2<bool> {
+        Array2::from_shape_fn((grid.len(), n_times), |(target, time)| {
+            grid[target][time].reasons != 0
+        })
+    }
+}
+
+impl ConstraintEvaluator for SkyBackgroundEvaluator {
+    fn is_target_dependent(&self) -> bool {
+        self.has_directional_samples()
+    }
+
+    fn evaluate(
+        &self,
+        ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
+        target_ra: f64,
+        target_dec: f64,
+        time_indices: Option<&[usize]>,
+    ) -> PyResult<ConstraintResult> {
+        let times = ephemeris.get_times_at_indices(time_indices)?;
+        let row: Vec<Sky> = times
+            .iter()
+            .map(|time| self.sky_at(time, target_ra, target_dec))
+            .collect();
+        let violations = self.violations(&times, &row);
+        let all_satisfied = violations.is_empty();
+        Ok(ConstraintResult::new(
+            violations,
+            all_satisfied,
+            self.format_name(),
+            times.to_vec(),
+        ))
+    }
+
+    fn in_constraint_batch(
+        &self,
+        ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
+        target_ras: &[f64],
+        target_decs: &[f64],
+        time_indices: Option<&[usize]>,
+    ) -> PyResult<Array2<bool>> {
+        let times = ephemeris.get_times_at_indices(time_indices)?;
+        let grid = self.grid(&times, target_ras, target_decs);
+        Ok(Self::mask(&grid, times.len()))
+    }
+
+    fn compute_named_values(
+        &self,
+        ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
+        target_ras: &[f64],
+        target_decs: &[f64],
+        time_indices: Option<&[usize]>,
+    ) -> PyResult<HashMap<String, Array2<f64>>> {
+        let times = ephemeris.get_times_at_indices(time_indices)?;
+        let grid = self.grid(&times, target_ras, target_decs);
+        let mut values: HashMap<String, Array2<f64>> = HashMap::new();
+        for (target, row) in grid.iter().enumerate() {
+            for (name, cells) in Self::named_rows(row) {
+                let array = values
+                    .entry(name.to_string())
+                    .or_insert_with(|| Array2::from_elem((grid.len(), times.len()), f64::NAN));
+                for (time, cell) in cells.into_iter().enumerate() {
+                    array[[target, time]] = cell;
+                }
+            }
+        }
+        Ok(values)
+    }
+
+    fn name(&self) -> String {
+        self.format_name()
+    }
+
+    fn ignores_explicit_roll(&self) -> bool {
+        true
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn at(hour: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2024, 3, 20, hour, 0, 0).unwrap()
+    }
+
+    fn sample(band: &str) -> SkyBrightnessSample {
+        SkyBrightnessSample {
+            valid_from: at(3),
+            valid_until: at(5),
+            band: band.to_string(),
+            sky_mag_arcsec2: None,
+            sky_brightness: None,
+            zodi_brightness: None,
+            ra_deg: None,
+            dec_deg: None,
+            radius_deg: None,
+            source: None,
+        }
+    }
+
+    fn mag_limit(limit: f64) -> SkyBackgroundConfig {
+        SkyBackgroundConfig {
+            band: "V".to_string(),
+            min_sky_mag_arcsec2: Some(limit),
+            max_zodi_ratio: None,
+            zodi_reference: ZodiReference::Sample,
+            zodi_reference_brightness: None,
+            brightness_unit: None,
+            samples: Vec::new(),
+        }
+    }
+
+    fn ratio_limit(limit: f64) -> SkyBackgroundConfig {
+        SkyBackgroundConfig {
+            band: "V".to_string(),
+            min_sky_mag_arcsec2: None,
+            max_zodi_ratio: Some(limit),
+            zodi_reference: ZodiReference::Sample,
+            zodi_reference_brightness: None,
+            brightness_unit: Some("MJy/sr".to_string()),
+            samples: Vec::new(),
+        }
+    }
+
+    fn sky(config: &SkyBackgroundConfig, time: DateTime<Utc>, ra: f64, dec: f64) -> Sky {
+        config.validate().expect("valid config");
+        SkyBackgroundEvaluator {
+            config: config.clone(),
+        }
+        .sky_at(&time, ra, dec)
+    }
+
+    #[test]
+    fn fainter_skies_have_larger_magnitudes() {
+        for (magnitude, expected) in [(22.0, 0), (21.0, 0), (20.0, TOO_BRIGHT)] {
+            let mut config = mag_limit(21.0);
+            config.samples.push(SkyBrightnessSample {
+                sky_mag_arcsec2: Some(magnitude),
+                ..sample("V")
+            });
+            assert_eq!(
+                sky(&config, at(4), 0.0, 0.0).reasons,
+                expected,
+                "{magnitude}"
+            );
+        }
+    }
+
+    #[test]
+    fn ratio_limit_is_inclusive() {
+        for (brightness, expected) in [(0.15, 0), (0.2, 0), (0.25, RATIO_EXCEEDED)] {
+            let mut config = ratio_limit(2.0);
+            config.samples.push(SkyBrightnessSample {
+                sky_brightness: Some(brightness),
+                zodi_brightness: Some(0.1),
+                ..sample("V")
+            });
+            let result = sky(&config, at(4), 0.0, 0.0);
+            assert_eq!(result.reasons, expected, "{brightness}");
+            assert!((result.ratio.unwrap() - brightness / 0.1).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn constant_reference_divides_every_sample() {
+        let mut config = ratio_limit(2.0);
+        config.zodi_reference = ZodiReference::Constant;
+        config.zodi_reference_brightness = Some(0.1);
+        config.samples.push(SkyBrightnessSample {
+            sky_brightness: Some(0.25),
+            // Ignored: the reference is the constant.
+            zodi_brightness: Some(10.0),
+            ..sample("V")
+        });
+        let result = sky(&config, at(4), 0.0, 0.0);
+        assert_eq!(result.reasons, RATIO_EXCEEDED);
+        assert!((result.ratio.unwrap() - 2.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn zero_reference_cannot_be_evaluated() {
+        let mut config = ratio_limit(2.0);
+        config.samples.push(SkyBrightnessSample {
+            sky_brightness: Some(0.2),
+            zodi_brightness: Some(0.0),
+            ..sample("V")
+        });
+        let result = sky(&config, at(4), 0.0, 0.0);
+        assert_eq!(result.reasons, ZODI_REFERENCE_ZERO);
+        assert!(result.ratio.is_none());
+
+        let mut constant = ratio_limit(2.0);
+        constant.zodi_reference = ZodiReference::Constant;
+        constant.zodi_reference_brightness = Some(0.0);
+        constant.samples.push(SkyBrightnessSample {
+            sky_brightness: Some(0.2),
+            ..sample("V")
+        });
+        assert_eq!(sky(&constant, at(4), 0.0, 0.0).reasons, ZODI_REFERENCE_ZERO);
+    }
+
+    #[test]
+    fn missing_measurements_are_reported() {
+        // No samples at all.
+        assert_eq!(
+            sky(&mag_limit(21.0), at(4), 0.0, 0.0).reasons,
+            SKY_MAG_MISSING
+        );
+        assert_eq!(
+            sky(&ratio_limit(2.0), at(4), 0.0, 0.0).reasons,
+            SKY_BRIGHTNESS_MISSING | ZODI_REFERENCE_MISSING
+        );
+
+        // A measurement in another band does not count.
+        let mut other_band = mag_limit(21.0);
+        other_band.samples.push(SkyBrightnessSample {
+            sky_mag_arcsec2: Some(22.0),
+            ..sample("R")
+        });
+        assert_eq!(sky(&other_band, at(4), 0.0, 0.0).reasons, SKY_MAG_MISSING);
+
+        // Outside the validity period: the end is exclusive.
+        let mut expired = mag_limit(21.0);
+        expired.samples.push(SkyBrightnessSample {
+            sky_mag_arcsec2: Some(22.0),
+            ..sample("V")
+        });
+        assert_eq!(sky(&expired, at(3), 0.0, 0.0).reasons, 0);
+        assert_eq!(sky(&expired, at(5), 0.0, 0.0).reasons, SKY_MAG_MISSING);
+        assert_eq!(sky(&expired, at(2), 0.0, 0.0).reasons, SKY_MAG_MISSING);
+
+        // A sky value without a reference.
+        let mut no_reference = ratio_limit(2.0);
+        no_reference.samples.push(SkyBrightnessSample {
+            sky_brightness: Some(0.2),
+            ..sample("V")
+        });
+        assert_eq!(
+            sky(&no_reference, at(4), 0.0, 0.0).reasons,
+            ZODI_REFERENCE_MISSING
+        );
+    }
+
+    #[test]
+    fn directional_samples_apply_within_their_radius() {
+        let mut config = mag_limit(21.0);
+        config.samples.push(SkyBrightnessSample {
+            sky_mag_arcsec2: Some(22.0),
+            ra_deg: Some(10.0),
+            dec_deg: Some(20.0),
+            radius_deg: Some(5.0),
+            ..sample("V")
+        });
+        assert_eq!(sky(&config, at(4), 10.0, 20.0).reasons, 0);
+        assert_eq!(sky(&config, at(4), 10.0, 24.9).reasons, 0);
+        assert_eq!(sky(&config, at(4), 10.0, 25.1).reasons, SKY_MAG_MISSING);
+        assert_eq!(sky(&config, at(4), 190.0, -20.0).reasons, SKY_MAG_MISSING);
+    }
+
+    #[test]
+    fn separation_is_the_great_circle_angle() {
+        assert!((separation_deg(0.0, 0.0, 90.0, 0.0) - 90.0).abs() < 1e-9);
+        assert!((separation_deg(10.0, 20.0, 10.0, 25.0) - 5.0).abs() < 1e-9);
+        assert!((separation_deg(359.0, 0.0, 1.0, 0.0) - 2.0).abs() < 1e-9);
+        assert!((separation_deg(0.0, 90.0, 123.0, -90.0) - 180.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn validate_rejects_bad_configs() {
+        let mut no_limit = mag_limit(21.0);
+        no_limit.min_sky_mag_arcsec2 = None;
+        assert!(no_limit.validate().is_err());
+
+        let mut no_band = mag_limit(21.0);
+        no_band.band = " ".to_string();
+        assert!(no_band.validate().is_err());
+
+        let mut no_unit = ratio_limit(2.0);
+        no_unit.brightness_unit = None;
+        assert!(no_unit.validate().is_err());
+
+        let mut no_constant = ratio_limit(2.0);
+        no_constant.zodi_reference = ZodiReference::Constant;
+        assert!(no_constant.validate().is_err());
+
+        let mut bad_ratio = ratio_limit(0.0);
+        bad_ratio.max_zodi_ratio = Some(0.0);
+        assert!(bad_ratio.validate().is_err());
+
+        let mut partial_direction = mag_limit(21.0);
+        partial_direction.samples.push(SkyBrightnessSample {
+            sky_mag_arcsec2: Some(22.0),
+            ra_deg: Some(10.0),
+            ..sample("V")
+        });
+        assert!(partial_direction.validate().is_err());
+
+        let mut negative = ratio_limit(2.0);
+        negative.samples.push(SkyBrightnessSample {
+            sky_brightness: Some(-0.1),
+            ..sample("V")
+        });
+        assert!(negative.validate().is_err());
+    }
+}

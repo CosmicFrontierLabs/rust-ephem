@@ -11,6 +11,7 @@ use crate::constraints::moon_proximity::MoonProximityConfig;
 use crate::constraints::orbit_pole::OrbitPoleConfig;
 use crate::constraints::orbit_ram::OrbitRamConfig;
 use crate::constraints::saa::SAAConfig;
+use crate::constraints::sky_background::SkyBackgroundConfig;
 use crate::constraints::solar_roll::{default_panel_normal, SolarRollConfig};
 use crate::constraints::stray_light::StrayLightConfig;
 use crate::constraints::sun_proximity::SunProximityConfig;
@@ -192,6 +193,9 @@ enum ConstraintSpec {
         min_angle: f64,
         max_angle: Option<f64>,
     },
+    /// Sky surface-brightness limits against supplied samples.
+    #[serde(rename = "sky_background")]
+    SkyBackground(Box<SkyBackgroundConfig>),
     #[serde(rename = "bright_star")]
     BrightStar {
         stars: Vec<[f64; 2]>,
@@ -483,6 +487,14 @@ impl ConstraintSpec {
                 max_angle,
             }
             .to_evaluator()),
+            ConstraintSpec::SkyBackground(config) => {
+                config.validate().map_err(|message| {
+                    pyo3::exceptions::PyValueError::new_err(format!(
+                        "Invalid sky_background constraint: {message}"
+                    ))
+                })?;
+                Ok(config.to_evaluator())
+            }
             ConstraintSpec::BrightStar {
                 stars,
                 fov_radius,

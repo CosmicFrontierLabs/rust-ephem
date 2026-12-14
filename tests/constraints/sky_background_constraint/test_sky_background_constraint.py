@@ -1,0 +1,562 @@
+"""
+Test suite for SkyBackgroundConstraint: sky-brightness limits in mag/arcsec²
+and relative to zodiacal light.
+"""
+
+import json
+from datetime import datetime, timedelta, timezone
+
+import numpy as np
+import numpy.typing as npt
+import pytest
+from pydantic import ValidationError
+
+import rust_ephem
+from rust_ephem import (
+    Constraint,
+    SkyBackgroundConstraint,
+    SkyBrightnessSample,
+    SunConstraint,
+)
+from rust_ephem.constraints import CombinedConstraintConfig, ConstraintResult
+
+NIGHT_START = datetime(2024, 3, 20, 3, 0, 0, tzinfo=timezone.utc)
+HOUR = timedelta(hours=1)
+UNIT = "MJy/sr"
+ZODI = 0.1
+
+
+@pytest.fixture
+def night(ensure_planetary_data: None) -> rust_ephem.GroundEphemeris:
+    """Four hours of one night, sampled every 10 minutes (25 samples)."""
+    return rust_ephem.GroundEphemeris(
+        latitude=34.0,
+        longitude=-118.0,
+        height=100.0,
+        begin=NIGHT_START,
+        end=NIGHT_START + 4 * HOUR,
+        step_size=600,
+    )
+
+
+def _sample(
+    start_hours: float = -1.0,
+    end_hours: float = 6.0,
+    band: str = "V",
+    **values: object,
+) -> SkyBrightnessSample:
+    return SkyBrightnessSample(
+        valid_from=NIGHT_START + start_hours * HOUR,
+        valid_until=NIGHT_START + end_hours * HOUR,
+        band=band,
+        **values,  # type: ignore[arg-type]
+    )
+
+
+def _mag_limit(*samples: SkyBrightnessSample) -> SkyBackgroundConstraint:
+    return SkyBackgroundConstraint(
+        band="V", min_sky_mag_arcsec2=21.0, samples=list(samples)
+    )
+
+
+def _ratio_limit(*samples: SkyBrightnessSample) -> SkyBackgroundConstraint:
+    return SkyBackgroundConstraint(
+        band="V", max_zodi_ratio=2.0, brightness_unit=UNIT, samples=list(samples)
+    )
+
+
+def _evaluate(
+    constraint: SkyBackgroundConstraint,
+    ephemeris: rust_ephem.GroundEphemeris,
+    ra: float = 10.0,
+    dec: float = 20.0,
+) -> ConstraintResult:
+    return constraint.evaluate(ephemeris, target_ra=ra, target_dec=dec)
+
+
+def _value(result: ConstraintResult, name: str) -> npt.NDArray[np.float64]:
+    return np.asarray(result.constraint_values[name], dtype=np.float64)
+
+
+def _hours(result: ConstraintResult) -> npt.NDArray[np.float64]:
+    return np.array(
+        [(t - NIGHT_START).total_seconds() / 3600.0 for t in result.timestamps]
+    )
+
+
+class TestModel:
+    def test_requires_a_band(self) -> None:
+        with pytest.raises(ValidationError):
+            SkyBackgroundConstraint(min_sky_mag_arcsec2=21.0)  # type: ignore[call-arg]
+        with pytest.raises(ValidationError):
+            SkyBackgroundConstraint(band=" ", min_sky_mag_arcsec2=21.0)
+
+    def test_requires_a_limit(self) -> None:
+        with pytest.raises(ValidationError, match="at least one"):
+            SkyBackgroundConstraint(band="V")
+
+    def test_ratio_requires_a_unit(self) -> None:
+        with pytest.raises(ValidationError, match="brightness_unit"):
+            SkyBackgroundConstraint(band="V", max_zodi_ratio=2.0)
+
+    def test_constant_reference_requires_a_value(self) -> None:
+        with pytest.raises(ValidationError, match="zodi_reference_brightness"):
+            SkyBackgroundConstraint(
+                band="V",
+                max_zodi_ratio=2.0,
+                brightness_unit=UNIT,
+                zodi_reference="constant",
+            )
+
+    @pytest.mark.parametrize(
+        "limits",
+        [
+            {"max_zodi_ratio": 0.0, "brightness_unit": UNIT},
+            {"max_zodi_ratio": -2.0, "brightness_unit": UNIT},
+            {"min_sky_mag_arcsec2": float("nan")},
+            {"min_sky_mag_arcsec2": float("inf")},
+            {"min_sky_mag_arcsec2": 21.0, "zodi_reference": "table"},
+            {"min_sky_mag_arcsec2": 21.0, "zodi_reference_brightness": -1.0},
+        ],
+    )
+    def test_rejects_bad_limits(self, limits: dict[str, object]) -> None:
+        with pytest.raises(ValidationError):
+            SkyBackgroundConstraint(band="V", **limits)  # type: ignore[arg-type]
+
+    def test_sample_needs_a_value(self) -> None:
+        with pytest.raises(ValidationError, match="at least one"):
+            _sample()
+
+    def test_sample_needs_positive_validity(self) -> None:
+        with pytest.raises(ValidationError, match="valid_until"):
+            _sample(2.0, 1.0, sky_mag_arcsec2=21.5)
+
+    def test_sample_needs_timezone(self) -> None:
+        with pytest.raises(ValidationError):
+            SkyBrightnessSample(
+                valid_from=datetime(2024, 3, 20, 3),
+                valid_until=datetime(2024, 3, 20, 4),
+                band="V",
+                sky_mag_arcsec2=21.5,
+            )
+
+    def test_sample_direction_is_all_or_nothing(self) -> None:
+        with pytest.raises(ValidationError, match="given together"):
+            _sample(sky_mag_arcsec2=21.5, ra_deg=10.0)
+        with pytest.raises(ValidationError):
+            _sample(sky_mag_arcsec2=21.5, ra_deg=10.0, dec_deg=95.0, radius_deg=1.0)
+
+    @pytest.mark.parametrize("field", ["sky_brightness", "zodi_brightness"])
+    def test_sample_rejects_negative_brightness(self, field: str) -> None:
+        values: dict[str, object] = {field: -0.1}
+        with pytest.raises(ValidationError):
+            SkyBrightnessSample.model_validate(
+                {
+                    "valid_from": NIGHT_START,
+                    "valid_until": NIGHT_START + HOUR,
+                    "band": "V",
+                    **values,
+                }
+            )
+
+    def test_native_rejects_bad_payloads(self) -> None:
+        for payload in (
+            {"type": "sky_background", "band": "V"},
+            {"type": "sky_background", "min_sky_mag_arcsec2": 21.0},
+            {"type": "sky_background", "band": "V", "max_zodi_ratio": 2.0},
+            {
+                "type": "sky_background",
+                "band": "V",
+                "max_zodi_ratio": 2.0,
+                "brightness_unit": UNIT,
+                "zodi_reference": "constant",
+            },
+        ):
+            with pytest.raises(ValueError, match="sky_background|constraint JSON"):
+                Constraint.from_json(json.dumps(payload))
+
+
+class TestRoundTrip:
+    def test_magnitude_limit(self) -> None:
+        constraint = _mag_limit(_sample(sky_mag_arcsec2=21.6, source="measured"))
+        payload = json.loads(constraint.model_dump_json())
+        assert payload["type"] == "sky_background"
+        assert payload["band"] == "V"
+        # The unit is part of the field name.
+        assert payload["min_sky_mag_arcsec2"] == 21.0
+        assert payload["samples"][0]["sky_mag_arcsec2"] == 21.6
+        assert payload["samples"][0]["band"] == "V"
+
+        restored = CombinedConstraintConfig.validate_json(constraint.model_dump_json())
+        assert isinstance(restored, SkyBackgroundConstraint)
+        assert restored == constraint
+
+        native = Constraint.from_json(constraint.model_dump_json())
+        again = Constraint.from_json(native.to_json())
+        assert CombinedConstraintConfig.validate_json(again.to_json()) == constraint
+
+    def test_ratio_limit_with_sample_reference(self) -> None:
+        constraint = _ratio_limit(
+            _sample(
+                sky_brightness=0.15,
+                zodi_brightness=ZODI,
+                ra_deg=10.0,
+                dec_deg=20.0,
+                radius_deg=5.0,
+                source="model",
+            )
+        )
+        payload = json.loads(constraint.model_dump_json())
+        assert payload["max_zodi_ratio"] == 2.0
+        assert payload["zodi_reference"] == "sample"
+        assert payload["brightness_unit"] == UNIT
+        assert payload["band"] == "V"
+
+        restored = CombinedConstraintConfig.validate_json(constraint.model_dump_json())
+        assert isinstance(restored, SkyBackgroundConstraint)
+        assert restored == constraint
+        assert restored.brightness_unit == UNIT
+        assert restored.zodi_reference == "sample"
+
+        native = Constraint.from_json(constraint.model_dump_json())
+        assert CombinedConstraintConfig.validate_json(native.to_json()) == constraint
+
+    def test_ratio_limit_with_constant_reference(self) -> None:
+        constraint = SkyBackgroundConstraint(
+            band="F184",
+            max_zodi_ratio=2.0,
+            zodi_reference="constant",
+            zodi_reference_brightness=ZODI,
+            brightness_unit=UNIT,
+        )
+        payload = json.loads(constraint.model_dump_json())
+        assert payload["zodi_reference"] == "constant"
+        assert payload["zodi_reference_brightness"] == ZODI
+        assert payload["brightness_unit"] == UNIT
+        assert payload["band"] == "F184"
+        restored = CombinedConstraintConfig.validate_json(constraint.model_dump_json())
+        assert restored == constraint
+        native = Constraint.from_json(constraint.model_dump_json())
+        assert CombinedConstraintConfig.validate_json(native.to_json()) == constraint
+
+    def test_both_limits_and_toml(self) -> None:
+        from rust_ephem.constraint_toml import parse_constraint_toml
+
+        constraint = SkyBackgroundConstraint(
+            band="V",
+            min_sky_mag_arcsec2=21.0,
+            max_zodi_ratio=2.0,
+            brightness_unit=UNIT,
+            samples=[
+                _sample(0.0, 2.0, sky_mag_arcsec2=21.6),
+                _sample(0.0, 2.0, sky_brightness=0.15, zodi_brightness=ZODI),
+            ],
+        )
+        restored = CombinedConstraintConfig.validate_json(constraint.model_dump_json())
+        assert restored == constraint
+        assert parse_constraint_toml(constraint.to_toml()) == constraint
+        combined = constraint | SunConstraint(min_angle=45.0)
+        assert parse_constraint_toml(combined.to_toml()) == combined
+
+
+class TestMagnitudeLimit:
+    """Sky no brighter than 21 mag/arcsec² in the band."""
+
+    @pytest.mark.parametrize(
+        ("magnitude", "passes"), [(21.0, True), (22.0, True), (20.0, False)]
+    )
+    def test_example(
+        self, night: rust_ephem.GroundEphemeris, magnitude: float, passes: bool
+    ) -> None:
+        result = _evaluate(_mag_limit(_sample(sky_mag_arcsec2=magnitude)), night)
+        assert result.all_satisfied is passes
+        np.testing.assert_array_equal(_value(result, "sky_mag_arcsec2"), magnitude)
+        assert not _value(result, "sky_background_unevaluable").any()
+
+    def test_changes_through_the_night(self, night: rust_ephem.GroundEphemeris) -> None:
+        """The Moon rises at the two-hour mark and the sky brightens."""
+        constraint = _mag_limit(
+            _sample(0.0, 2.0, sky_mag_arcsec2=21.8),
+            _sample(2.0, 5.0, sky_mag_arcsec2=19.5),
+        )
+        result = _evaluate(constraint, night)
+        hours = _hours(result)
+        np.testing.assert_array_equal(
+            np.asarray(result.constraint_array, dtype=bool), hours >= 2.0
+        )
+        np.testing.assert_array_equal(
+            _value(result, "sky_mag_arcsec2"), np.where(hours < 2.0, 21.8, 19.5)
+        )
+
+
+class TestZodiacalRatio:
+    """Sky at most twice the reference zodiacal brightness in the band."""
+
+    @pytest.mark.parametrize(
+        ("ratio", "passes"), [(1.5, True), (2.0, True), (2.5, False)]
+    )
+    def test_example_with_sample_reference(
+        self, night: rust_ephem.GroundEphemeris, ratio: float, passes: bool
+    ) -> None:
+        # 0.5 is exact in binary, so each ratio is exactly the stated one.
+        sample = _sample(sky_brightness=ratio * 0.5, zodi_brightness=0.5)
+        result = _evaluate(_ratio_limit(sample), night)
+        assert result.all_satisfied is passes
+        np.testing.assert_array_equal(_value(result, "sky_zodi_ratio"), ratio)
+        np.testing.assert_array_equal(_value(result, "zodi_brightness"), 0.5)
+        assert not _value(result, "sky_background_unevaluable").any()
+
+    @pytest.mark.parametrize(
+        ("ratio", "passes"), [(1.5, True), (2.0, True), (2.5, False)]
+    )
+    def test_example_with_constant_reference(
+        self, night: rust_ephem.GroundEphemeris, ratio: float, passes: bool
+    ) -> None:
+        constraint = SkyBackgroundConstraint(
+            band="V",
+            max_zodi_ratio=2.0,
+            zodi_reference="constant",
+            zodi_reference_brightness=0.5,
+            brightness_unit=UNIT,
+            # A sample's own zodi value is not the reference here.
+            samples=[_sample(sky_brightness=ratio * 0.5, zodi_brightness=99.0)],
+        )
+        result = _evaluate(constraint, night)
+        assert result.all_satisfied is passes
+        np.testing.assert_array_equal(_value(result, "sky_zodi_ratio"), ratio)
+
+    def test_purely_zodiacal_sky_has_ratio_one(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        """The numerator is the total sky, zodiacal light included."""
+        sample = _sample(sky_brightness=ZODI, zodi_brightness=ZODI)
+        result = _evaluate(_ratio_limit(sample), night)
+        np.testing.assert_array_equal(_value(result, "sky_zodi_ratio"), 1.0)
+        assert result.all_satisfied
+
+    def test_reference_follows_direction_and_time(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        """The same sky is acceptable where the zodiacal light is brighter."""
+        constraint = _ratio_limit(
+            # Near the ecliptic the reference is bright.
+            _sample(
+                sky_brightness=0.5,
+                zodi_brightness=0.5,
+                ra_deg=10.0,
+                dec_deg=5.0,
+                radius_deg=3.0,
+            ),
+            # Towards the pole it is faint, so the same sky is 4 times it.
+            _sample(
+                sky_brightness=0.5,
+                zodi_brightness=0.125,
+                ra_deg=10.0,
+                dec_deg=80.0,
+                radius_deg=3.0,
+            ),
+            # Later the low field's reference fades as the geometry changes.
+            _sample(
+                2.0,
+                6.0,
+                sky_brightness=0.5,
+                zodi_brightness=0.125,
+                ra_deg=10.0,
+                dec_deg=5.0,
+                radius_deg=3.0,
+            ),
+        )
+        mask = constraint.in_constraint_batch(night, [10.0, 10.0], [5.0, 80.0])
+        hours = _hours(_evaluate(constraint, night, 10.0, 5.0))
+        np.testing.assert_array_equal(mask[0], hours >= 2.0)
+        assert mask[1].all()
+        ratio = _value(_evaluate(constraint, night, 10.0, 5.0), "sky_zodi_ratio")
+        np.testing.assert_array_equal(ratio, np.where(hours < 2.0, 1.0, 4.0))
+
+
+class TestCannotBeEvaluated:
+    def test_missing_band_measurement(self, night: rust_ephem.GroundEphemeris) -> None:
+        """A measurement in another band does not establish the V limit."""
+        result = _evaluate(_mag_limit(_sample(band="R", sky_mag_arcsec2=22.0)), night)
+        assert not result.all_satisfied
+        assert np.asarray(result.constraint_array, dtype=bool).all()
+        assert _value(result, "sky_mag_missing").all()
+        assert _value(result, "sky_background_unevaluable").all()
+        assert np.isnan(_value(result, "sky_mag_arcsec2")).all()
+
+        same_band = _evaluate(
+            _mag_limit(_sample(band="V", sky_mag_arcsec2=22.0)), night
+        )
+        assert same_band.all_satisfied
+
+    def test_band_match_is_exact(self, night: rust_ephem.GroundEphemeris) -> None:
+        result = _evaluate(_mag_limit(_sample(band="v", sky_mag_arcsec2=22.0)), night)
+        assert _value(result, "sky_mag_missing").all()
+
+    def test_no_samples(self, night: rust_ephem.GroundEphemeris) -> None:
+        magnitude = _evaluate(_mag_limit(), night)
+        assert _value(magnitude, "sky_mag_missing").all()
+        ratio = _evaluate(_ratio_limit(), night)
+        assert not ratio.all_satisfied
+        assert _value(ratio, "sky_brightness_missing").all()
+        assert _value(ratio, "zodi_reference_missing").all()
+        assert np.isnan(_value(ratio, "sky_zodi_ratio")).all()
+
+    def test_zero_reference(self, night: rust_ephem.GroundEphemeris) -> None:
+        sample = _sample(sky_brightness=0.2, zodi_brightness=0.0)
+        result = _evaluate(_ratio_limit(sample), night)
+        assert not result.all_satisfied
+        assert _value(result, "zodi_reference_zero").all()
+        assert _value(result, "sky_background_unevaluable").all()
+        assert not _value(result, "zodi_reference_missing").any()
+        assert np.isnan(_value(result, "sky_zodi_ratio")).all()
+        np.testing.assert_array_equal(_value(result, "zodi_brightness"), 0.0)
+
+    def test_zero_constant_reference(self, night: rust_ephem.GroundEphemeris) -> None:
+        constraint = SkyBackgroundConstraint(
+            band="V",
+            max_zodi_ratio=2.0,
+            zodi_reference="constant",
+            zodi_reference_brightness=0.0,
+            brightness_unit=UNIT,
+            samples=[_sample(sky_brightness=0.2)],
+        )
+        result = _evaluate(constraint, night)
+        assert not result.all_satisfied
+        assert _value(result, "zodi_reference_zero").all()
+
+    def test_missing_reference(self, night: rust_ephem.GroundEphemeris) -> None:
+        result = _evaluate(_ratio_limit(_sample(sky_brightness=0.2)), night)
+        assert not result.all_satisfied
+        assert _value(result, "zodi_reference_missing").all()
+        assert not _value(result, "sky_brightness_missing").any()
+
+    def test_missing_numerator(self, night: rust_ephem.GroundEphemeris) -> None:
+        result = _evaluate(_ratio_limit(_sample(zodi_brightness=ZODI)), night)
+        assert not result.all_satisfied
+        assert _value(result, "sky_brightness_missing").all()
+        assert not _value(result, "zodi_reference_missing").any()
+
+    def test_magnitude_does_not_stand_in_for_linear_brightness(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        """Each limit needs its own input; nothing is converted between them."""
+        constraint = SkyBackgroundConstraint(
+            band="V",
+            min_sky_mag_arcsec2=21.0,
+            max_zodi_ratio=2.0,
+            brightness_unit=UNIT,
+            samples=[_sample(sky_mag_arcsec2=22.0)],
+        )
+        result = _evaluate(constraint, night)
+        assert not result.all_satisfied
+        assert not _value(result, "sky_mag_missing").any()
+        assert _value(result, "sky_brightness_missing").all()
+
+    def test_outside_validity_period(self, night: rust_ephem.GroundEphemeris) -> None:
+        result = _evaluate(_mag_limit(_sample(1.0, 2.0, sky_mag_arcsec2=22.0)), night)
+        hours = _hours(result)
+        valid = (hours >= 1.0) & (hours < 2.0)
+        np.testing.assert_array_equal(
+            np.asarray(result.constraint_array, dtype=bool), ~valid
+        )
+        np.testing.assert_array_equal(_value(result, "sky_mag_missing"), ~valid)
+
+    def test_outside_a_sample_direction(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        constraint = _mag_limit(
+            _sample(sky_mag_arcsec2=22.0, ra_deg=10.0, dec_deg=20.0, radius_deg=5.0)
+        )
+        assert _evaluate(constraint, night, 10.0, 20.0).all_satisfied
+        assert _evaluate(constraint, night, 10.0, 24.0).all_satisfied
+        far = _evaluate(constraint, night, 10.0, 26.0)
+        assert not far.all_satisfied
+        assert _value(far, "sky_mag_missing").all()
+
+    def test_missing_is_distinguished_from_too_bright(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        result = _evaluate(_mag_limit(_sample(0.0, 2.0, sky_mag_arcsec2=19.0)), night)
+        hours = _hours(result)
+        assert np.asarray(result.constraint_array, dtype=bool).all()
+        np.testing.assert_array_equal(_value(result, "sky_mag_missing"), hours >= 2.0)
+
+
+class TestEvaluationPaths:
+    def _constraint(self) -> SkyBackgroundConstraint:
+        return _mag_limit(
+            _sample(0.0, 2.0, sky_mag_arcsec2=21.8),
+            _sample(2.0, 3.0, sky_mag_arcsec2=19.5),
+        )
+
+    def test_with_samples_keeps_the_limits(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        limits = SkyBackgroundConstraint(
+            band="V",
+            max_zodi_ratio=2.0,
+            zodi_reference="constant",
+            zodi_reference_brightness=0.5,
+            brightness_unit=UNIT,
+        )
+        dark = limits.with_samples([_sample(sky_brightness=0.75)])
+        bright = limits.with_samples([_sample(sky_brightness=1.25)])
+        assert limits.samples == []
+        assert dark.brightness_unit == UNIT and dark.zodi_reference == "constant"
+        assert _evaluate(dark, night).all_satisfied
+        assert not _evaluate(bright, night).all_satisfied
+
+    def test_most_recent_valid_sample_wins(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        constraint = _mag_limit(
+            _sample(0.0, 5.0, sky_mag_arcsec2=21.8),
+            _sample(1.0, 2.0, sky_mag_arcsec2=19.0),
+        )
+        result = _evaluate(constraint, night)
+        hours = _hours(result)
+        np.testing.assert_array_equal(
+            np.asarray(result.constraint_array, dtype=bool),
+            (hours >= 1.0) & (hours < 2.0),
+        )
+
+    def test_batch_matches_single(self, night: rust_ephem.GroundEphemeris) -> None:
+        constraint = self._constraint()
+        single = np.asarray(_evaluate(constraint, night).constraint_array, dtype=bool)
+        batch = constraint.in_constraint_batch(night, [10.0, 123.0], [20.0, -45.0])
+        np.testing.assert_array_equal(batch[0], single)
+        np.testing.assert_array_equal(batch[1], single)
+
+    def test_native_matches_model(self, night: rust_ephem.GroundEphemeris) -> None:
+        constraint = self._constraint()
+        native = Constraint.from_json(constraint.model_dump_json())
+        np.testing.assert_array_equal(
+            native.in_constraint_batch(night, [10.0], [20.0]),
+            constraint.in_constraint_batch(night, [10.0], [20.0]),
+        )
+
+    def test_violation_intervals_agree_with_mask(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        result = _evaluate(self._constraint(), night)
+        mask = np.asarray(result.constraint_array, dtype=bool)
+        from_intervals = np.array(
+            [
+                any(v.start_time <= t <= v.end_time for v in result.violations)
+                for t in result.timestamps
+            ]
+        )
+        np.testing.assert_array_equal(from_intervals, mask)
+
+    def test_combines_with_a_target_constraint(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        sky = self._constraint()
+        sun = SunConstraint(min_angle=45.0)
+        ras, decs = [0.0, 180.0], [0.0, 30.0]
+        combined = (sky | sun).in_constraint_batch(night, ras, decs)
+        expected = sky.in_constraint_batch(night, ras, decs) | sun.in_constraint_batch(
+            night, ras, decs
+        )
+        np.testing.assert_array_equal(combined, expected)

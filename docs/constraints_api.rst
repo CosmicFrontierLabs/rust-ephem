@@ -859,6 +859,8 @@ Import all constraint models:
        MoonPhaseConstraint,
        SAAConstraint,
        OrbitRamConstraint,
+       SkyBackgroundConstraint,
+       SkyBrightnessSample,
        OrbitPoleConstraint,
        AndConstraint,
        OrConstraint,
@@ -1264,6 +1266,191 @@ Altitude/Azimuth constraint restricting observations based on local horizon coor
 
       # Combine polygon with additional altitude constraint
       alt_az = AltAzConstraint(min_altitude=35.0, polygon=observing_window)
+
+SkyBackgroundConstraint
+^^^^^^^^^^^^^^^^^^^^^^^
+
+Sky-background constraint giving the maximum tolerable sky surface brightness in
+one band, as a surface brightness in mag/arcsec², as a multiple of a zodiacal-light
+reference, or both.
+
+.. py:class:: SkyBackgroundConstraint(band, min_sky_mag_arcsec2=None, max_zodi_ratio=None, zodi_reference="sample", zodi_reference_brightness=None, brightness_unit=None, samples=[])
+
+   :param str band: Observing band the limits are stated in
+   :param float min_sky_mag_arcsec2: Sky no brighter than this many mag/arcsec², optional
+   :param float max_zodi_ratio: Largest ratio of sky brightness to the zodiacal reference, optional
+   :param str zodi_reference: ``"sample"`` (default) or ``"constant"``: how the reference is obtained
+   :param float zodi_reference_brightness: The constant reference, in ``brightness_unit``
+   :param str brightness_unit: Linear surface-brightness unit of the ratio's inputs, for example ``"MJy/sr"``. Required with ``max_zodi_ratio``.
+   :param list samples: Measured or modelled sky brightness, as :py:class:`SkyBrightnessSample`
+
+   At least one limit is required.
+
+   .. list-table::
+      :header-rows: 1
+      :widths: 34 22 22 22
+
+      * - Limit
+        - Met when
+        - Passes
+        - Fails
+      * - ``min_sky_mag_arcsec2=21``
+        - sky magnitude ``>=`` limit
+        - 21 and 22 mag/arcsec²
+        - 20 mag/arcsec²
+      * - ``max_zodi_ratio=2``
+        - ratio ``<=`` limit
+        - ratios of 1.5 and 2.0
+        - ratio of 2.5
+
+   The inequalities run in opposite directions because larger magnitudes denote
+   fainter skies.
+
+   **The ratio** is ``sky_brightness / zodiacal reference``, a ratio of linear
+   surface brightnesses in the same band and the same unit.
+
+   * **Numerator.** ``sky_brightness`` from the sample in force: the total sky
+     surface brightness in the band from every contribution the caller measured
+     or modelled, the zodiacal light included. A purely zodiacal sky has a ratio
+     of 1.
+   * **Denominator.** With ``zodi_reference="sample"`` it is ``zodi_brightness``
+     from the sample in force, so the reference follows direction and time. With
+     ``zodi_reference="constant"`` it is ``zodi_reference_brightness`` for every
+     direction and time.
+   * **Unit.** ``brightness_unit`` names the linear unit shared by
+     ``sky_brightness``, ``zodi_brightness`` and ``zodi_reference_brightness``.
+     It is carried through serialization and never converted.
+
+   Nothing is converted between the two limits either: the magnitude limit reads
+   ``sky_mag_arcsec2`` and the ratio reads the linear values.
+
+   **Supplied by the caller or calculated by the library.**
+
+   .. list-table::
+      :header-rows: 1
+      :widths: 50 50
+
+      * - Input
+        - Source
+      * - Band, limits, reference definition, unit
+        - Caller, on the constraint
+      * - Sky brightness, in mag/arcsec² and in the linear unit
+        - Caller, in samples
+      * - Zodiacal reference brightness
+        - Caller, in samples or as the constant
+      * - Which sample applies to a target and time
+        - Library
+      * - The ratio and both comparisons
+        - Library
+
+   The library does not model sky brightness here. For a library-calculated
+   scattered-light to zodiacal ratio, see :py:class:`StrayLightConstraint`.
+
+.. py:class:: SkyBrightnessSample(valid_from, valid_until, band, sky_mag_arcsec2=None, sky_brightness=None, zodi_brightness=None, ra_deg=None, dec_deg=None, radius_deg=None, source=None)
+
+   :param datetime valid_from: Start of validity, inclusive. Must be timezone-aware.
+   :param datetime valid_until: End of validity, exclusive. Must be timezone-aware and later than ``valid_from``.
+   :param str band: Observing band the values are in
+   :param float sky_mag_arcsec2: Total sky surface brightness in mag/arcsec², optional
+   :param float sky_brightness: Total sky surface brightness in the constraint's ``brightness_unit``, optional
+   :param float zodi_brightness: Zodiacal-light surface brightness in the constraint's ``brightness_unit``, optional
+   :param float ra_deg: Right ascension of the sampled direction (ICRS degrees), optional
+   :param float dec_deg: Declination of the sampled direction (ICRS degrees), optional
+   :param float radius_deg: Angular radius within which the sample applies, optional
+   :param str source: ``"measured"``, ``"forecast"`` or ``"model"``, optional. Does not affect evaluation.
+
+   A sample carries at least one brightness value. ``ra_deg``, ``dec_deg`` and
+   ``radius_deg`` are given together or not at all.
+
+   **Dependence on band, time and direction.** A sample is used only if
+
+   * its ``band`` equals the constraint's exactly,
+   * the evaluated time lies in ``valid_from <= t < valid_until``, and
+   * when it carries a direction, the target lies within ``radius_deg`` of it. A
+     sample without a direction applies to every target.
+
+   Among the samples that qualify and provide a quantity, the one whose validity
+   began most recently wins, and a tie goes to the later one in the list. Each
+   quantity is resolved independently. ``constraint.with_samples(samples)``
+   returns the same limits with the samples replaced. The constraint depends on
+   the target only when some sample carries a direction.
+
+   **When the comparison cannot be evaluated.** A limit can only be established
+   from valid values. Where a limit is set and its inputs are unavailable, the
+   constraint is violated for that target and time, and ``constraint_values``
+   reports why:
+
+   .. list-table::
+      :header-rows: 1
+      :widths: 35 65
+
+      * - Value
+        - Meaning
+      * - ``sky_mag_arcsec2``, ``sky_brightness``, ``zodi_brightness``, ``sky_zodi_ratio``
+        - The values in force, NaN where unavailable
+      * - ``sky_mag_missing``
+        - 1 where the magnitude limit is set and no valid sample in the band gives ``sky_mag_arcsec2``
+      * - ``sky_brightness_missing``
+        - 1 where the ratio limit is set and no valid sample in the band gives ``sky_brightness``
+      * - ``zodi_reference_missing``
+        - 1 where the ratio limit is set and no reference is available
+      * - ``zodi_reference_zero``
+        - 1 where the reference brightness is zero, which leaves the ratio undefined
+      * - ``sky_background_unevaluable``
+        - 1 where any of the above holds
+
+   Because an unevaluable comparison counts as a violation, negating this
+   constraint with ``~`` would turn missing data into a pass.
+
+   There is no ``Constraint.sky_background`` factory; build the native constraint
+   with ``Constraint.from_json``.
+
+   **Example:**
+
+   .. code-block:: python
+
+      from datetime import datetime, timezone
+      from rust_ephem import SkyBackgroundConstraint, SkyBrightnessSample
+
+      utc = timezone.utc
+      start, end = datetime(2024, 3, 20, 3, tzinfo=utc), datetime(2024, 3, 20, 7, tzinfo=utc)
+
+      # Sky no brighter than 21 mag/arcsec² in V
+      dark = SkyBackgroundConstraint(
+          band="V",
+          min_sky_mag_arcsec2=21.0,
+          samples=[
+              SkyBrightnessSample(
+                  valid_from=start, valid_until=end, band="V",
+                  sky_mag_arcsec2=21.6, source="measured",
+              ),
+          ],
+      )
+
+      # Sky at most twice the zodiacal light in the same band, with the
+      # reference supplied per field
+      low_background = SkyBackgroundConstraint(
+          band="F184",
+          max_zodi_ratio=2.0,
+          zodi_reference="sample",
+          brightness_unit="MJy/sr",
+          samples=[
+              SkyBrightnessSample(
+                  valid_from=start, valid_until=end, band="F184",
+                  sky_brightness=0.18, zodi_brightness=0.12,
+                  ra_deg=150.1, dec_deg=2.2, radius_deg=1.0, source="model",
+              ),
+          ],
+      )
+
+      result = low_background.evaluate(ephem, 150.1, 2.2)
+      result.constraint_values["sky_zodi_ratio"]              # 1.5
+      result.constraint_values["sky_background_unevaluable"]  # 0 while the sample is valid
+
+      # JSON form
+      # {"type": "sky_background", "band": "F184", "max_zodi_ratio": 2.0,
+      #  "zodi_reference": "sample", "brightness_unit": "MJy/sr", "samples": [...]}
+      json_str = low_background.model_dump_json()
 
 OrbitRamConstraint
 ^^^^^^^^^^^^^^^^^^
@@ -2466,6 +2653,13 @@ by :py:meth:`evaluate`, :py:meth:`evaluate_batch`, and
    * - ``OrbitRamConstraint``
      - ``orbit_ram_angle_deg``
      -
+   * - ``SkyBackgroundConstraint``
+     - ``sky_mag_arcsec2``, ``sky_brightness``, ``zodi_brightness``,
+       ``sky_zodi_ratio``, ``sky_mag_missing``, ``sky_brightness_missing``,
+       ``zodi_reference_missing``, ``zodi_reference_zero``,
+       ``sky_background_unevaluable``
+     - Quantities are NaN where unavailable; the flags are 1 where a limit
+       cannot be evaluated
    * - ``EarthLimbConstraint``
      - ``earth_limb_angle_deg``
      - Measured from the Earth's limb (angle from the centre minus the apparent

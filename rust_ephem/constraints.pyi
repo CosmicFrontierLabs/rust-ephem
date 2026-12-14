@@ -392,6 +392,31 @@ class SolarRollConstraint(RustConstraintMixin):
     panel_normal: tuple[float, float, float] = (0.0, 1.0, 0.0)
     roll_deg: float | None = None
 
+class SkyBrightnessSample(BaseModel):
+    valid_from: datetime
+    valid_until: datetime
+    band: str
+    sky_mag_arcsec2: float | None = None
+    sky_brightness: float | None = None
+    zodi_brightness: float | None = None
+    ra_deg: float | None = None
+    dec_deg: float | None = None
+    radius_deg: float | None = None
+    source: Literal["measured", "forecast", "model"] | None = None
+
+class SkyBackgroundConstraint(RustConstraintMixin):
+    type: Literal["sky_background"] = "sky_background"
+    band: str
+    min_sky_mag_arcsec2: float | None = None
+    max_zodi_ratio: float | None = None
+    zodi_reference: Literal["sample", "constant"] = "sample"
+    zodi_reference_brightness: float | None = None
+    brightness_unit: str | None = None
+    samples: list[SkyBrightnessSample] = ...
+    def with_samples(
+        self, samples: Sequence[SkyBrightnessSample]
+    ) -> SkyBackgroundConstraint: ...
+
 class OrbitRamConstraint(RustConstraintMixin):
     type: Literal["orbit_ram"] = "orbit_ram"
     min_angle: float
@@ -497,6 +522,7 @@ ConstraintConfig: TypeAlias = (
     | SAAConstraint
     | AltAzConstraint
     | OrbitRamConstraint
+    | SkyBackgroundConstraint
     | OrbitPoleConstraint
     | AndConstraint
     | OrConstraint

@@ -810,6 +810,9 @@ class Constraint:
             {"type": "daytime", "twilight": "civil"}
             {"type": "airmass", "max_airmass": 2.0}
             {"type": "moon_phase", "max_illumination": 0.5}
+            {"type": "sky_background", "band": "V", "min_sky_mag_arcsec2": 21.0, "samples": [
+                {"valid_from": "2024-03-20T03:00:00Z", "valid_until": "2024-03-20T04:00:00Z",
+                 "band": "V", "sky_mag_arcsec2": 21.6}]}
             {"type": "saa", "polygon": [[-60, -20], [-30, -60], [0, -60], [0, -20]]}
             {"type": "alt_az", "min_altitude": 10.0}
             {"type": "and", "constraints": [ ... ]}
