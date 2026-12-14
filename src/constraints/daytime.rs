@@ -23,12 +23,32 @@ pub enum TwilightType {
 pub struct DaytimeConfig {
     /// Twilight definition to use
     pub twilight: TwilightType,
+    /// Largest solar altitude, in degrees, at which observing is allowed.
+    ///
+    /// Positive above the horizon and negative below it. When set it replaces
+    /// the altitude implied by `twilight`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_sun_altitude: Option<f64>,
+}
+
+impl DaytimeConfig {
+    /// Reject a solar-altitude threshold outside the physical range.
+    pub fn validate(&self) -> Result<(), String> {
+        if self
+            .max_sun_altitude
+            .is_some_and(|v| !(-90.0..=90.0).contains(&v))
+        {
+            return Err("max_sun_altitude must be between -90 and 90 degrees".to_string());
+        }
+        Ok(())
+    }
 }
 
 impl ConstraintConfig for DaytimeConfig {
     fn to_evaluator(&self) -> Box<dyn ConstraintEvaluator> {
         Box::new(DaytimeEvaluator {
             twilight: self.twilight.clone(),
+            max_sun_altitude: self.max_sun_altitude,
         })
     }
 }
@@ -36,11 +56,18 @@ impl ConstraintConfig for DaytimeConfig {
 /// Evaluator for Daytime constraint
 struct DaytimeEvaluator {
     twilight: TwilightType,
+    max_sun_altitude: Option<f64>,
 }
 
 impl DaytimeEvaluator {
-    /// Calculate the Sun's altitude angle below horizon for twilight definition
+    /// Solar altitude above which the constraint is violated, in degrees.
+    ///
+    /// A numeric threshold takes precedence over the twilight preset. The
+    /// comparison is strict, so a Sun exactly at the threshold is allowed.
     fn twilight_angle(&self) -> f64 {
+        if let Some(threshold) = self.max_sun_altitude {
+            return threshold;
+        }
         match self.twilight {
             TwilightType::Civil => -6.0,
             TwilightType::Nautical => -12.0,
@@ -50,6 +77,9 @@ impl DaytimeEvaluator {
     }
 
     fn format_name(&self) -> String {
+        if let Some(threshold) = self.max_sun_altitude {
+            return format!("DaytimeConstraint(max_sun_altitude={threshold}°)");
+        }
         let twilight_str = match self.twilight {
             TwilightType::Civil => "civil",
             TwilightType::Nautical => "nautical",
@@ -233,5 +263,63 @@ impl ConstraintEvaluator for DaytimeEvaluator {
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn evaluator(twilight: TwilightType, max_sun_altitude: Option<f64>) -> DaytimeEvaluator {
+        DaytimeEvaluator {
+            twilight,
+            max_sun_altitude,
+        }
+    }
+
+    #[test]
+    fn presets_keep_their_altitudes() {
+        assert_eq!(evaluator(TwilightType::Civil, None).twilight_angle(), -6.0);
+        assert_eq!(
+            evaluator(TwilightType::Nautical, None).twilight_angle(),
+            -12.0
+        );
+        assert_eq!(
+            evaluator(TwilightType::Astronomical, None).twilight_angle(),
+            -18.0
+        );
+        assert_eq!(
+            evaluator(TwilightType::None, None).twilight_angle(),
+            -0.8333
+        );
+    }
+
+    #[test]
+    fn numeric_threshold_replaces_the_preset() {
+        let limit = evaluator(TwilightType::Civil, Some(-10.0));
+        assert_eq!(limit.twilight_angle(), -10.0);
+        assert_eq!(
+            limit.format_name(),
+            "DaytimeConstraint(max_sun_altitude=-10°)"
+        );
+        // Violated only when the Sun is strictly above the threshold.
+        let violated = |altitude: f64| altitude > limit.twilight_angle();
+        assert!(!violated(-11.0));
+        assert!(!violated(-10.0));
+        assert!(violated(-9.0));
+    }
+
+    #[test]
+    fn validate_bounds_the_threshold() {
+        let config = |max_sun_altitude| DaytimeConfig {
+            twilight: TwilightType::Civil,
+            max_sun_altitude,
+        };
+        for ok in [None, Some(-90.0), Some(-10.0), Some(0.0), Some(90.0)] {
+            assert!(config(ok).validate().is_ok());
+        }
+        for bad in [-90.5, 90.5, f64::NAN, f64::INFINITY] {
+            assert!(config(Some(bad)).validate().is_err());
+        }
     }
 }
