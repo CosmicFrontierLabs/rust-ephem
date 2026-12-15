@@ -2252,14 +2252,21 @@ class SiteConditionSample(BaseModel):
 
     A sample ties values to a site and a period of validity. It is valid over
     the half-open interval ``valid_from <= t < valid_until``, so consecutive
-    samples can share an endpoint without overlapping. It may carry any subset
+    samples can share an endpoint without overlapping. Either bound may be
+    left out: without ``valid_from`` the sample has always been valid, and
+    without ``valid_until`` it never expires. A sample with neither is a
+    baseline that holds at every time, such as the conditions to assume when
+    nothing has been measured; any sample with a ``valid_from`` overrides it
+    while valid. It may carry any subset
     of the three quantities; a quantity it leaves out is not provided by this
     sample.
 
     Attributes:
-        valid_from: Start of validity (inclusive). Must be timezone-aware.
-        valid_until: End of validity (exclusive). Must be timezone-aware and
-            later than ``valid_from``.
+        valid_from: Start of validity (inclusive), optional. Must be
+            timezone-aware. Left out, the sample has always been valid.
+        valid_until: End of validity (exclusive), optional. Must be
+            timezone-aware and later than ``valid_from``. Left out, the sample
+            never expires.
         seeing_arcsec: Seeing as image full width at half maximum, in arcseconds
         transparency: Sky transparency: "thin_cloud", "clear" or "photometric"
         pwv_mm: Precipitable water vapour as column depth, in millimetres
@@ -2270,11 +2277,15 @@ class SiteConditionSample(BaseModel):
             does not affect evaluation.
     """
 
-    valid_from: AwareDatetime = Field(
-        ..., description="Start of validity (inclusive), timezone-aware"
+    valid_from: AwareDatetime | None = Field(
+        default=None,
+        description="Start of validity (inclusive), timezone-aware; "
+        "omitted, the sample has always been valid",
     )
-    valid_until: AwareDatetime = Field(
-        ..., description="End of validity (exclusive), timezone-aware"
+    valid_until: AwareDatetime | None = Field(
+        default=None,
+        description="End of validity (exclusive), timezone-aware; "
+        "omitted, the sample never expires",
     )
     seeing_arcsec: float | None = Field(
         default=None,
@@ -2305,8 +2316,11 @@ class SiteConditionSample(BaseModel):
         # compared by Python on their wall-clock fields, ignoring ``fold``, so
         # a period across the end of daylight saving time would otherwise look
         # reversed (and a reversed one valid).
-        if self.valid_until.astimezone(timezone.utc) <= self.valid_from.astimezone(
-            timezone.utc
+        if (
+            self.valid_from is not None
+            and self.valid_until is not None
+            and self.valid_until.astimezone(timezone.utc)
+            <= self.valid_from.astimezone(timezone.utc)
         ):
             raise ValueError("valid_until must be later than valid_from")
         if (
@@ -2371,8 +2385,9 @@ class SiteConditionsConstraint(RustConstraintMixin):
     always means the conditions were supplied and were not good enough, and a
     valid seeing measurement alone cannot satisfy a combined seeing and PWV
     requirement. To evaluate where no measurement exists yet, supply the
-    conditions to assume as a sample spanning the period; a sample that
-    begins later overrides it while valid.
+    conditions to assume as a sample with no ``valid_from`` or
+    ``valid_until``. It never expires, and any sample with a ``valid_from``
+    overrides it while valid.
 
     **Bypassing the limits.** ``without_samples="pass"`` makes the constraint
     pass at every time when it is evaluated with no samples at all, so a

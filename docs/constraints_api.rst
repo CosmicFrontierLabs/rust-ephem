@@ -1258,10 +1258,10 @@ one, or any combination.
    The caller supplies the conditions when evaluating, with
    ``with_site_conditions(samples)``, as a list of samples:
 
-.. py:class:: SiteConditionSample(valid_from, valid_until, seeing_arcsec=None, transparency=None, pwv_mm=None, site=None, source=None)
+.. py:class:: SiteConditionSample(valid_from=None, valid_until=None, seeing_arcsec=None, transparency=None, pwv_mm=None, site=None, source=None)
 
-   :param datetime valid_from: Start of validity, inclusive. Must be timezone-aware.
-   :param datetime valid_until: End of validity, exclusive. Must be timezone-aware and later than ``valid_from``.
+   :param datetime valid_from: Start of validity, inclusive, optional. Must be timezone-aware. Left out, the sample has always been valid.
+   :param datetime valid_until: End of validity, exclusive, optional. Must be timezone-aware and later than ``valid_from``. Left out, the sample never expires.
    :param float seeing_arcsec: Seeing FWHM in arcseconds, optional
    :param str transparency: ``"thin_cloud"``, ``"clear"`` or ``"photometric"``, optional
    :param float pwv_mm: PWV column depth in millimetres, optional
@@ -1270,12 +1270,15 @@ one, or any combination.
 
    A sample carries at least one quantity and is valid over the half-open interval
    ``valid_from <= t < valid_until``, so consecutive samples can share an endpoint.
+   Either bound may be left out. A sample with neither holds at every time: a
+   baseline that cannot expire.
 
    * **Choosing a sample.** At each evaluated time, each quantity is taken from the
      sample that provides it and is valid then. If several qualify, the one whose
      validity began most recently wins, and a tie goes to the later one in the
-     list. The three quantities are resolved independently, so seeing can come
-     from one sample and PWV from another.
+     list. A sample with no ``valid_from`` began before any that has one, so a
+     dated sample always overrides a baseline. The three quantities are resolved
+     independently, so seeing can come from one sample and PWV from another.
    * **Sites.** A sample whose ``site`` differs from the constraint's is ignored. A
      sample without a ``site``, or a constraint without one, matches anything. The
      identifier is the caller's own and is not compared with the ephemeris
@@ -1321,17 +1324,20 @@ one, or any combination.
 
    To evaluate part of a period, pass ``times`` or ``indices`` that the samples
    cover. To evaluate where no measurement or forecast exists yet, as in
-   long-range planning, supply the conditions to assume as a sample that spans
-   the period. A sample that begins later takes precedence while it is valid, so
-   measurements override the assumption as they arrive:
+   long-range planning, supply the conditions to assume as a baseline: a sample
+   with no ``valid_from`` or ``valid_until``. It never expires, so it cannot lapse
+   without being replaced, and any sample with a ``valid_from`` takes precedence
+   while it is valid, so measurements override the assumption as they arrive:
 
    .. code-block:: python
 
-      assumed = SiteConditionSample(
-          valid_from=semester_start, valid_until=semester_end,
+      baseline = SiteConditionSample(
           seeing_arcsec=0.8, transparency="clear", pwv_mm=3.0, source="forecast",
       )
-      tonight = constraints.with_site_conditions([assumed, *measurements])
+      tonight = constraints.with_site_conditions([baseline, *measurements])
+
+   A baseline is a sample like any other, so with one attached the constraint is
+   never bypassed, and it raises only for a quantity the baseline leaves out.
 
    **Bypassing the limits.** ``without_samples="pass"`` makes the constraint pass
    at every time when it is evaluated with no samples at all, so a stored

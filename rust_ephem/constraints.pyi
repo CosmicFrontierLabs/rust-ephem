@@ -383,8 +383,8 @@ class SAAConstraint(RustConstraintMixin):
 TransparencyLevel: TypeAlias = Literal["thin_cloud", "clear", "photometric"]
 
 class SiteConditionSample(BaseModel):
-    valid_from: datetime
-    valid_until: datetime
+    valid_from: datetime | None = None
+    valid_until: datetime | None = None
     seeing_arcsec: float | None = None
     transparency: TransparencyLevel | None = None
     pwv_mm: float | None = None

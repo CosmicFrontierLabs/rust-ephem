@@ -705,6 +705,155 @@ class TestMissingSamples:
         np.testing.assert_array_equal(_value(result, "transparency_rank"), 1.0)
 
 
+class TestBaselineThatCannotExpire:
+    """A sample with no validity period holds at every time."""
+
+    def _limits(self) -> SiteConditionsConstraint:
+        return SiteConditionsConstraint(
+            max_seeing_arcsec=0.8, min_transparency="clear", max_pwv_mm=2.0
+        )
+
+    def _baseline(self) -> SiteConditionSample:
+        return SiteConditionSample(
+            seeing_arcsec=0.8, transparency="clear", pwv_mm=1.8, source="forecast"
+        )
+
+    def test_bounds_are_optional(self) -> None:
+        baseline = self._baseline()
+        assert baseline.valid_from is None and baseline.valid_until is None
+        assert baseline.model_dump(mode="json", exclude_none=True) == {
+            "seeing_arcsec": 0.8,
+            "transparency": "clear",
+            "pwv_mm": 1.8,
+            "source": "forecast",
+        }
+        # A quantity is still required, and a bound given must still be aware.
+        with pytest.raises(ValidationError, match="at least one"):
+            SiteConditionSample()
+        with pytest.raises(ValidationError):
+            SiteConditionSample(valid_from=datetime(2024, 3, 20, 3), seeing_arcsec=0.7)
+
+    def test_covers_any_time(self, ensure_planetary_data: None) -> None:
+        constraint = self._limits().with_site_conditions([self._baseline()])
+        for year in (1995, 2024, 2060):
+            begin = datetime(year, 6, 1, 3, tzinfo=timezone.utc)
+            ephemeris = rust_ephem.GroundEphemeris(
+                latitude=34.0,
+                longitude=-118.0,
+                height=100.0,
+                begin=begin,
+                end=begin + HOUR,
+                step_size=600,
+            )
+            result = _evaluate(constraint, ephemeris)
+            assert result.all_satisfied
+            np.testing.assert_array_equal(_value(result, "seeing_arcsec"), 0.8)
+            assert not _value(result, "site_conditions_bypassed").any()
+
+    def test_any_dated_sample_overrides_it(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        measured = _sample(1.0, 2.0, seeing_arcsec=1.3, source="measured")
+        hours = np.arange(25) / 6.0
+        measured_hour = (hours >= 1.0) & (hours < 2.0)
+        # The order the samples are listed in does not matter.
+        for samples in ([self._baseline(), measured], [measured, self._baseline()]):
+            result = _evaluate(self._limits().with_site_conditions(samples), night)
+            np.testing.assert_array_equal(
+                np.asarray(result.constraint_array, dtype=bool), measured_hour
+            )
+            np.testing.assert_array_equal(
+                _value(result, "seeing_arcsec"), np.where(measured_hour, 1.3, 0.8)
+            )
+            # The quantities the measurement lacks still come from the baseline.
+            np.testing.assert_array_equal(_value(result, "pwv_mm"), 1.8)
+
+    def test_a_sample_from_long_ago_still_overrides_it(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        old = SiteConditionSample(
+            valid_from=datetime(1990, 1, 1, tzinfo=timezone.utc),
+            valid_until=NIGHT_START + 6 * HOUR,
+            seeing_arcsec=1.3,
+        )
+        result = _evaluate(
+            self._limits().with_site_conditions([self._baseline(), old]), night
+        )
+        np.testing.assert_array_equal(_value(result, "seeing_arcsec"), 1.3)
+
+    def test_two_baselines_the_later_listed_wins(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        first = SiteConditionSample(seeing_arcsec=0.5)
+        second = SiteConditionSample(seeing_arcsec=1.5)
+        limits = SiteConditionsConstraint(max_seeing_arcsec=0.8)
+        assert not _evaluate(
+            limits.with_site_conditions([first, second]), night
+        ).all_satisfied
+        assert _evaluate(
+            limits.with_site_conditions([second, first]), night
+        ).all_satisfied
+
+    def test_one_open_end(self, night: rust_ephem.GroundEphemeris) -> None:
+        limits = SiteConditionsConstraint(max_seeing_arcsec=0.8)
+        from_now_on = SiteConditionSample(
+            valid_from=NIGHT_START + HOUR, seeing_arcsec=0.7
+        )
+        with pytest.raises(ValueError, match="at 6 of 25 evaluated times"):
+            _evaluate(limits.with_site_conditions([from_now_on]), night)
+        assert (
+            limits.with_site_conditions([from_now_on])
+            .evaluate(night, 0.0, 0.0, indices=list(range(6, 25)))
+            .all_satisfied
+        )
+
+        until_then = SiteConditionSample(
+            valid_until=NIGHT_START + HOUR, seeing_arcsec=0.7
+        )
+        with pytest.raises(ValueError, match="at 19 of 25 evaluated times"):
+            _evaluate(limits.with_site_conditions([until_then]), night)
+        # Together they cover the night.
+        assert _evaluate(
+            limits.with_site_conditions([until_then, from_now_on]), night
+        ).all_satisfied
+
+    def test_a_quantity_the_baseline_leaves_out_still_raises(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        seeing_only = SiteConditionSample(seeing_arcsec=0.7)
+        with pytest.raises(ValueError, match="provides transparency, pwv_mm"):
+            _evaluate(self._limits().with_site_conditions([seeing_only]), night)
+
+    def test_a_baseline_for_another_site_is_ignored(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        limits = SiteConditionsConstraint(max_seeing_arcsec=0.8, site="north")
+        south = SiteConditionSample(seeing_arcsec=0.7, site="south")
+        with pytest.raises(ValueError, match="for site 'north'"):
+            _evaluate(limits.with_site_conditions([south]), night)
+
+    def test_a_baseline_counts_as_samples_supplied(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        """With a baseline the limits are judged, never bypassed."""
+        limits = SiteConditionsConstraint(max_seeing_arcsec=0.8, without_samples="pass")
+        poor = limits.with_site_conditions([SiteConditionSample(seeing_arcsec=1.5)])
+        result = _evaluate(poor, night)
+        assert not result.all_satisfied
+        assert not _value(result, "site_conditions_bypassed").any()
+
+    def test_native_takes_a_baseline(self, night: rust_ephem.GroundEphemeris) -> None:
+        native = Constraint.from_json(
+            SiteConditionsConstraint(max_seeing_arcsec=0.8).model_dump_json()
+        )
+        good = native.with_site_conditions(json.dumps([{"seeing_arcsec": 0.7}]))
+        assert not good.in_constraint_batch(night, [0.0], [0.0]).any()
+        poor = native.with_site_conditions(_samples_json([self._baseline()]))
+        assert not poor.in_constraint_batch(night, [0.0], [0.0]).any()
+        with pytest.raises(ValueError, match="at least one of"):
+            native.with_site_conditions(json.dumps([{}]))
+
+
 class TestBypassWithoutSamples:
     """without_samples="pass" skips the limits when nothing was supplied."""
 
@@ -956,7 +1105,7 @@ class TestConditionsAtEvaluationTime:
         assert attached.model_dump() == limits.model_dump()
         assert attached.model_dump_json() == limits.model_dump_json()
         assert '"samples"' not in attached.model_dump_json()
-        assert "valid_from" not in attached.to_toml()
+        assert attached.to_toml() == limits.to_toml()
         assert parse_constraint_toml(attached.to_toml()) == limits
         assert CombinedConstraintConfig.validate_json(attached.model_dump_json()) == (
             limits

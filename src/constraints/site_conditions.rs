@@ -61,14 +61,18 @@ pub enum WithoutSamples {
 /// One measured or forecast set of conditions at a site.
 ///
 /// The sample is valid over the half-open interval
-/// `valid_from <= t < valid_until`. It may carry any subset of the three
+/// `valid_from <= t < valid_until`. Either bound may be left out: without
+/// `valid_from` it has always been valid, and without `valid_until` it never
+/// expires. It may carry any subset of the three
 /// quantities; a quantity it omits is simply not provided by this sample.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SiteConditionSample {
     /// Start of validity (inclusive).
-    pub valid_from: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_from: Option<DateTime<Utc>>,
     /// End of validity (exclusive).
-    pub valid_until: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_until: Option<DateTime<Utc>>,
     /// Seeing as image full width at half maximum, in arcseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seeing_arcsec: Option<f64>,
@@ -137,7 +141,8 @@ impl SiteConditionsConfig {
             return Err("max_pwv_mm must be a finite number of at least 0".to_string());
         }
         for (index, sample) in self.samples.iter().enumerate() {
-            if sample.valid_until <= sample.valid_from {
+            if matches!((sample.valid_from, sample.valid_until), (Some(from), Some(until)) if until <= from)
+            {
                 return Err(format!(
                     "samples[{index}]: valid_until must be later than valid_from"
                 ));
@@ -207,20 +212,24 @@ impl SiteConditionsEvaluator {
     ///
     /// Among the samples that belong to this site, provide the quantity and
     /// are valid at `time`, the one whose validity began most recently wins;
-    /// a tie goes to the sample listed later.
+    /// a tie goes to the sample listed later. A sample with no `valid_from`
+    /// began before any that has one, so a dated sample always overrides it.
     fn value_at<T: Copy>(
         &self,
         time: &DateTime<Utc>,
         quantity: impl Fn(&SiteConditionSample) -> Option<T>,
     ) -> Option<T> {
-        let mut best: Option<(DateTime<Utc>, T)> = None;
+        // `None < Some(_)`, which is the ordering wanted for an open start.
+        let mut best: Option<(Option<DateTime<Utc>>, T)> = None;
         for sample in &self.config.samples {
             if let (Some(wanted), Some(given)) = (&self.config.site, &sample.site) {
                 if wanted != given {
                     continue;
                 }
             }
-            if *time < sample.valid_from || *time >= sample.valid_until {
+            if sample.valid_from.is_some_and(|from| *time < from)
+                || sample.valid_until.is_some_and(|until| *time >= until)
+            {
                 continue;
             }
             let Some(value) = quantity(sample) else {
@@ -611,8 +620,8 @@ mod tests {
 
     fn sample(from: DateTime<Utc>, until: DateTime<Utc>) -> SiteConditionSample {
         SiteConditionSample {
-            valid_from: from,
-            valid_until: until,
+            valid_from: Some(from),
+            valid_until: Some(until),
             seeing_arcsec: None,
             transparency: None,
             pwv_mm: None,
@@ -900,6 +909,63 @@ mod tests {
         let rows = evaluator.named_rows(&covered);
         assert!(rows[3].1.iter().all(|&flag| flag == 0.0));
         assert!(rows[0].1.iter().all(|&value| value == 0.7));
+    }
+
+    #[test]
+    fn a_sample_without_bounds_never_expires() {
+        let mut config = limits();
+        config.max_seeing_arcsec = Some(0.8);
+        config.max_pwv_mm = Some(2.0);
+        // A baseline with no validity period, listed after the measurement.
+        config.samples.push(SiteConditionSample {
+            seeing_arcsec: Some(1.2),
+            ..sample(at(3, 0), at(4, 0))
+        });
+        config.samples.push(SiteConditionSample {
+            valid_from: None,
+            valid_until: None,
+            seeing_arcsec: Some(0.7),
+            pwv_mm: Some(1.5),
+            ..sample(at(0, 0), at(1, 0))
+        });
+        let evaluator = SiteConditionsEvaluator {
+            config: config.clone(),
+        };
+        let far = Utc.with_ymd_and_hms(2090, 1, 1, 0, 0, 0).unwrap();
+        let long_ago = Utc.with_ymd_and_hms(1990, 1, 1, 0, 0, 0).unwrap();
+        let conditions = evaluator
+            .conditions(&[long_ago, at(2, 0), at(3, 30), at(4, 0), far])
+            .expect("the baseline covers every time");
+        // The dated measurement overrides the baseline while it is valid, and
+        // only for the quantity it carries.
+        let seeing: Vec<_> = conditions.iter().map(|c| c.seeing_arcsec).collect();
+        assert_eq!(
+            seeing,
+            [Some(0.7), Some(0.7), Some(1.2), Some(0.7), Some(0.7)]
+        );
+        assert!(conditions.iter().all(|c| c.pwv_mm == Some(1.5)));
+        assert_eq!(conditions[2].reasons, SEEING_EXCEEDED);
+    }
+
+    #[test]
+    fn a_sample_can_be_open_at_one_end() {
+        let mut config = limits();
+        config.max_seeing_arcsec = Some(0.8);
+        config.samples.push(SiteConditionSample {
+            valid_until: None,
+            seeing_arcsec: Some(0.7),
+            ..sample(at(3, 0), at(4, 0))
+        });
+        assert_eq!(reasons(&config, at(2, 59)), SEEING_MISSING);
+        assert_eq!(reasons(&config, at(23, 0)), 0);
+
+        config.samples[0].valid_from = None;
+        config.samples[0].valid_until = Some(at(4, 0));
+        assert_eq!(reasons(&config, at(0, 0)), 0);
+        assert_eq!(reasons(&config, at(4, 0)), SEEING_MISSING);
+        config
+            .validate()
+            .expect("an open end has nothing to be out of order");
     }
 
     #[test]
