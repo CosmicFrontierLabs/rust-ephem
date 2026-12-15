@@ -636,41 +636,14 @@ class Reference:
             status = unseen
         elif first_cell:
             status = status_of.FIRST_CELL
-        elif not converged and partly:
-            status = status_of.UNCONVERGED
         else:
             status = status_of.OK
             if not converged:
                 # An upper bound: all of the body's light at the largest PST
-                # the table holds over its disk.
+                # the table holds over its disk. It serves a partly hidden
+                # body too, whose hidden part only lowers what arrives.
                 mean = self.pst.max_between(limb, separation + rho)
                 info["flux_is_upper_bound"] = 1.0
-        if status == status_of.UNCONVERGED and partly and not first_cell:
-            # A partly hidden body that did not converge takes the level of
-            # the whole body with nothing in front of it.
-
-            def bare(k: int) -> Level:
-                if name == "sun":
-                    return self.sun_level(b, y, x, centre, n_a << k, n_b << k, None)
-                return self.cap_level(
-                    b, y, x, centre, radius, unit(sunward), n_a << k, n_b << k, None
-                )
-
-            whole_disk = bare(0)
-            for k in range(1, 5):
-                finer = bare(k)
-                new, old = signal(finer), signal(whole_disk)
-                whole_change = 0.0 if new == old else abs(new - old) / abs(new)
-                whole_disk = finer
-                if whole_change <= 0.02:
-                    break
-            status = status_of.OK
-            info["flux_is_upper_bound"] = 1.0
-            mean = (
-                whole_disk.mean
-                if whole_change <= 0.02
-                else self.pst.max_between(limb, separation + rho)
-            )
         info.update(
             pst_mean=mean,
             lit_fraction=min(current.lit / disk, 1.0),

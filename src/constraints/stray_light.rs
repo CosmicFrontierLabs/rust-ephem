@@ -89,9 +89,11 @@
 //! When an upper bound is used, the status stays valid and
 //! `<body>_flux_is_upper_bound` is 1. The lit fraction and quadrature
 //! error describe the original integral over the visible disk.
-//! For a partly hidden body, the evaluator uses the unobstructed disk's flux
-//! as the bound. If the unobstructed integral fails to converge, the bound
-//! uses the largest tabulated PST over the disk's off-axis angles.
+//! The bound is all of the body's light, with nothing in front of it, at
+//! the largest tabulated PST over the disk's off-axis angles. It does not
+//! rest on a quadrature: sample points that did not settle the integral over
+//! the visible part can as well miss a narrow peak of the table on the whole
+//! disk, and agree with each other on a level far too low.
 
 use super::core::{
     track_violations, ConstraintConfig, ConstraintEvaluator, ConstraintResult, EvaluationRoll,
@@ -1675,14 +1677,17 @@ impl StrayLightEvaluator {
             }
         } else if report.limb_deg < self.pst.first_cell_deg {
             Status::FirstCell
-        } else if !converged && partly {
-            Status::Unconverged
         } else {
             if !converged {
                 // The levels did not agree, as where the disk lies across
-                // the table's last row. All of the body's light at the
-                // largest PST the table holds over the disk is an upper
-                // bound, and the body's level.
+                // the table's last row, or the Earth's limb across a thin
+                // crescent. All of the body's light at the largest PST the
+                // table holds over the disk is an upper bound, and the
+                // body's level. A part of the body behind the Earth only
+                // lowers what arrives, so the bound holds for a partly
+                // hidden body too. A second quadrature, over the whole
+                // disk, would not do in its place: levels that agree can
+                // all have missed a peak between their sample points.
                 report.pst_mean = self.pst.max_between(
                     report.limb_deg,
                     report.separation_deg + report.angular_radius_deg,
@@ -1721,40 +1726,7 @@ impl StrayLightEvaluator {
                     integrand.occultation,
                     shared,
                 );
-                let report = self.body_finish(&integrand, disk, converged, error);
-                if report.status != Status::Unconverged || !integrand.partly || integrand.in_field {
-                    return report;
-                }
-                // The Earth's limb across a thin crescent can leave the
-                // integral unsettled. The whole body, with nothing in front
-                // of it, sends at least as much: where its integral
-                // converges, that is the body's level, an upper bound.
-                let whole = Integrand {
-                    report: integrand.report,
-                    occultation: Occultation::None,
-                    partly: false,
-                    ..*integrand
-                };
-                let (disk, converged, error) = self.disk_integral(
-                    frame,
-                    body,
-                    whole.centre,
-                    whole.to_sun,
-                    whole.occultation,
-                    shared,
-                );
-                let bound = self.body_finish(&whole, disk, converged, error);
-                if bound.status == Status::Ok {
-                    BodyReport {
-                        flux: bound.flux,
-                        pst_mean: bound.pst_mean,
-                        status: Status::Ok,
-                        flux_is_upper_bound: true,
-                        ..report
-                    }
-                } else {
-                    report
-                }
+                self.body_finish(&integrand, disk, converged, error)
             }
         }
     }
@@ -2931,12 +2903,71 @@ mod tests {
 
         assert!(partial.status == Status::Ok && whole.status == Status::Ok);
         assert!(partial.flux_is_upper_bound && !whole.flux_is_upper_bound);
-        assert_eq!(partial.flux, whole.flux);
-        assert_eq!(partial.pst_mean, whole.pst_mean);
+        // The bound is the whole Moon's light at the largest PST the table
+        // holds over its disk, which is no less than the whole disk's mean.
+        let largest = evaluator.pst.max_between(
+            partial.limb_deg,
+            partial.separation_deg + partial.angular_radius_deg,
+        );
+        assert_eq!(partial.pst_mean, largest);
+        assert_eq!(partial.flux, 10f64.powf(-0.4 * partial.v_mag) * largest);
+        assert_eq!(partial.v_mag, whole.v_mag);
+        assert!(partial.pst_mean >= whole.pst_mean && partial.flux >= whole.flux);
         assert!((0.001..0.002).contains(&partial.lit_fraction));
         assert!(whole.lit_fraction > 0.7);
         assert!(partial.quadrature_error > QUADRATURE_RTOL);
         assert!(whole.quadrature_error <= QUADRATURE_RTOL);
+    }
+
+    #[test]
+    fn a_peak_between_the_sample_points_stays_under_the_bound() {
+        // A table with one narrow ridge, at 89.8 degrees off axis, ten
+        // orders of magnitude above everything else.
+        let off_axis_deg = vec![0.0, 1.0, 89.785, 89.8, 89.815, 100.0];
+        let azimuth_deg: Vec<f64> = (0..13).map(|j| 15.0 * j as f64).collect();
+        let log10_pst = [-14.0, -14.0, -14.0, -4.0, -14.0, -14.0]
+            .iter()
+            .map(|&log10| vec![Some(log10); azimuth_deg.len()])
+            .collect();
+        let config = StrayLightConfig {
+            pst: PstTableConfig {
+                off_axis_deg,
+                azimuth_deg,
+                log10_pst,
+                azimuth_symmetric: true,
+            },
+            ..config()
+        };
+        let evaluator = evaluator(&config);
+        // The Sun's centre on the Earth's limb, 90 degrees from the
+        // boresight: the Earth hides half of it, and the ridge crosses the
+        // half in view.
+        let earth = [7000.0, 0.0, 0.0];
+        let limb = (EARTH_MEAN_RADIUS_KM / norm(earth)).asin();
+        let sun = scaled([limb.cos(), limb.sin(), 0.0], AU_TO_KM);
+        assert!(StrayLightEvaluator::hidden(Body::Sun, sun, earth) == Hidden::Partly);
+        let (frame, _) = evaluator.frame([0.0, 0.0, 1.0], sun, None);
+        let report = evaluator.body_report(&frame, Body::Sun, sun, sun, earth, true, None);
+
+        // The integral over the visible part does not settle.
+        assert!(report.quadrature_error > QUADRATURE_RTOL);
+        assert!(report.status == Status::Ok && report.flux_is_upper_bound);
+        // A 1024 x 2048 quadrature of the visible part gives a mean PST of
+        // 1.03e-7. The quadrature of the whole disk settles on 1e-14, its
+        // sample points all off the ridge, which is no bound at all.
+        assert!(report.pst_mean > 1.03e-7);
+        assert!((report.pst_mean / 1e-4 - 1.0).abs() < 1e-9);
+        assert_eq!(
+            report.flux,
+            10f64.powf(-0.4 * report.v_mag) * report.pst_mean
+        );
+
+        // The whole disk, with the Earth out of the way, is the case that
+        // misled: its levels agree, on a value the visible part exceeds.
+        let whole =
+            evaluator.body_report(&frame, Body::Sun, sun, sun, scaled(earth, -1.0), true, None);
+        assert!(whole.status == Status::Ok && !whole.flux_is_upper_bound);
+        assert!(whole.pst_mean < 1.03e-7 && report.pst_mean > whole.pst_mean);
     }
 
     #[test]

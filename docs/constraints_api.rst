@@ -1670,9 +1670,9 @@ constants, so this one number is all the radiometry the constraint needs.
    Integer enum behind ``sun_status``, ``earth_status`` and ``moon_status``.
 
    - ``OK`` (0): a converged prediction or a flux upper bound, identified by
-     ``<body>_flux_is_upper_bound``. A partly hidden body can use its unobstructed
-     flux. If the unobstructed integral fails to converge, the evaluator uses
-     the largest tabulated PST over the disk
+     ``<body>_flux_is_upper_bound``. The bound is all of the body's light, with
+     nothing in front of it, at the largest tabulated PST over the disk. It
+     holds for a partly hidden body too
    - ``DARK`` (1): no sunlit surface is visible; the body contributes
      nothing, which counts as a prediction
    - ``IN_FIELD`` (2): the nearest limb is within ``in_field_deg`` of the boresight
