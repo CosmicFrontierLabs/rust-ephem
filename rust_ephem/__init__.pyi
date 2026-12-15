@@ -167,6 +167,12 @@ from rust_ephem.constraints import (
     SAAConstraint as SAAConstraint,
 )
 from rust_ephem.constraints import (
+    SkyBackgroundConstraint as SkyBackgroundConstraint,
+)
+from rust_ephem.constraints import (
+    SkyBrightness as SkyBrightness,
+)
+from rust_ephem.constraints import (
     SolarRollConstraint as SolarRollConstraint,
 )
 from rust_ephem.constraints import (
@@ -251,6 +257,8 @@ __all__ = [
     "PositionVelocityData",
     "SAAConstraint",
     "SPICEEphemeris",
+    "SkyBackgroundConstraint",
+    "SkyBrightness",
     "SolarRollConstraint",
     "StrayLightConstraint",
     "StrayLightStatus",

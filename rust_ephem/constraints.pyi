@@ -16,6 +16,7 @@ import numpy as np
 import numpy.typing as npt
 from astropy.time import Time  # type: ignore[import-untyped]
 from pydantic import BaseModel, TypeAdapter
+from typing_extensions import Self
 
 from ._rust_ephem import ElementwiseResult as ElementwiseResult
 from ._rust_ephem import GridResult as GridResult
@@ -81,6 +82,9 @@ class MovingVisibilityResult(BaseModel):
 class RustConstraintMixin(BaseModel):
     """Base class for Rust constraint configurations"""
 
+    def with_sky_brightness(
+        self, sky: SkyBrightness | Sequence[SkyBrightness]
+    ) -> Self: ...
     def route_around(
         self,
         ephemeris: Ephemeris,
@@ -392,6 +396,30 @@ class SolarRollConstraint(RustConstraintMixin):
     panel_normal: tuple[float, float, float] = (0.0, 1.0, 0.0)
     roll_deg: float | None = None
 
+class SkyBrightness(BaseModel):
+    valid_from: datetime | None = None
+    valid_until: datetime | None = None
+    band: str
+    sky_mag_arcsec2: float | None = None
+    sky_brightness: float | None = None
+    zodi_brightness: float | None = None
+    ra_deg: float | None = None
+    dec_deg: float | None = None
+    radius_deg: float | None = None
+    source: Literal["measured", "forecast", "model"] | None = None
+
+class SkyBackgroundConstraint(RustConstraintMixin):
+    type: Literal["sky_background"] = "sky_background"
+    band: str
+    min_sky_mag_arcsec2: float | None = None
+    max_zodi_ratio: float | None = None
+    zodi_reference: Literal["sample", "constant"] = "sample"
+    zodi_reference_brightness: float | None = None
+    brightness_unit: str | None = None
+    without_samples: Literal["raise", "pass"] = "raise"
+    @property
+    def samples(self) -> tuple[SkyBrightness, ...]: ...
+
 class OrbitRamConstraint(RustConstraintMixin):
     type: Literal["orbit_ram"] = "orbit_ram"
     min_angle: float
@@ -497,6 +525,7 @@ ConstraintConfig: TypeAlias = (
     | SAAConstraint
     | AltAzConstraint
     | OrbitRamConstraint
+    | SkyBackgroundConstraint
     | OrbitPoleConstraint
     | AndConstraint
     | OrConstraint

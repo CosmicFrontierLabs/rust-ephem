@@ -50,6 +50,36 @@ pub struct PyConstraint {
     config_json: String,
 }
 
+impl PyConstraint {
+    /// The configuration as it is serialized: without attached samples.
+    fn serialized_config(&self) -> PyResult<serde_json::Value> {
+        let mut value: serde_json::Value = serde_json::from_str(&self.config_json)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("Invalid JSON: {e}")))?;
+        super::json_parser::strip_samples(&mut value);
+        Ok(value)
+    }
+
+    /// A copy in which every constraint of type `type_name` is judged against
+    /// the samples in `samples_json`, a JSON array.
+    fn with_samples_for(&self, type_name: &str, samples_json: &str) -> PyResult<Self> {
+        let samples: serde_json::Value = serde_json::from_str(samples_json)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("Invalid JSON: {e}")))?;
+        if !samples.is_array() {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "samples must be a JSON array",
+            ));
+        }
+        let mut value: serde_json::Value = serde_json::from_str(&self.config_json)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("Invalid JSON: {e}")))?;
+        super::json_parser::attach_samples(&mut value, type_name, &samples);
+        let evaluator = parse_constraint_json(&value)?;
+        Ok(PyConstraint {
+            evaluator,
+            config_json: value.to_string(),
+        })
+    }
+}
+
 #[pymethods]
 impl PyConstraint {
     /// Route a sampled great-circle slew around this constraint at one time.
@@ -1048,12 +1078,53 @@ impl PyConstraint {
         let value: serde_json::Value = serde_json::from_str(json_str)
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("Invalid JSON: {e}")))?;
 
+        // Samples are supplied when evaluating, never stored in a constraint.
+        if super::json_parser::carries_samples(&value) {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "samples are not part of a serialized constraint: attach them when \
+                 evaluating, with with_sky_brightness(samples_json)",
+            ));
+        }
         let evaluator = parse_constraint_json(&value)?;
 
         Ok(PyConstraint {
             evaluator,
             config_json: json_str.to_string(),
         })
+    }
+
+    /// Build a constraint from JSON in which sampled constraints already
+    /// carry their samples. Used by the Python models, which keep the samples
+    /// beside each constraint; `to_json` still leaves them out.
+    #[staticmethod]
+    fn _from_json_with_samples(json_str: &str) -> PyResult<Self> {
+        let value: serde_json::Value = serde_json::from_str(json_str)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("Invalid JSON: {e}")))?;
+        let evaluator = parse_constraint_json(&value)?;
+        Ok(PyConstraint {
+            evaluator,
+            config_json: json_str.to_string(),
+        })
+    }
+
+    /// Return a copy of this constraint evaluated against sky-brightness samples
+    ///
+    /// Args:
+    ///     samples_json (str): JSON array of samples, each with `valid_from`,
+    ///         `valid_until`, `band` and any of `sky_mag_arcsec2`,
+    ///         `sky_brightness`, `zodi_brightness`, `ra_deg`, `dec_deg`,
+    ///         `radius_deg`, `source`
+    ///
+    /// Returns:
+    ///     Constraint: A new constraint in which every `sky_background`
+    ///     constraint, at any depth, is judged against these samples. They
+    ///     replace any attached before. A constraint with no `sky_background`
+    ///     part is returned unchanged.
+    ///
+    /// The samples are used for evaluation only: `to_json` and `to_dict` give
+    /// the constraint without them.
+    fn with_sky_brightness(&self, samples_json: &str) -> PyResult<Self> {
+        self.with_samples_for("sky_background", samples_json)
     }
 
     /// Combine constraints with logical AND
@@ -2502,15 +2573,21 @@ impl PyConstraint {
     }
 
     /// Get constraint configuration as JSON string
-    fn to_json(&self) -> String {
-        self.config_json.clone()
+    ///
+    /// Samples attached for evaluation are not part of the configuration.
+    fn to_json(&self) -> PyResult<String> {
+        // Without samples the stored text is the configuration as written.
+        if !self.config_json.contains("\"samples\"") {
+            return Ok(self.config_json.clone());
+        }
+        Ok(self.serialized_config()?.to_string())
     }
 
     /// Get constraint configuration as Python dictionary
+    ///
+    /// Samples attached for evaluation are not part of the configuration.
     fn to_dict(&self, py: Python) -> PyResult<Py<PyAny>> {
-        let json_value: serde_json::Value = serde_json::from_str(&self.config_json)
-            .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("Invalid JSON: {e}")))?;
-        json_to_pyobject(py, &json_value)
+        json_to_pyobject(py, &self.serialized_config()?)
     }
 
     fn __repr__(&self) -> String {
