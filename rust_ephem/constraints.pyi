@@ -82,7 +82,9 @@ class MovingVisibilityResult(BaseModel):
 class RustConstraintMixin(BaseModel):
     """Base class for Rust constraint configurations"""
 
-    def with_site_conditions(self, samples: Sequence[SiteConditionSample]) -> Self: ...
+    def with_site_conditions(
+        self, conditions: SiteCondition | Sequence[SiteCondition]
+    ) -> Self: ...
     def route_around(
         self,
         ephemeris: Ephemeris,
@@ -382,7 +384,7 @@ class SAAConstraint(RustConstraintMixin):
 
 TransparencyLevel: TypeAlias = Literal["thin_cloud", "clear", "photometric"]
 
-class SiteConditionSample(BaseModel):
+class SiteCondition(BaseModel):
     valid_from: datetime | None = None
     valid_until: datetime | None = None
     seeing_arcsec: float | None = None
@@ -399,7 +401,7 @@ class SiteConditionsConstraint(RustConstraintMixin):
     site: str | None = None
     without_samples: Literal["raise", "pass"] = "raise"
     @property
-    def samples(self) -> tuple[SiteConditionSample, ...]: ...
+    def samples(self) -> tuple[SiteCondition, ...]: ...
 
 class AltAzConstraint(RustConstraintMixin):
     type: Literal["alt_az"] = "alt_az"

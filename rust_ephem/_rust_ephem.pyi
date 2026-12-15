@@ -1246,9 +1246,9 @@ class Constraint:
         and ``to_dict``.
 
         Args:
-            samples_json: JSON array of samples, each with ``valid_from``,
-                ``valid_until`` and any of ``seeing_arcsec``, ``transparency``,
-                ``pwv_mm``, ``site`` and ``source``
+            samples_json: JSON array of conditions, each with any of
+                ``seeing_arcsec``, ``transparency``, ``pwv_mm``, ``site``,
+                ``source``, ``valid_from`` and ``valid_until``
 
         Returns:
             A new Constraint

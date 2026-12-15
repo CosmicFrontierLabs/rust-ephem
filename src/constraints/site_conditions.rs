@@ -66,7 +66,7 @@ pub enum WithoutSamples {
 /// expires. It may carry any subset of the three
 /// quantities; a quantity it omits is simply not provided by this sample.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SiteConditionSample {
+pub struct SiteCondition {
     /// Start of validity (inclusive).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub valid_from: Option<DateTime<Utc>>,
@@ -113,7 +113,7 @@ pub struct SiteConditionsConfig {
     pub without_samples: WithoutSamples,
     /// Measured or forecast conditions to evaluate the limits against.
     #[serde(default)]
-    pub samples: Vec<SiteConditionSample>,
+    pub samples: Vec<SiteCondition>,
 }
 
 impl SiteConditionsConfig {
@@ -217,7 +217,7 @@ impl SiteConditionsEvaluator {
     fn value_at<T: Copy>(
         &self,
         time: &DateTime<Utc>,
-        quantity: impl Fn(&SiteConditionSample) -> Option<T>,
+        quantity: impl Fn(&SiteCondition) -> Option<T>,
     ) -> Option<T> {
         // `None < Some(_)`, which is the ordering wanted for an open start.
         let mut best: Option<(Option<DateTime<Utc>>, T)> = None;
@@ -618,8 +618,8 @@ mod tests {
         Utc.with_ymd_and_hms(2024, 3, 20, hour, minute, 0).unwrap()
     }
 
-    fn sample(from: DateTime<Utc>, until: DateTime<Utc>) -> SiteConditionSample {
-        SiteConditionSample {
+    fn sample(from: DateTime<Utc>, until: DateTime<Utc>) -> SiteCondition {
+        SiteCondition {
             valid_from: Some(from),
             valid_until: Some(until),
             seeing_arcsec: None,
@@ -655,7 +655,7 @@ mod tests {
         for (seeing, expected) in [(0.7, 0), (0.8, 0), (0.9, SEEING_EXCEEDED)] {
             let mut config = limits();
             config.max_seeing_arcsec = Some(0.8);
-            config.samples.push(SiteConditionSample {
+            config.samples.push(SiteCondition {
                 seeing_arcsec: Some(seeing),
                 ..sample(at(3, 0), at(4, 0))
             });
@@ -674,7 +674,7 @@ mod tests {
         ] {
             let mut config = limits();
             config.min_transparency = Some(Transparency::Clear);
-            config.samples.push(SiteConditionSample {
+            config.samples.push(SiteCondition {
                 transparency: Some(transparency),
                 ..sample(at(3, 0), at(4, 0))
             });
@@ -687,7 +687,7 @@ mod tests {
         for (pwv, expected) in [(1.0, 0), (2.0, 0), (2.1, PWV_EXCEEDED)] {
             let mut config = limits();
             config.max_pwv_mm = Some(2.0);
-            config.samples.push(SiteConditionSample {
+            config.samples.push(SiteCondition {
                 pwv_mm: Some(pwv),
                 ..sample(at(3, 0), at(4, 0))
             });
@@ -699,7 +699,7 @@ mod tests {
     fn validity_is_half_open() {
         let mut config = limits();
         config.max_seeing_arcsec = Some(0.8);
-        config.samples.push(SiteConditionSample {
+        config.samples.push(SiteCondition {
             seeing_arcsec: Some(0.7),
             ..sample(at(3, 0), at(4, 0))
         });
@@ -714,7 +714,7 @@ mod tests {
         let mut config = limits();
         config.max_seeing_arcsec = Some(0.8);
         config.max_pwv_mm = Some(2.0);
-        config.samples.push(SiteConditionSample {
+        config.samples.push(SiteCondition {
             seeing_arcsec: Some(0.7),
             ..sample(at(3, 0), at(4, 0))
         });
@@ -729,13 +729,13 @@ mod tests {
         let mut config = limits();
         config.max_seeing_arcsec = Some(0.8);
         config.max_pwv_mm = Some(2.0);
-        config.samples.push(SiteConditionSample {
+        config.samples.push(SiteCondition {
             seeing_arcsec: Some(0.7),
             pwv_mm: Some(1.5),
             ..sample(at(3, 0), at(6, 0))
         });
         // A later seeing-only sample overrides seeing but leaves PWV in force.
-        config.samples.push(SiteConditionSample {
+        config.samples.push(SiteCondition {
             seeing_arcsec: Some(1.2),
             ..sample(at(4, 0), at(5, 0))
         });
@@ -749,7 +749,7 @@ mod tests {
         let mut config = limits();
         config.max_seeing_arcsec = Some(0.8);
         config.site = Some("north".to_string());
-        config.samples.push(SiteConditionSample {
+        config.samples.push(SiteCondition {
             seeing_arcsec: Some(0.7),
             site: Some("south".to_string()),
             ..sample(at(3, 0), at(4, 0))
@@ -767,20 +767,20 @@ mod tests {
         let mut config = limits();
         config.max_seeing_arcsec = Some(0.8);
         config.max_pwv_mm = Some(2.0);
-        config.samples.push(SiteConditionSample {
+        config.samples.push(SiteCondition {
             seeing_arcsec: Some(0.7),
             pwv_mm: Some(1.0),
             ..sample(at(3, 0), at(4, 0))
         });
-        config.samples.push(SiteConditionSample {
+        config.samples.push(SiteCondition {
             seeing_arcsec: Some(0.9),
             ..sample(at(3, 0), at(3, 20))
         });
-        config.samples.push(SiteConditionSample {
+        config.samples.push(SiteCondition {
             pwv_mm: Some(2.5),
             ..sample(at(3, 20), at(3, 40))
         });
-        config.samples.push(SiteConditionSample {
+        config.samples.push(SiteCondition {
             seeing_arcsec: Some(1.1),
             ..sample(at(3, 50), at(4, 0))
         });
@@ -829,11 +829,11 @@ mod tests {
         config.max_seeing_arcsec = Some(0.8);
         config.max_pwv_mm = Some(2.0);
         // Seeing for the whole hour, PWV only until 3:40.
-        config.samples.push(SiteConditionSample {
+        config.samples.push(SiteCondition {
             seeing_arcsec: Some(0.7),
             ..sample(at(3, 0), at(4, 0))
         });
-        config.samples.push(SiteConditionSample {
+        config.samples.push(SiteCondition {
             pwv_mm: Some(1.0),
             ..sample(at(3, 0), at(3, 40))
         });
@@ -857,7 +857,7 @@ mod tests {
     fn a_quantity_without_a_limit_needs_no_sample() {
         let mut config = limits();
         config.max_seeing_arcsec = Some(0.8);
-        config.samples.push(SiteConditionSample {
+        config.samples.push(SiteCondition {
             seeing_arcsec: Some(0.7),
             ..sample(at(3, 0), at(4, 0))
         });
@@ -895,7 +895,7 @@ mod tests {
         let mut config = limits();
         config.max_seeing_arcsec = Some(0.8);
         config.without_samples = WithoutSamples::Pass;
-        config.samples.push(SiteConditionSample {
+        config.samples.push(SiteCondition {
             seeing_arcsec: Some(0.7),
             ..sample(at(3, 0), at(3, 30))
         });
@@ -917,11 +917,11 @@ mod tests {
         config.max_seeing_arcsec = Some(0.8);
         config.max_pwv_mm = Some(2.0);
         // A baseline with no validity period, listed after the measurement.
-        config.samples.push(SiteConditionSample {
+        config.samples.push(SiteCondition {
             seeing_arcsec: Some(1.2),
             ..sample(at(3, 0), at(4, 0))
         });
-        config.samples.push(SiteConditionSample {
+        config.samples.push(SiteCondition {
             valid_from: None,
             valid_until: None,
             seeing_arcsec: Some(0.7),
@@ -951,7 +951,7 @@ mod tests {
     fn a_sample_can_be_open_at_one_end() {
         let mut config = limits();
         config.max_seeing_arcsec = Some(0.8);
-        config.samples.push(SiteConditionSample {
+        config.samples.push(SiteCondition {
             valid_until: None,
             seeing_arcsec: Some(0.7),
             ..sample(at(3, 0), at(4, 0))
@@ -982,7 +982,7 @@ mod tests {
 
         let mut inverted = limits();
         inverted.max_pwv_mm = Some(2.0);
-        inverted.samples.push(SiteConditionSample {
+        inverted.samples.push(SiteCondition {
             pwv_mm: Some(1.0),
             ..sample(at(4, 0), at(3, 0))
         });

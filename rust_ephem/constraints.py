@@ -295,25 +295,34 @@ def _native_constraint(config_json: str) -> Any:
 class RustConstraintMixin(BaseModel):
     """Base class for Rust constraint configurations"""
 
-    def with_site_conditions(self, samples: Sequence[SiteConditionSample]) -> Self:
-        """Return a copy of this constraint evaluated against ``samples``.
-
-        Every :class:`SiteConditionsConstraint` in the constraint, at any depth
-        of a combination, is judged against these measured or forecast
-        conditions; they replace any attached before. A constraint with no
-        site-condition limits is returned as an unchanged copy.
-
-        The samples are used for evaluation only. They are not fields of the
-        constraint and are never serialized, so limits can be stored and
-        loaded on their own and the conditions supplied when evaluating:
+    def with_site_conditions(
+        self, conditions: SiteCondition | Sequence[SiteCondition]
+    ) -> Self:
+        """Return a copy of this constraint evaluated against ``conditions``.
 
         .. code-block:: python
 
-            constraints = CombinedConstraintConfig.validate_json(stored)
-            tonight = constraints.with_site_conditions(samples)
-            tonight.in_constraint_batch(ephemeris, ras, decs)
+            now = SiteCondition(seeing_arcsec=0.7, pwv_mm=1.5)
+            constraint.with_site_conditions(now).in_constraint_batch(
+                ephemeris, ras, decs
+            )
+
+        Every :class:`SiteConditionsConstraint` in the constraint, at any depth
+        of a combination, is judged against the conditions; they replace any
+        attached before. A constraint with no site-condition limits is
+        returned as an unchanged copy.
+
+        The conditions are used for evaluation only. They are not fields of
+        the constraint and are never serialized, so limits can be stored and
+        loaded on their own and the conditions supplied when evaluating.
+
+        Args:
+            conditions: One :class:`SiteCondition`, or several when the
+                conditions change over the evaluated period.
         """
-        return self._attach_samples("site_conditions", tuple(samples))
+        if isinstance(conditions, SiteCondition):
+            conditions = [conditions]
+        return self._attach_samples("site_conditions", tuple(conditions))
 
     def _attach_samples(self, kind: str, samples: tuple[object, ...]) -> Self:
         """A copy of the tree in which constraints of type ``kind`` hold ``samples``."""
@@ -2247,34 +2256,43 @@ TransparencyLevel = Literal["thin_cloud", "clear", "photometric"]
 """
 
 
-class SiteConditionSample(BaseModel):
-    """One measured or forecast set of atmospheric conditions at a site.
+class SiteCondition(BaseModel):
+    """Atmospheric conditions at a site: seeing, transparency and water vapour.
 
-    A sample ties values to a site and a period of validity. It is valid over
-    the half-open interval ``valid_from <= t < valid_until``, so consecutive
-    samples can share an endpoint without overlapping. Either bound may be
-    left out: without ``valid_from`` the sample has always been valid, and
-    without ``valid_until`` it never expires. A sample with neither is a
-    baseline that holds at every time, such as the conditions to assume when
-    nothing has been measured; any sample with a ``valid_from`` overrides it
-    while valid. It may carry any subset
-    of the three quantities; a quantity it leaves out is not provided by this
-    sample.
+    Give any of the three quantities and pass the result to
+    :meth:`~RustConstraintMixin.with_site_conditions` to evaluate a constraint
+    against it:
+
+    .. code-block:: python
+
+        now = SiteCondition(seeing_arcsec=0.7, transparency="clear", pwv_mm=1.5)
+
+    With no ``valid_from`` or ``valid_until`` the condition holds at every
+    evaluated time, which is what evaluating against the current conditions
+    needs.
+
+    **Conditions that change over time.** ``valid_from`` and ``valid_until``
+    limit a condition to the half-open interval
+    ``valid_from <= t < valid_until``, so several can describe one night and
+    consecutive ones can share an endpoint. Either bound may be given alone.
+    Where more than one condition provides a quantity at a time, the one
+    whose ``valid_from`` is latest is used, and one with no ``valid_from``
+    yields to any that has one; that makes an undated condition a baseline
+    that dated measurements override while they are valid.
 
     Attributes:
-        valid_from: Start of validity (inclusive), optional. Must be
-            timezone-aware. Left out, the sample has always been valid.
-        valid_until: End of validity (exclusive), optional. Must be
-            timezone-aware and later than ``valid_from``. Left out, the sample
-            never expires.
         seeing_arcsec: Seeing as image full width at half maximum, in arcseconds
         transparency: Sky transparency: "thin_cloud", "clear" or "photometric"
         pwv_mm: Precipitable water vapour as column depth, in millimetres
-        site: Identifier of the site the sample belongs to, optional. A sample
-            naming a different site from the constraint is ignored; a sample
-            naming no site applies to any site.
+        site: Identifier of the site the condition belongs to, optional. A
+            condition naming a different site from the constraint is ignored;
+            one naming no site applies to any site.
         source: "measured" or "forecast", optional. Carried for the caller; it
             does not affect evaluation.
+        valid_from: Start of validity (inclusive), optional. Must be
+            timezone-aware.
+        valid_until: End of validity (exclusive), optional. Must be
+            timezone-aware and later than ``valid_from``.
     """
 
     valid_from: AwareDatetime | None = Field(
@@ -2311,7 +2329,7 @@ class SiteConditionSample(BaseModel):
     )
 
     @model_validator(mode="after")
-    def validate_sample(self) -> SiteConditionSample:
+    def validate_sample(self) -> SiteCondition:
         # Compared as instants. Two datetimes that share a tzinfo object are
         # compared by Python on their wall-clock fields, ignoring ``fold``, so
         # a period across the end of daylight saving time would otherwise look
@@ -2337,10 +2355,9 @@ class SiteConditionSample(BaseModel):
 class SiteConditionsConstraint(RustConstraintMixin):
     """Site-condition constraint: seeing, transparency and water vapour
 
-    Limits a ground-based observation by atmospheric conditions that vary over
-    a night. Any combination of the three limits can be set; each is checked
-    independently and the constraint is satisfied only when every limit that
-    is set is met.
+    Limits a ground-based observation by atmospheric conditions. Any
+    combination of the three limits can be set; each is checked independently
+    and the constraint is satisfied only when every limit that is set is met.
 
     * Seeing: ``max_seeing_arcsec``, image full width at half maximum in
       arcseconds. Satisfied when the seeing is at or below the limit.
@@ -2354,65 +2371,46 @@ class SiteConditionsConstraint(RustConstraintMixin):
     ``photometric``, so a limit of ``clear`` admits clear and photometric and
     rejects thin cloud.
 
-    **Supplying conditions.** The library does not measure or forecast the
-    atmosphere, and the constraint holds limits only. The caller supplies the
-    conditions when evaluating, with :meth:`with_site_conditions`, as a list of
-    :class:`SiteConditionSample` each tying values to a site and a period of
-    validity. The method is available on every constraint, so the limits can
-    be one part of a combination, stored and loaded as JSON or TOML, and given
-    the conditions afterwards:
-    ``(limits | sun).with_site_conditions(samples)``. The samples are never
-    serialized.
+    **Supplying the conditions.** The constraint holds limits only. Give it
+    the conditions to judge them against with :meth:`with_site_conditions`:
 
-    At each evaluated time, each quantity is taken from the sample that
-    provides it and is valid then; if several are, the one whose validity
-    began most recently wins (a tie goes to the later one in the list). The
-    three quantities are resolved independently, so they may come from
-    different samples.
+    .. code-block:: python
 
-    **Sites.** ``site`` names the site the limits apply to. A sample whose own
-    ``site`` differs is ignored. A sample without a ``site``, or a constraint
-    without one, matches anything. The identifier is the caller's; it is not
-    compared with the ephemeris location.
+        limits = SiteConditionsConstraint(max_seeing_arcsec=0.8, max_pwv_mm=2.0)
+        now = SiteCondition(seeing_arcsec=0.7, pwv_mm=1.5)
+        limits.with_site_conditions(now).evaluate(ephemeris, ra, dec)
 
-    **Missing data.** A limit can only be judged against a valid sample. When
-    a limit is set and, at any evaluated time, no sample provides that
-    quantity, whether because none was supplied (as when the constraint is
-    evaluated without :meth:`with_site_conditions`), it is for another site,
-    or the time is outside every validity period, evaluating raises
-    ``ValueError`` naming the missing quantities and the times. This holds for
-    every evaluation method and inside a combination. A violation therefore
-    always means the conditions were supplied and were not good enough, and a
-    valid seeing measurement alone cannot satisfy a combined seeing and PWV
-    requirement. To evaluate where no measurement exists yet, supply the
-    conditions to assume as a sample with no ``valid_from`` or
-    ``valid_until``. It never expires, and any sample with a ``valid_from``
-    overrides it while valid.
+    The method is available on every constraint, so the limits can be one
+    part of a combination, stored and loaded as JSON or TOML, and given the
+    conditions afterwards: ``(limits | sun).with_site_conditions(now)``. The
+    conditions are never serialized.
 
-    **Bypassing the limits.** ``without_samples="pass"`` makes the constraint
-    pass at every time when it is evaluated with no samples at all, so a
-    stored constraint can be evaluated before any conditions exist. It is
-    stored with the limits. It applies only when nothing was supplied: once
-    any sample is attached, a time that no valid sample covers raises as
-    above. A bypassed evaluation has ``site_conditions_bypassed`` equal to 1
-    in ``constraint_values``, with every quantity NaN, and the constraint's
-    name carries ``without_samples=pass``.
+    **A limit with no condition.** If a limit is set and no condition
+    provides that quantity at an evaluated time, evaluating raises
+    ``ValueError`` naming what is missing. A violation therefore always means
+    the conditions were supplied and were not good enough. Set
+    ``without_samples="pass"`` to have the constraint pass instead when no
+    conditions at all were supplied; ``site_conditions_bypassed`` in
+    ``constraint_values`` is then 1.
 
     **Reported values.** ``constraint_values`` on a result holds the
     conditions that were used: ``seeing_arcsec``, ``transparency_rank``
-    (0 thin cloud, 1 clear, 2 photometric) and ``pwv_mm`` at each time. A
-    quantity with no limit is NaN where no valid sample provides it.
-    ``site_conditions_bypassed`` is 1 where the limits were bypassed, else 0.
+    (0 thin cloud, 1 clear, 2 photometric) and ``pwv_mm`` at each time, NaN
+    for a quantity that has no limit and no condition.
 
-    The constraint depends only on time, not on the target.
+    Conditions that change over a night, baselines and sites are described on
+    :class:`SiteCondition`. The constraint depends only on time, not on the
+    target.
 
     Attributes:
         type: Always "site_conditions"
         max_seeing_arcsec: Largest acceptable seeing FWHM in arcseconds, optional
         min_transparency: Worst acceptable transparency, optional
         max_pwv_mm: Largest acceptable precipitable water vapour in mm, optional
-        site: Identifier of the site the limits apply to, optional
-        without_samples: ``"raise"`` (default) or ``"pass"``; see above
+        site: Identifier of the site the limits apply to, optional. A
+            condition naming a different site is ignored.
+        without_samples: ``"raise"`` (default) or ``"pass"``: what evaluating
+            does when no conditions at all were supplied
     """
 
     type: Literal["site_conditions"] = "site_conditions"
@@ -2444,10 +2442,10 @@ class SiteConditionsConstraint(RustConstraintMixin):
     )
     # Conditions attached by with_site_conditions. Not a field: they are
     # supplied when evaluating and never serialized.
-    _samples: tuple[SiteConditionSample, ...] = PrivateAttr(default=())
+    _samples: tuple[SiteCondition, ...] = PrivateAttr(default=())
 
     @property
-    def samples(self) -> tuple[SiteConditionSample, ...]:
+    def samples(self) -> tuple[SiteCondition, ...]:
         """The conditions attached for evaluation; empty until
         :meth:`with_site_conditions` supplies them. Not serialized."""
         return self._samples
@@ -2455,7 +2453,7 @@ class SiteConditionsConstraint(RustConstraintMixin):
     def _take_samples(self, kind: str, samples: tuple[object, ...]) -> None:
         if kind == "site_conditions":
             self._samples = tuple(
-                SiteConditionSample.model_validate(sample) for sample in samples
+                SiteCondition.model_validate(sample) for sample in samples
             )
 
     @model_validator(mode="before")

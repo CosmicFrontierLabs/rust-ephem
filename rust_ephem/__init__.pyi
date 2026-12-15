@@ -167,7 +167,7 @@ from rust_ephem.constraints import (
     SAAConstraint as SAAConstraint,
 )
 from rust_ephem.constraints import (
-    SiteConditionSample as SiteConditionSample,
+    SiteCondition as SiteCondition,
 )
 from rust_ephem.constraints import (
     SiteConditionsConstraint as SiteConditionsConstraint,
@@ -260,7 +260,7 @@ __all__ = [
     "PositionVelocityData",
     "SAAConstraint",
     "SPICEEphemeris",
-    "SiteConditionSample",
+    "SiteCondition",
     "SiteConditionsConstraint",
     "SolarRollConstraint",
     "StrayLightConstraint",
