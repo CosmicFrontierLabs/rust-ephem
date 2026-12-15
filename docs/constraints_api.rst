@@ -1278,8 +1278,8 @@ one, or any combination.
      sample without a ``site``, or a constraint without one, matches anything. The
      identifier is the caller's own and is not compared with the ephemeris
      location.
-   * **New data.** ``constraint.with_samples(samples)`` returns the same limits
-     and site with the samples replaced.
+   * **New data.** ``constraint.with_samples(samples)`` returns a copy with the
+     samples replaced and every other field kept.
 
    **Missing or expired samples.** A limit can only be established by a valid
    sample. Where a limit is set and no sample provides that quantity (none was

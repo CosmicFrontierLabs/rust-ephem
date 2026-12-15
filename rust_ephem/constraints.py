@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, SupportsFloat, cast
@@ -2233,7 +2233,13 @@ class SiteConditionSample(BaseModel):
 
     @model_validator(mode="after")
     def validate_sample(self) -> SiteConditionSample:
-        if self.valid_until <= self.valid_from:
+        # Compared as instants. Two datetimes that share a tzinfo object are
+        # compared by Python on their wall-clock fields, ignoring ``fold``, so
+        # a period across the end of daylight saving time would otherwise look
+        # reversed (and a reversed one valid).
+        if self.valid_until.astimezone(timezone.utc) <= self.valid_from.astimezone(
+            timezone.utc
+        ):
             raise ValueError("valid_until must be later than valid_from")
         if (
             self.seeing_arcsec is None
@@ -2356,16 +2362,19 @@ class SiteConditionsConstraint(RustConstraintMixin):
     ) -> SiteConditionsConstraint:
         """Return a copy of these limits evaluated against ``samples``.
 
-        The limits and site are kept and the samples are replaced, so the same
+        Every other field is kept and the samples are replaced, so the same
         requirement can be re-evaluated as new measurements or forecasts arrive.
         """
-        return SiteConditionsConstraint(
-            max_seeing_arcsec=self.max_seeing_arcsec,
-            min_transparency=self.min_transparency,
-            max_pwv_mm=self.max_pwv_mm,
-            site=self.site,
-            samples=list(samples),
-        )
+        # Built from every declared field rather than a fixed list, so a field
+        # added to the model or to a base class is carried over too. Validating
+        # afresh gives the copy native state of its own.
+        fields: dict[str, object] = {
+            name: getattr(self, name)
+            for name in type(self).model_fields
+            if name != "samples"
+        }
+        fields["samples"] = list(samples)
+        return type(self).model_validate(fields)
 
 
 class AltAzConstraint(RustConstraintMixin):

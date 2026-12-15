@@ -4,6 +4,7 @@ Test suite for SiteConditionsConstraint: seeing, transparency and PWV limits.
 
 import json
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import numpy.typing as npt
@@ -97,6 +98,62 @@ class TestModel:
             _sample(1.0, 1.0, seeing_arcsec=0.7)
         with pytest.raises(ValidationError, match="valid_until"):
             _sample(2.0, 1.0, seeing_arcsec=0.7)
+
+    def test_sample_validity_is_compared_as_instants_across_a_clock_change(
+        self,
+    ) -> None:
+        """01:45 EDT comes before 01:15 EST on the night the clocks go back."""
+        zone = ZoneInfo("America/New_York")
+        before = datetime(2026, 11, 1, 1, 45, tzinfo=zone, fold=0)
+        after = datetime(2026, 11, 1, 1, 15, tzinfo=zone, fold=1)
+        assert before.astimezone(timezone.utc) == datetime(
+            2026, 11, 1, 5, 45, tzinfo=timezone.utc
+        )
+        assert after.astimezone(timezone.utc) == datetime(
+            2026, 11, 1, 6, 15, tzinfo=timezone.utc
+        )
+
+        sample = SiteConditionSample(
+            valid_from=before, valid_until=after, seeing_arcsec=0.7
+        )
+        with pytest.raises(ValidationError, match="valid_until"):
+            SiteConditionSample(valid_from=after, valid_until=before, seeing_arcsec=0.7)
+
+        # The native validator agrees in both orders.
+        limits = SiteConditionsConstraint(max_seeing_arcsec=0.8, samples=[sample])
+        payload = json.loads(limits.model_dump_json())
+        Constraint.from_json(json.dumps(payload))
+        stored = payload["samples"][0]
+        stored["valid_from"], stored["valid_until"] = (
+            stored["valid_until"],
+            stored["valid_from"],
+        )
+        with pytest.raises(ValueError, match="valid_until"):
+            Constraint.from_json(json.dumps(payload))
+
+    def test_sample_across_a_clock_change_covers_its_utc_period(
+        self, ensure_planetary_data: None
+    ) -> None:
+        zone = ZoneInfo("America/New_York")
+        sample = SiteConditionSample(
+            valid_from=datetime(2026, 11, 1, 1, 45, tzinfo=zone, fold=0),
+            valid_until=datetime(2026, 11, 1, 1, 15, tzinfo=zone, fold=1),
+            seeing_arcsec=0.7,
+        )
+        ephemeris = rust_ephem.GroundEphemeris(
+            latitude=34.0,
+            longitude=-118.0,
+            height=100.0,
+            begin=datetime(2026, 11, 1, 5, 30, tzinfo=timezone.utc),
+            end=datetime(2026, 11, 1, 6, 30, tzinfo=timezone.utc),
+            step_size=900,
+        )
+        limits = SiteConditionsConstraint(max_seeing_arcsec=0.8, samples=[sample])
+        # Samples at 05:30, 05:45, 06:00, 06:15 and 06:30 UTC; the period is
+        # 05:45 (inclusive) to 06:15 (exclusive).
+        np.testing.assert_array_equal(
+            _mask(limits, ephemeris), [True, False, False, True, True]
+        )
 
     def test_sample_needs_timezone(self) -> None:
         with pytest.raises(ValidationError):
@@ -371,6 +428,66 @@ class TestConditionsChangeOverANight:
         assert limits.samples == []
         assert _evaluate(dry, night).all_satisfied
         assert not _evaluate(wet, night).all_satisfied
+
+    def test_with_samples_keeps_every_other_field(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        """Fields are carried over by the model, not from a fixed list."""
+
+        class Annotated(SiteConditionsConstraint):
+            note: str = ""
+
+        limits = Annotated(
+            max_seeing_arcsec=0.8,
+            min_transparency="clear",
+            max_pwv_mm=2.0,
+            site="cerro-example",
+            note="programme A",
+        )
+        samples = [_whole_night(seeing_arcsec=0.7, transparency="clear", pwv_mm=1.2)]
+        refreshed = limits.with_samples(samples)
+        assert isinstance(refreshed, Annotated)
+        assert refreshed.note == "programme A"
+        assert refreshed.model_dump(exclude={"samples"}) == limits.model_dump(
+            exclude={"samples"}
+        )
+        assert refreshed.samples == samples
+
+    def test_with_samples_after_evaluation_uses_fresh_native_state(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        wet = SiteConditionsConstraint(
+            max_pwv_mm=2.0, samples=[_whole_night(pwv_mm=3.4)]
+        )
+        assert not _evaluate(wet, night).all_satisfied
+        assert _mask(wet, night).all()
+
+        dry = wet.with_samples([_whole_night(pwv_mm=1.2)])
+        assert _evaluate(dry, night).all_satisfied
+        assert not _mask(dry, night).any()
+        # The original is unchanged.
+        assert not _evaluate(wet, night).all_satisfied
+
+    def test_with_samples_keeps_a_preferred_status(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        """A preferred limit stays preferred when its samples are refreshed."""
+        as_preferred = getattr(SiteConditionsConstraint, "as_preferred", None)
+        if as_preferred is None:
+            pytest.skip("constraints carry no status in this build")
+        wet = SiteConditionsConstraint(
+            max_pwv_mm=2.0, samples=[_whole_night(pwv_mm=3.4)]
+        )
+        assert not _evaluate(wet, night).all_satisfied
+        preferred = as_preferred(wet)
+        assert not _evaluate(preferred, night).all_satisfied
+
+        dry = preferred.with_samples([_whole_night(pwv_mm=1.2)])
+        assert dry.model_dump()["status"] == "preferred"
+        assert json.loads(dry.model_dump_json())["status"] == "preferred"
+        assert _evaluate(dry, night).all_satisfied
+        assert not _mask(dry, night).any()
+        assert not _evaluate(preferred, night).all_satisfied
 
     def test_most_recent_valid_sample_wins(
         self, night: rust_ephem.GroundEphemeris
