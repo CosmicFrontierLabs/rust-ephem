@@ -397,6 +397,7 @@ class SiteConditionsConstraint(RustConstraintMixin):
     min_transparency: TransparencyLevel | None = None
     max_pwv_mm: float | None = None
     site: str | None = None
+    without_samples: Literal["raise", "pass"] = "raise"
     @property
     def samples(self) -> tuple[SiteConditionSample, ...]: ...
 

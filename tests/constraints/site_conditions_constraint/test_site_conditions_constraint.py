@@ -263,6 +263,7 @@ class TestRoundTrip:
             "min_transparency": "clear",
             "max_pwv_mm": 2.0,
             "site": "cerro-example",
+            "without_samples": "raise",
         }
 
         restored = CombinedConstraintConfig.validate_json(constraint.model_dump_json())
@@ -671,7 +672,9 @@ class TestMissingSamples:
             "seeing_arcsec",
             "transparency_rank",
             "pwv_mm",
+            "site_conditions_bypassed",
         }
+        assert not _value(result, "site_conditions_bypassed").any()
         assert np.isnan(_value(result, "pwv_mm")).all()
         assert np.isnan(_value(result, "transparency_rank")).all()
 
@@ -700,6 +703,144 @@ class TestMissingSamples:
         # The quantities the measurement lacks still come from the baseline.
         np.testing.assert_array_equal(_value(result, "pwv_mm"), 1.8)
         np.testing.assert_array_equal(_value(result, "transparency_rank"), 1.0)
+
+
+class TestBypassWithoutSamples:
+    """without_samples="pass" skips the limits when nothing was supplied."""
+
+    RAS, DECS = [0.0, 180.0], [0.0, 30.0]
+
+    def _limits(self) -> SiteConditionsConstraint:
+        return SiteConditionsConstraint(
+            max_seeing_arcsec=0.8, max_pwv_mm=2.0, without_samples="pass"
+        )
+
+    def test_default_is_to_raise(self) -> None:
+        assert SiteConditionsConstraint(max_seeing_arcsec=0.8).without_samples == (
+            "raise"
+        )
+        with pytest.raises(ValidationError):
+            SiteConditionsConstraint(
+                max_seeing_arcsec=0.8,
+                without_samples="ignore",  # type: ignore[arg-type]
+            )
+        with pytest.raises(ValueError, match="expected `raise` or `pass`"):
+            Constraint.from_json(
+                json.dumps(
+                    {
+                        "type": "site_conditions",
+                        "max_seeing_arcsec": 0.8,
+                        "without_samples": "ignore",
+                    }
+                )
+            )
+
+    def test_the_error_names_the_option(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        with pytest.raises(ValueError, match='without_samples="pass"'):
+            _evaluate(SiteConditionsConstraint(max_seeing_arcsec=0.8), night)
+
+    def test_passes_everywhere_without_samples(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        limits = self._limits()
+        result = _evaluate(limits, night)
+        assert result.all_satisfied
+        assert result.violations == []
+        assert not np.asarray(result.constraint_array, dtype=bool).any()
+        # The result says the limits were not judged.
+        assert _value(result, "site_conditions_bypassed").all()
+        assert np.isnan(_value(result, "seeing_arcsec")).all()
+        assert np.isnan(_value(result, "pwv_mm")).all()
+        assert "without_samples=pass" in result.constraint_name
+
+        assert not limits.in_constraint_batch(night, self.RAS, self.DECS).any()
+        assert all(r.all_satisfied for r in limits.evaluate_batch(night, [0.0], [0.0]))
+        assert not limits.in_constraint(NIGHT_START + HOUR, night, 0.0, 0.0)
+        native = Constraint.from_json(limits.model_dump_json())
+        assert not native.in_constraint_batch(night, self.RAS, self.DECS).any()
+
+    def test_a_combination_is_left_with_its_other_terms(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        sun = SunConstraint(min_angle=45.0)
+        sun_mask = sun.in_constraint_batch(night, self.RAS, self.DECS)
+        assert sun_mask.any() and not sun_mask.all()
+        np.testing.assert_array_equal(
+            (self._limits() | sun).in_constraint_batch(night, self.RAS, self.DECS),
+            sun_mask,
+        )
+        result = (self._limits() | sun).evaluate(night, self.RAS[0], self.DECS[0])
+        assert _value(result, "site_conditions.site_conditions_bypassed").all()
+
+    def test_supplied_samples_are_judged_as_usual(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        limits = self._limits()
+        poor = limits.with_site_conditions(
+            [_whole_night(seeing_arcsec=1.5, pwv_mm=1.0)]
+        )
+        result = _evaluate(poor, night)
+        assert not result.all_satisfied
+        assert not _value(result, "site_conditions_bypassed").any()
+        good = limits.with_site_conditions(
+            [_whole_night(seeing_arcsec=0.5, pwv_mm=1.0)]
+        )
+        assert _evaluate(good, night).all_satisfied
+
+    def test_samples_that_fall_short_still_raise(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        """The bypass is for nothing supplied, not for a feed that stops."""
+        limits = self._limits()
+        expired = limits.with_site_conditions(
+            [_sample(0.0, 2.0, seeing_arcsec=0.7, pwv_mm=1.0)]
+        )
+        with pytest.raises(ValueError, match="at 13 of 25 evaluated times"):
+            _evaluate(expired, night)
+        seeing_only = limits.with_site_conditions([_whole_night(seeing_arcsec=0.7)])
+        with pytest.raises(ValueError, match="provides pwv_mm"):
+            _evaluate(seeing_only, night)
+        other_site = SiteConditionsConstraint(
+            max_seeing_arcsec=0.8, site="north", without_samples="pass"
+        ).with_site_conditions([_whole_night(seeing_arcsec=0.7, site="south")])
+        with pytest.raises(ValueError, match="for site 'north'"):
+            _evaluate(other_site, night)
+        # Clearing the samples brings the bypass back.
+        assert _evaluate(expired.with_site_conditions([]), night).all_satisfied
+
+    def test_the_option_is_stored_with_the_limits(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        from rust_ephem.constraint_toml import parse_constraint_toml
+
+        written = self._limits() | SunConstraint(min_angle=45.0)
+        assert json.loads(self._limits().model_dump_json())["without_samples"] == "pass"
+        from_json = CombinedConstraintConfig.validate_json(written.model_dump_json())
+        from_toml = parse_constraint_toml(written.to_toml())
+        assert from_json == written and from_toml == written
+        native = Constraint.from_json(written.model_dump_json())
+        assert json.loads(native.to_json()) == json.loads(written.model_dump_json())
+        for loaded in (from_json, from_toml):
+            np.testing.assert_array_equal(
+                loaded.in_constraint_batch(night, self.RAS, self.DECS),
+                SunConstraint(min_angle=45.0).in_constraint_batch(
+                    night, self.RAS, self.DECS
+                ),
+            )
+        # Attaching conditions keeps the option.
+        attached = from_json.with_site_conditions(
+            [_whole_night(seeing_arcsec=0.5, pwv_mm=1.0)]
+        )
+        assert attached.model_dump() == written.model_dump()
+
+    def test_each_limit_in_a_tree_chooses_for_itself(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        strict = SiteConditionsConstraint(max_seeing_arcsec=0.8)
+        with pytest.raises(ValueError, match="no site conditions were supplied"):
+            (self._limits() | strict).in_constraint_batch(night, self.RAS, self.DECS)
 
 
 class TestEvaluationPaths:
@@ -781,7 +922,7 @@ class TestConditionsAtEvaluationTime:
         return mask
 
     def test_samples_are_not_a_field(self) -> None:
-        assert "samples" not in SiteConditionsConstraint.model_fields
+        assert '"samples"' not in SiteConditionsConstraint.model_fields
         sample = _whole_night(seeing_arcsec=0.7)
         with pytest.raises(ValidationError, match="with_site_conditions"):
             SiteConditionsConstraint(
@@ -814,7 +955,7 @@ class TestConditionsAtEvaluationTime:
 
         assert attached.model_dump() == limits.model_dump()
         assert attached.model_dump_json() == limits.model_dump_json()
-        assert "samples" not in attached.model_dump_json()
+        assert '"samples"' not in attached.model_dump_json()
         assert "valid_from" not in attached.to_toml()
         assert parse_constraint_toml(attached.to_toml()) == limits
         assert CombinedConstraintConfig.validate_json(attached.model_dump_json()) == (
@@ -822,7 +963,7 @@ class TestConditionsAtEvaluationTime:
         )
 
         combined = attached | SunConstraint(min_angle=45.0)
-        assert "samples" not in combined.model_dump_json()
+        assert '"samples"' not in combined.model_dump_json()
         assert parse_constraint_toml(combined.to_toml()) == (
             limits | SunConstraint(min_angle=45.0)
         )
@@ -975,13 +1116,13 @@ class TestConditionsAtEvaluationTime:
         # Its JSON is still the stored constraint, with no samples.
         assert json.loads(tonight.to_json()) == json.loads(stored)
         assert tonight.to_dict() == json.loads(stored)
-        assert "samples" not in tonight.to_json()
+        assert '"samples"' not in tonight.to_json()
         # The conditions survive a native combination made afterwards.
         both = Constraint.and_(tonight, tonight)
         np.testing.assert_array_equal(
             both.in_constraint_batch(night, self.RAS, self.DECS), expected
         )
-        assert "samples" not in both.to_json()
+        assert '"samples"' not in both.to_json()
         # The original is untouched.
         with pytest.raises(ValueError, match="no site conditions were supplied"):
             native.in_constraint_batch(night, self.RAS, self.DECS)

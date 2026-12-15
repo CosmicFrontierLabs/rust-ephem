@@ -47,6 +47,17 @@ pub enum SampleSource {
     Forecast,
 }
 
+/// What evaluating does when no samples at all were supplied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WithoutSamples {
+    /// Evaluating is an error.
+    #[default]
+    Raise,
+    /// The constraint is bypassed: it is satisfied at every time.
+    Pass,
+}
+
 /// One measured or forecast set of conditions at a site.
 ///
 /// The sample is valid over the half-open interval
@@ -92,6 +103,10 @@ pub struct SiteConditionsConfig {
     /// ignored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub site: Option<String>,
+    /// What evaluating does when no samples at all were supplied. Once any
+    /// sample is supplied, a time that none covers is always an error.
+    #[serde(default)]
+    pub without_samples: WithoutSamples,
     /// Measured or forecast conditions to evaluate the limits against.
     #[serde(default)]
     pub samples: Vec<SiteConditionSample>,
@@ -218,6 +233,12 @@ impl SiteConditionsEvaluator {
         best.map(|(_, value)| value)
     }
 
+    /// Whether the limits are skipped because no samples were supplied and
+    /// the constraint is set to pass then.
+    fn bypassed(&self) -> bool {
+        self.config.samples.is_empty() && self.config.without_samples == WithoutSamples::Pass
+    }
+
     fn conditions_at(&self, time: &DateTime<Utc>) -> Conditions {
         let seeing_arcsec = self.value_at(time, |s| s.seeing_arcsec);
         let transparency = self.value_at(time, |s| s.transparency);
@@ -259,7 +280,19 @@ impl SiteConditionsEvaluator {
     /// so it is an error for any evaluated time to lack one: the caller did not
     /// supply the data the constraint requires. Nothing is evaluated then,
     /// rather than reporting the target as blocked.
+    ///
+    /// The one exception is a constraint set to pass without samples that was
+    /// given none: it is bypassed, with no conditions and no limit unmet.
     fn conditions(&self, times: &[DateTime<Utc>]) -> Result<Vec<Conditions>, String> {
+        if self.bypassed() {
+            let unjudged = Conditions {
+                seeing_arcsec: None,
+                transparency: None,
+                pwv_mm: None,
+                reasons: 0,
+            };
+            return Ok(vec![unjudged; times.len()]);
+        }
         let conditions: Vec<Conditions> =
             times.iter().map(|time| self.conditions_at(time)).collect();
         let uncovered: Vec<usize> = (0..conditions.len())
@@ -287,7 +320,9 @@ impl SiteConditionsEvaluator {
             .as_ref()
             .map_or(String::new(), |site| format!(" for site '{site}'"));
         let given = if self.config.samples.is_empty() {
-            "no site conditions were supplied".to_string()
+            "no site conditions were supplied (set without_samples=\"pass\" to bypass \
+             the limits then)"
+                .to_string()
         } else {
             format!(
                 "the {} supplied sample(s) do not cover them",
@@ -382,6 +417,9 @@ impl SiteConditionsEvaluator {
         if let Some(limit) = self.config.max_pwv_mm {
             parts.push(format!("max_pwv={limit}mm"));
         }
+        if self.config.without_samples == WithoutSamples::Pass {
+            parts.push("without_samples=pass".to_string());
+        }
         format!("SiteConditionsConstraint({})", parts.join(", "))
     }
 
@@ -389,8 +427,11 @@ impl SiteConditionsEvaluator {
     ///
     /// A quantity with a limit always has a value, since evaluating a time
     /// without one is an error. A quantity with no limit is NaN where no valid
-    /// sample provides it.
-    fn named_rows(conditions: &[Conditions]) -> [(&'static str, Vec<f64>); 3] {
+    /// sample provides it. `site_conditions_bypassed` is 1 where the limits
+    /// were skipped because no samples were supplied, and every quantity is
+    /// NaN there.
+    fn named_rows(&self, conditions: &[Conditions]) -> [(&'static str, Vec<f64>); 4] {
+        let bypassed = f64::from(u8::from(self.bypassed()));
         [
             (
                 "seeing_arcsec",
@@ -413,6 +454,7 @@ impl SiteConditionsEvaluator {
                     .map(|c| c.pwv_mm.unwrap_or(f64::NAN))
                     .collect(),
             ),
+            ("site_conditions_bypassed", vec![bypassed; conditions.len()]),
         ]
     }
 
@@ -439,7 +481,8 @@ impl ConstraintEvaluator for SiteConditionsEvaluator {
         let times = ephemeris.get_times_at_indices(Some(&indices))?;
         let conditions = self.required_conditions(&times)?;
         let mask = conditions.iter().map(|c| c.reasons != 0).collect();
-        let values = Self::named_rows(&conditions)
+        let values = self
+            .named_rows(&conditions)
             .into_iter()
             .map(|(name, row)| (name.to_string(), row))
             .collect();
@@ -510,7 +553,8 @@ impl ConstraintEvaluator for SiteConditionsEvaluator {
         let times = ephemeris.get_times_at_indices(time_indices)?;
         let conditions = self.required_conditions(&times)?;
         let n_targets = target_ras.len();
-        Ok(Self::named_rows(&conditions)
+        Ok(self
+            .named_rows(&conditions)
             .into_iter()
             .map(|(name, row)| {
                 (
@@ -531,7 +575,8 @@ impl ConstraintEvaluator for SiteConditionsEvaluator {
         _target_decs: &[f64],
         _time_indices: Option<&[usize]>,
     ) -> PyResult<HashMap<String, Vec<String>>> {
-        let mut value_keys: Vec<String> = Self::named_rows(&[])
+        let mut value_keys: Vec<String> = self
+            .named_rows(&[])
             .into_iter()
             .map(|(name, _)| name.to_string())
             .collect();
@@ -582,6 +627,7 @@ mod tests {
             min_transparency: None,
             max_pwv_mm: None,
             site: None,
+            without_samples: WithoutSamples::Raise,
             samples: Vec::new(),
         }
     }
@@ -812,6 +858,48 @@ mod tests {
             .expect("seeing is covered");
         assert_eq!(conditions[0].reasons, 0);
         assert!(conditions[0].pwv_mm.is_none());
+    }
+
+    #[test]
+    fn passing_without_samples_bypasses_the_limits() {
+        let mut config = limits();
+        config.max_seeing_arcsec = Some(0.8);
+        config.max_pwv_mm = Some(2.0);
+        config.without_samples = WithoutSamples::Pass;
+        let evaluator = SiteConditionsEvaluator {
+            config: config.clone(),
+        };
+        let times: Vec<_> = (0..6).map(|i| at(3, i * 10)).collect();
+        let conditions = evaluator.conditions(&times).expect("bypassed");
+        assert_eq!(conditions.len(), 6);
+        assert!(conditions.iter().all(|c| c.reasons == 0));
+        assert!(evaluator.violations(&times, &conditions).is_empty());
+        let rows = evaluator.named_rows(&conditions);
+        assert_eq!(rows[3].0, "site_conditions_bypassed");
+        assert!(rows[3].1.iter().all(|&flag| flag == 1.0));
+        assert!(rows[0].1.iter().all(|value| value.is_nan()));
+        assert!(evaluator.format_name().contains("without_samples=pass"));
+    }
+
+    #[test]
+    fn passing_without_samples_does_not_excuse_samples_that_fall_short() {
+        let mut config = limits();
+        config.max_seeing_arcsec = Some(0.8);
+        config.without_samples = WithoutSamples::Pass;
+        config.samples.push(SiteConditionSample {
+            seeing_arcsec: Some(0.7),
+            ..sample(at(3, 0), at(3, 30))
+        });
+        let evaluator = SiteConditionsEvaluator { config };
+        let times: Vec<_> = (0..6).map(|i| at(3, i * 10)).collect();
+        // Samples were supplied, so the times they do not cover are an error.
+        let error = evaluator.conditions(&times).expect_err("expired at 3:30");
+        assert!(error.contains("3 of 6 evaluated times"), "{error}");
+        // Where they do cover, the limits are judged as usual.
+        let covered = evaluator.conditions(&times[..3]).expect("covered");
+        let rows = evaluator.named_rows(&covered);
+        assert!(rows[3].1.iter().all(|&flag| flag == 0.0));
+        assert!(rows[0].1.iter().all(|&value| value == 0.7));
     }
 
     #[test]

@@ -2374,10 +2374,20 @@ class SiteConditionsConstraint(RustConstraintMixin):
     conditions to assume as a sample spanning the period; a sample that
     begins later overrides it while valid.
 
+    **Bypassing the limits.** ``without_samples="pass"`` makes the constraint
+    pass at every time when it is evaluated with no samples at all, so a
+    stored constraint can be evaluated before any conditions exist. It is
+    stored with the limits. It applies only when nothing was supplied: once
+    any sample is attached, a time that no valid sample covers raises as
+    above. A bypassed evaluation has ``site_conditions_bypassed`` equal to 1
+    in ``constraint_values``, with every quantity NaN, and the constraint's
+    name carries ``without_samples=pass``.
+
     **Reported values.** ``constraint_values`` on a result holds the
     conditions that were used: ``seeing_arcsec``, ``transparency_rank``
     (0 thin cloud, 1 clear, 2 photometric) and ``pwv_mm`` at each time. A
     quantity with no limit is NaN where no valid sample provides it.
+    ``site_conditions_bypassed`` is 1 where the limits were bypassed, else 0.
 
     The constraint depends only on time, not on the target.
 
@@ -2387,6 +2397,7 @@ class SiteConditionsConstraint(RustConstraintMixin):
         min_transparency: Worst acceptable transparency, optional
         max_pwv_mm: Largest acceptable precipitable water vapour in mm, optional
         site: Identifier of the site the limits apply to, optional
+        without_samples: ``"raise"`` (default) or ``"pass"``; see above
     """
 
     type: Literal["site_conditions"] = "site_conditions"
@@ -2410,6 +2421,11 @@ class SiteConditionsConstraint(RustConstraintMixin):
     )
     site: str | None = Field(
         default=None, description="Identifier of the site the limits apply to"
+    )
+    without_samples: Literal["raise", "pass"] = Field(
+        default="raise",
+        description="What evaluating does when no samples at all were supplied: "
+        "'raise' an error, or 'pass' to bypass the limits",
     )
     # Conditions attached by with_site_conditions. Not a field: they are
     # supplied when evaluating and never serialized.

@@ -1212,12 +1212,13 @@ Site-condition constraint limiting a ground-based observation by seeing,
 transparency and precipitable water vapour (PWV). The limits are independent: set
 one, or any combination.
 
-.. py:class:: SiteConditionsConstraint(max_seeing_arcsec=None, min_transparency=None, max_pwv_mm=None, site=None)
+.. py:class:: SiteConditionsConstraint(max_seeing_arcsec=None, min_transparency=None, max_pwv_mm=None, site=None, without_samples="raise")
 
    :param float max_seeing_arcsec: Largest acceptable seeing, as image full width at half maximum in arcseconds, optional
    :param str min_transparency: Worst acceptable transparency: ``"thin_cloud"``, ``"clear"`` or ``"photometric"``, optional
    :param float max_pwv_mm: Largest acceptable PWV, as column depth in millimetres, optional
    :param str site: Identifier of the site the limits apply to, optional
+   :param str without_samples: What evaluating does when no samples at all were supplied: ``"raise"`` (default) an error, or ``"pass"`` to bypass the limits
 
    At least one limit is required. The constraint is satisfied at a time only when
    every limit that is set is met.
@@ -1298,7 +1299,8 @@ one, or any combination.
       tonight.in_constraint_batch(ephem, ras, decs)
 
    ``constraint.samples`` on a ``SiteConditionsConstraint`` reads what is attached.
-   Evaluated without conditions, the constraint raises (see below). The native
+   Evaluated without conditions, the constraint raises unless it is set to be
+   bypassed then (see below). The native
    ``Constraint.with_site_conditions(samples_json)`` does the same from a JSON
    array of samples.
 
@@ -1331,6 +1333,26 @@ one, or any combination.
       )
       tonight = constraints.with_site_conditions([assumed, *measurements])
 
+   **Bypassing the limits.** ``without_samples="pass"`` makes the constraint pass
+   at every time when it is evaluated with no samples at all, so a stored
+   constraint can be evaluated before any conditions exist. In a combination the
+   other terms then decide. The option is stored with the limits, so each
+   ``SiteConditionsConstraint`` in a tree chooses for itself.
+
+   The bypass applies only when nothing was supplied. Once any sample is attached,
+   a time that no valid sample covers raises as above, so conditions that stop
+   part-way through a night are not mistaken for good ones. A bypassed evaluation
+   says so: ``site_conditions_bypassed`` is 1 in ``constraint_values``, every
+   quantity is NaN, and the constraint's name carries ``without_samples=pass``.
+
+   .. code-block:: python
+
+      limits = SiteConditionsConstraint(max_seeing_arcsec=0.8, without_samples="pass")
+      constraints = limits | SunConstraint(min_angle=45.0)
+
+      constraints.in_constraint_batch(ephem, ras, decs)   # the Sun term alone
+      constraints.with_site_conditions(samples)           # judged against the samples
+
    ``constraint_values`` on a result reports the conditions that were used:
 
    .. list-table::
@@ -1343,6 +1365,8 @@ one, or any combination.
         - The value in force
       * - ``transparency_rank``
         - 0 thin cloud, 1 clear, 2 photometric
+      * - ``site_conditions_bypassed``
+        - 1 where the limits were bypassed for want of any samples, else 0
 
    A quantity with no limit is NaN where no valid sample provides it.
 
@@ -1390,7 +1414,8 @@ one, or any combination.
 
       # JSON form: the limits only, with or without conditions attached
       # {"type": "site_conditions", "max_seeing_arcsec": 0.8,
-      #  "min_transparency": null, "max_pwv_mm": 2.0, "site": "cerro-example"}
+      #  "min_transparency": null, "max_pwv_mm": 2.0, "site": "cerro-example",
+      #  "without_samples": "raise"}
       json_str = night.model_dump_json()
 
 AltAzConstraint
@@ -2648,7 +2673,8 @@ by :py:meth:`evaluate`, :py:meth:`evaluate_batch`, and
      - ``sun_altitude_deg``
      -
    * - ``SiteConditionsConstraint``
-     - ``seeing_arcsec``, ``transparency_rank``, ``pwv_mm``
+     - ``seeing_arcsec``, ``transparency_rank``, ``pwv_mm``,
+       ``site_conditions_bypassed``
      - A quantity with no limit is NaN where no valid sample provides it.
        Evaluating a time where a limit has no valid sample raises
    * - ``MoonPhaseConstraint``
