@@ -989,7 +989,10 @@ combinator.
 status is written as a top-level ``status`` key beside ``expression``, only when
 it is ``"preferred"``. An expression string cannot hold the status of a combinator
 nested deeper in the tree, so ``to_toml()`` raises ``ValueError`` for such a tree
-instead of dropping the preference; use JSON for it.
+instead of dropping the preference; use JSON for it. The same holds for an
+``and`` or ``or`` combinator with a single child: it is written as the
+child alone, so ``to_toml()`` raises ``ValueError`` when its status differs from
+the child's, and otherwise the file reads back as the child with that status.
 
 SunConstraint
 ^^^^^^^^^^^^^

@@ -88,6 +88,22 @@ class _Compiler:
                 "can carry a status. Use JSON for this constraint."
             )
         if isinstance(node, (AndConstraint, OrConstraint, XorConstraint)):
+            # One child compiles to that child alone, so the combinator and its
+            # status are not in the file. That loses nothing while the two
+            # statuses agree. When they differ, reading the file back would
+            # give the child's status to the whole expression: a preference
+            # would become a requirement, or a requirement a preference.
+            if len(node.constraints) == 1:
+                child_status = node.constraints[0].status
+                if child_status != node.status:
+                    raise ValueError(
+                        "TOML cannot represent a one-child "
+                        f"{node.type!r} combinator whose status "
+                        f"({node.status!r}) differs from its child's "
+                        f"({child_status!r}): the expression is written as the "
+                        "child alone, so only one status can be kept. Give both "
+                        "the same status, or use JSON for this constraint."
+                    )
             symbol, level = _LOGICAL_OPERATORS[node.type]
             parts = []
             for child in node.constraints:

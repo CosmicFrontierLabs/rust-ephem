@@ -4,6 +4,7 @@ Required versus preferred status on constraints, through JSON round trips.
 
 import json
 from datetime import datetime, timezone
+from typing import Literal
 
 import numpy as np
 import pytest
@@ -413,3 +414,62 @@ class TestExistingPayloads:
         )
         with pytest.raises(ValueError, match="nested"):
             wrapped.to_toml()
+
+    @pytest.mark.parametrize("combinator", [AndConstraint, OrConstraint])
+    @pytest.mark.parametrize(
+        ("parent_status", "child_status"),
+        [("preferred", "required"), ("required", "preferred")],
+    )
+    def test_toml_refuses_a_one_child_combinator_with_a_different_status(
+        self,
+        combinator: "type[AndConstraint | OrConstraint]",
+        parent_status: Literal["required", "preferred"],
+        child_status: Literal["required", "preferred"],
+    ) -> None:
+        """Written as the child alone, the file could keep only one status."""
+        child = SunConstraint(min_angle=45.0, status=child_status)
+        single = combinator(constraints=[child], status=parent_status)
+        with pytest.raises(ValueError, match="one-child"):
+            single.to_toml()
+        # The same tree one level down, and inside a boresight offset.
+        with pytest.raises(ValueError, match="one-child|nested"):
+            (single | MoonConstraint(min_angle=5.0)).to_toml()
+        with pytest.raises(ValueError, match="one-child|nested"):
+            BoresightOffsetConstraint(constraint=single, yaw_deg=1.0).to_toml()
+
+    @pytest.mark.parametrize("combinator", [AndConstraint, OrConstraint])
+    @pytest.mark.parametrize("status", ["required", "preferred"])
+    def test_toml_one_child_combinator_round_trip_keeps_the_shared_status(
+        self,
+        combinator: "type[AndConstraint | OrConstraint]",
+        status: Literal["required", "preferred"],
+    ) -> None:
+        from rust_ephem.constraint_toml import parse_constraint_toml
+
+        child = SunConstraint(min_angle=45.0, status=status)
+        single = combinator(constraints=[child], status=status)
+        restored = parse_constraint_toml(single.to_toml())
+        assert restored == child
+        assert restored.status == status
+
+    @pytest.mark.parametrize("status", ["required", "preferred"])
+    def test_with_status_changes_no_other_field(self, status: str) -> None:
+        """A threshold with 17 significant digits survives the copy exactly."""
+        angle = 1.1300000000000099
+        original = Constraint.sun_proximity(angle)
+        copy = original.with_status(status)
+        before = json.loads(original.to_json())
+        after = json.loads(copy.to_json())
+        assert after.pop("status") == status
+        before.pop("status", None)
+        assert after == before
+        assert after["min_angle"] == angle
+
+        nested = Constraint.and_(
+            Constraint.sun_proximity(angle), Constraint.moon_proximity(angle)
+        ).with_status(status)
+        children = json.loads(nested.to_json())["constraints"]
+        assert [child["min_angle"] for child in children] == [angle, angle]
+        assert json.loads(Constraint.from_json(nested.to_json()).to_json()) == (
+            json.loads(nested.to_json())
+        )
