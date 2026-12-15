@@ -2342,12 +2342,19 @@ class SkyBrightnessSample(BaseModel):
 
     A sample ties brightness values to a band, a period of validity and,
     optionally, a direction. It is valid over the half-open interval
-    ``valid_from <= t < valid_until``.
+    ``valid_from <= t < valid_until``. Either bound may be left out: without
+    ``valid_from`` the sample has always been valid, and without
+    ``valid_until`` it never expires. A sample with neither, and no
+    direction, is a baseline that holds for every target and time, such as
+    the sky to assume when nothing has been measured; any sample with a
+    ``valid_from`` overrides it while valid.
 
     Attributes:
-        valid_from: Start of validity (inclusive). Must be timezone-aware.
-        valid_until: End of validity (exclusive). Must be timezone-aware and
-            later than ``valid_from``.
+        valid_from: Start of validity (inclusive), optional. Must be
+            timezone-aware. Left out, the sample has always been valid.
+        valid_until: End of validity (exclusive), optional. Must be
+            timezone-aware and later than ``valid_from``. Left out, the sample
+            never expires.
         band: Observing band the values are in. Compared exactly with the
             constraint's ``band``; a sample in another band is ignored.
         sky_mag_arcsec2: Total sky surface brightness in mag/arcsec². Used by
@@ -2367,11 +2374,15 @@ class SkyBrightnessSample(BaseModel):
             caller; it does not affect evaluation.
     """
 
-    valid_from: AwareDatetime = Field(
-        ..., description="Start of validity (inclusive), timezone-aware"
+    valid_from: AwareDatetime | None = Field(
+        default=None,
+        description="Start of validity (inclusive), timezone-aware; "
+        "omitted, the sample has always been valid",
     )
-    valid_until: AwareDatetime = Field(
-        ..., description="End of validity (exclusive), timezone-aware"
+    valid_until: AwareDatetime | None = Field(
+        default=None,
+        description="End of validity (exclusive), timezone-aware; "
+        "omitted, the sample never expires",
     )
     band: str = Field(..., min_length=1, description="Observing band of the values")
     sky_mag_arcsec2: float | None = Field(
@@ -2423,8 +2434,11 @@ class SkyBrightnessSample(BaseModel):
         # compared by Python on their wall-clock fields, ignoring ``fold``, so
         # a period across the end of daylight saving time would otherwise look
         # reversed (and a reversed one valid).
-        if self.valid_until.astimezone(timezone.utc) <= self.valid_from.astimezone(
-            timezone.utc
+        if (
+            self.valid_from is not None
+            and self.valid_until is not None
+            and self.valid_until.astimezone(timezone.utc)
+            <= self.valid_from.astimezone(timezone.utc)
         ):
             raise ValueError("valid_until must be later than valid_from")
         if (
@@ -2511,8 +2525,9 @@ class SkyBackgroundConstraint(RustConstraintMixin):
     This holds for every evaluation method and inside a combination. A
     violation therefore always means the sky brightness was supplied and was
     too bright. To evaluate where no measurement exists yet, supply the sky to
-    assume as a sample spanning the period with no direction; a sample that
-    begins later overrides it while valid.
+    assume as a sample with no ``valid_from``, ``valid_until`` or direction.
+    It never expires, and any sample with a ``valid_from`` overrides it while
+    valid and covering the target.
 
     The values used are reported in ``constraint_values`` as
     ``sky_mag_arcsec2``, ``sky_brightness``, ``zodi_brightness`` and

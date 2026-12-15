@@ -1346,10 +1346,10 @@ reference, or both.
    The library does not model sky brightness here. For a library-calculated
    scattered-light to zodiacal ratio, see :py:class:`StrayLightConstraint`.
 
-.. py:class:: SkyBrightnessSample(valid_from, valid_until, band, sky_mag_arcsec2=None, sky_brightness=None, zodi_brightness=None, ra_deg=None, dec_deg=None, radius_deg=None, source=None)
+.. py:class:: SkyBrightnessSample(band, valid_from=None, valid_until=None, sky_mag_arcsec2=None, sky_brightness=None, zodi_brightness=None, ra_deg=None, dec_deg=None, radius_deg=None, source=None)
 
-   :param datetime valid_from: Start of validity, inclusive. Must be timezone-aware.
-   :param datetime valid_until: End of validity, exclusive. Must be timezone-aware and later than ``valid_from``.
+   :param datetime valid_from: Start of validity, inclusive, optional. Must be timezone-aware. Left out, the sample has always been valid.
+   :param datetime valid_until: End of validity, exclusive, optional. Must be timezone-aware and later than ``valid_from``. Left out, the sample never expires.
    :param str band: Observing band the values are in
    :param float sky_mag_arcsec2: Total sky surface brightness in mag/arcsec², optional
    :param float sky_brightness: Total sky surface brightness in the constraint's ``brightness_unit``, optional
@@ -1365,13 +1365,15 @@ reference, or both.
    **Dependence on band, time and direction.** A sample is used only if
 
    * its ``band`` equals the constraint's exactly,
-   * the evaluated time lies in ``valid_from <= t < valid_until``, and
+   * the evaluated time lies in ``valid_from <= t < valid_until``, where a bound
+     left out does not limit it, and
    * when it carries a direction, the target lies within ``radius_deg`` of it. A
      sample without a direction applies to every target.
 
    Among the samples that qualify and provide a quantity, the one whose validity
-   began most recently wins, and a tie goes to the later one in the list. Each
-   quantity is resolved independently. The constraint depends on the target only
+   began most recently wins, and a tie goes to the later one in the list. A
+   sample with no ``valid_from`` began before any that has one, so a dated sample
+   always overrides a baseline. Each quantity is resolved independently. The constraint depends on the target only
    when some sample carries a direction.
 
    **Supplying sky brightness at evaluation time.** The constraint holds limits
@@ -1419,17 +1421,18 @@ reference, or both.
 
    To evaluate part of a period, pass ``times`` or ``indices`` that the samples
    cover. To evaluate where no measurement exists yet, supply the sky to assume
-   as a sample that spans the period and carries no direction. A sample that
-   begins later takes precedence while it is valid and covers the target, so
-   measurements override the assumption as they arrive:
+   as a baseline: a sample with no ``valid_from``, ``valid_until`` or direction.
+   It never expires, so it cannot lapse without being replaced, and any sample
+   with a ``valid_from`` takes precedence while it is valid and covers the
+   target, so measurements override the assumption as they arrive:
 
    .. code-block:: python
 
-      assumed = SkyBrightnessSample(
-          valid_from=semester_start, valid_until=semester_end, band="V",
-          sky_mag_arcsec2=21.5, source="model",
-      )
-      tonight = constraints.with_sky_brightness([assumed, *measurements])
+      baseline = SkyBrightnessSample(band="V", sky_mag_arcsec2=21.5, source="model")
+      tonight = constraints.with_sky_brightness([baseline, *measurements])
+
+   A baseline is a sample like any other, so with one attached the constraint is
+   never bypassed, and it raises only for a value the baseline leaves out.
 
    ``constraint_values`` on a result reports the values that were used:
    ``sky_mag_arcsec2``, ``sky_brightness``, ``zodi_brightness`` and

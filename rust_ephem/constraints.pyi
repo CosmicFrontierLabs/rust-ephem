@@ -395,8 +395,8 @@ class SolarRollConstraint(RustConstraintMixin):
     roll_deg: float | None = None
 
 class SkyBrightnessSample(BaseModel):
-    valid_from: datetime
-    valid_until: datetime
+    valid_from: datetime | None = None
+    valid_until: datetime | None = None
     band: str
     sky_mag_arcsec2: float | None = None
     sky_brightness: float | None = None

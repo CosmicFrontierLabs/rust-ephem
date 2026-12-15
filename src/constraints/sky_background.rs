@@ -42,15 +42,19 @@ pub enum WithoutSamples {
 
 /// One measured or modelled sky brightness in a band.
 ///
-/// Valid over the half-open interval `valid_from <= t < valid_until`. When
+/// Valid over the half-open interval `valid_from <= t < valid_until`. Either
+/// bound may be left out: without `valid_from` it has always been valid, and
+/// without `valid_until` it never expires. When
 /// `ra_deg`, `dec_deg` and `radius_deg` are given, it applies only to targets
 /// within `radius_deg` of that direction; otherwise it applies to any target.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SkyBrightnessSample {
     /// Start of validity (inclusive).
-    pub valid_from: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_from: Option<DateTime<Utc>>,
     /// End of validity (exclusive).
-    pub valid_until: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_until: Option<DateTime<Utc>>,
     /// Observing band the values are in.
     pub band: String,
     /// Total sky surface brightness in mag/arcsec².
@@ -156,7 +160,10 @@ impl SkyBackgroundConfig {
         }
         for (index, sample) in self.samples.iter().enumerate() {
             let fail = |message: &str| Err(format!("samples[{index}]: {message}"));
-            if sample.valid_until <= sample.valid_from {
+            if matches!(
+                (sample.valid_from, sample.valid_until),
+                (Some(from), Some(until)) if until <= from
+            ) {
                 return fail("valid_until must be later than valid_from");
             }
             if sample.band.trim().is_empty() {
@@ -306,12 +313,16 @@ impl SkyBackgroundEvaluator {
         dec: f64,
         quantity: impl Fn(&SkyBrightnessSample) -> Option<f64>,
     ) -> Option<f64> {
-        let mut best: Option<(DateTime<Utc>, f64)> = None;
+        // A sample with no `valid_from` began before any that has one, so a
+        // dated sample always overrides it: `None < Some(_)`.
+        let mut best: Option<(Option<DateTime<Utc>>, f64)> = None;
         for sample in &self.config.samples {
             if sample.band != self.config.band {
                 continue;
             }
-            if *time < sample.valid_from || *time >= sample.valid_until {
+            if sample.valid_from.is_some_and(|from| *time < from)
+                || sample.valid_until.is_some_and(|until| *time >= until)
+            {
                 continue;
             }
             if let (Some(sample_ra), Some(sample_dec), Some(radius)) =
@@ -711,8 +722,8 @@ mod tests {
 
     fn sample(band: &str) -> SkyBrightnessSample {
         SkyBrightnessSample {
-            valid_from: at(3),
-            valid_until: at(5),
+            valid_from: Some(at(3)),
+            valid_until: Some(at(5)),
             band: band.to_string(),
             sky_mag_arcsec2: None,
             sky_brightness: None,
@@ -1034,6 +1045,54 @@ mod tests {
         let rows = evaluator.named_rows(&[sky(&config, at(4), 0.0, 0.0)]);
         assert_eq!(rows[4].1, vec![0.0]);
         assert_eq!(rows[0].1, vec![22.0]);
+    }
+
+    #[test]
+    fn a_sample_without_bounds_never_expires() {
+        let mut config = mag_limit(21.0);
+        // A measurement for 3:00 to 5:00 near one field, then a baseline with
+        // no validity period and no direction, listed after it.
+        config.samples.push(SkyBrightnessSample {
+            sky_mag_arcsec2: Some(19.5),
+            ra_deg: Some(10.0),
+            dec_deg: Some(20.0),
+            radius_deg: Some(5.0),
+            ..sample("V")
+        });
+        config.samples.push(SkyBrightnessSample {
+            valid_from: None,
+            valid_until: None,
+            sky_mag_arcsec2: Some(21.5),
+            ..sample("V")
+        });
+        let far = Utc.with_ymd_and_hms(2090, 1, 1, 0, 0, 0).unwrap();
+        let long_ago = Utc.with_ymd_and_hms(1990, 1, 1, 0, 0, 0).unwrap();
+        for time in [long_ago, at(2), at(5), far] {
+            let result = sky(&config, time, 10.0, 20.0);
+            assert_eq!(result.sky_mag_arcsec2, Some(21.5));
+            assert_eq!(result.reasons, 0);
+        }
+        // The dated measurement overrides the baseline while it is valid and
+        // covers the target.
+        assert_eq!(sky(&config, at(4), 10.0, 20.0).reasons, TOO_BRIGHT);
+        assert_eq!(sky(&config, at(4), 190.0, -20.0).reasons, 0);
+    }
+
+    #[test]
+    fn a_sample_can_be_open_at_one_end() {
+        let mut config = mag_limit(21.0);
+        config.samples.push(SkyBrightnessSample {
+            valid_until: None,
+            sky_mag_arcsec2: Some(22.0),
+            ..sample("V")
+        });
+        assert_eq!(sky(&config, at(2), 0.0, 0.0).reasons, SKY_MAG_MISSING);
+        assert_eq!(sky(&config, at(23), 0.0, 0.0).reasons, 0);
+
+        config.samples[0].valid_from = None;
+        config.samples[0].valid_until = Some(at(5));
+        assert_eq!(sky(&config, at(0), 0.0, 0.0).reasons, 0);
+        assert_eq!(sky(&config, at(5), 0.0, 0.0).reasons, SKY_MAG_MISSING);
     }
 
     #[test]

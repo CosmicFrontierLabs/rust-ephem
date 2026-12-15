@@ -656,6 +656,156 @@ class TestCannotBeEvaluated:
         assert _evaluate(constraint, night, 200.0, -30.0).all_satisfied
 
 
+class TestBaselineThatCannotExpire:
+    """A sample with no validity period or direction holds everywhere, always."""
+
+    def _baseline(self) -> SkyBrightnessSample:
+        return SkyBrightnessSample(band="V", sky_mag_arcsec2=21.5, source="model")
+
+    def test_bounds_are_optional(self) -> None:
+        baseline = self._baseline()
+        assert baseline.valid_from is None and baseline.valid_until is None
+        assert baseline.model_dump(mode="json", exclude_none=True) == {
+            "band": "V",
+            "sky_mag_arcsec2": 21.5,
+            "source": "model",
+        }
+        # A value is still required, and a bound given must still be aware.
+        with pytest.raises(ValidationError):
+            SkyBrightnessSample(band="V")
+        with pytest.raises(ValidationError):
+            SkyBrightnessSample(
+                band="V", valid_from=datetime(2024, 3, 20, 3), sky_mag_arcsec2=21.5
+            )
+
+    def test_covers_any_time_and_target(self, ensure_planetary_data: None) -> None:
+        constraint = _mag_limit(self._baseline())
+        for year in (1995, 2024, 2060):
+            begin = datetime(year, 6, 1, 3, tzinfo=timezone.utc)
+            ephemeris = rust_ephem.GroundEphemeris(
+                latitude=34.0,
+                longitude=-118.0,
+                height=100.0,
+                begin=begin,
+                end=begin + HOUR,
+                step_size=600,
+            )
+            for ra, dec in ((10.0, 20.0), (200.0, -60.0)):
+                result = _evaluate(constraint, ephemeris, ra, dec)
+                assert result.all_satisfied
+                np.testing.assert_array_equal(_value(result, "sky_mag_arcsec2"), 21.5)
+                assert not _value(result, "sky_background_bypassed").any()
+
+    def test_any_dated_sample_overrides_it(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        measured = _sample(
+            1.0,
+            2.0,
+            sky_mag_arcsec2=19.5,
+            ra_deg=10.0,
+            dec_deg=20.0,
+            radius_deg=5.0,
+            source="measured",
+        )
+        hours = np.arange(25) / 6.0
+        measured_hour = (hours >= 1.0) & (hours < 2.0)
+        # The order the samples are listed in does not matter.
+        for samples in ([self._baseline(), measured], [measured, self._baseline()]):
+            constraint = _mag_limit(*samples)
+            result = _evaluate(constraint, night)
+            np.testing.assert_array_equal(
+                np.asarray(result.constraint_array, dtype=bool), measured_hour
+            )
+            np.testing.assert_array_equal(
+                _value(result, "sky_mag_arcsec2"), np.where(measured_hour, 19.5, 21.5)
+            )
+            # A target away from the measured patch keeps the baseline.
+            assert _evaluate(constraint, night, 200.0, -30.0).all_satisfied
+
+    def test_a_sample_from_long_ago_still_overrides_it(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        old = SkyBrightnessSample(
+            valid_from=datetime(1990, 1, 1, tzinfo=timezone.utc),
+            valid_until=NIGHT_START + 6 * HOUR,
+            band="V",
+            sky_mag_arcsec2=19.0,
+        )
+        result = _evaluate(_mag_limit(self._baseline(), old), night)
+        np.testing.assert_array_equal(_value(result, "sky_mag_arcsec2"), 19.0)
+
+    def test_two_baselines_the_later_listed_wins(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        dark = SkyBrightnessSample(band="V", sky_mag_arcsec2=22.0)
+        bright = SkyBrightnessSample(band="V", sky_mag_arcsec2=19.0)
+        assert not _evaluate(_mag_limit(dark, bright), night).all_satisfied
+        assert _evaluate(_mag_limit(bright, dark), night).all_satisfied
+
+    def test_one_open_end(self, night: rust_ephem.GroundEphemeris) -> None:
+        from_now_on = SkyBrightnessSample(
+            valid_from=NIGHT_START + HOUR, band="V", sky_mag_arcsec2=22.0
+        )
+        with pytest.raises(ValueError, match="at 6 of 25 evaluated times"):
+            _evaluate(_mag_limit(from_now_on), night)
+        until_then = SkyBrightnessSample(
+            valid_until=NIGHT_START + HOUR, band="V", sky_mag_arcsec2=22.0
+        )
+        with pytest.raises(ValueError, match="at 19 of 25 evaluated times"):
+            _evaluate(_mag_limit(until_then), night)
+        # Together they cover the night.
+        assert _evaluate(_mag_limit(until_then, from_now_on), night).all_satisfied
+
+    def test_a_value_the_baseline_leaves_out_still_raises(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        with pytest.raises(
+            ValueError, match="provides sky_brightness, zodi_brightness"
+        ):
+            _evaluate(_ratio_limit(self._baseline()), night)
+
+    def test_a_baseline_in_another_band_is_ignored(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        red = SkyBrightnessSample(band="R", sky_mag_arcsec2=22.0)
+        with pytest.raises(ValueError, match="no valid V sample"):
+            _evaluate(_mag_limit(red), night)
+
+    def test_a_directional_baseline_covers_only_its_field(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        field = SkyBrightnessSample(
+            band="V", sky_mag_arcsec2=22.0, ra_deg=10.0, dec_deg=20.0, radius_deg=5.0
+        )
+        assert _evaluate(_mag_limit(field), night, 10.0, 20.0).all_satisfied
+        with pytest.raises(ValueError, match="at ra=200, dec=-30"):
+            _evaluate(_mag_limit(field), night, 200.0, -30.0)
+
+    def test_a_baseline_counts_as_samples_supplied(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        """With a baseline the limits are judged, never bypassed."""
+        limits = SkyBackgroundConstraint(
+            band="V", min_sky_mag_arcsec2=21.0, without_samples="pass"
+        )
+        bright = limits.with_sky_brightness(
+            [SkyBrightnessSample(band="V", sky_mag_arcsec2=19.0)]
+        )
+        result = _evaluate(bright, night)
+        assert not result.all_satisfied
+        assert not _value(result, "sky_background_bypassed").any()
+
+    def test_native_takes_a_baseline(self, night: rust_ephem.GroundEphemeris) -> None:
+        native = Constraint.from_json(_mag_limit().model_dump_json())
+        dark = native.with_sky_brightness(
+            json.dumps([{"band": "V", "sky_mag_arcsec2": 22.0}])
+        )
+        assert not dark.in_constraint_batch(night, [10.0], [20.0]).any()
+        same = native.with_sky_brightness(_samples_json([self._baseline()]))
+        assert not same.in_constraint_batch(night, [10.0], [20.0]).any()
+
+
 class TestBypassWithoutSamples:
     """without_samples="pass" skips the limits when nothing was supplied."""
 
