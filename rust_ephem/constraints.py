@@ -2517,7 +2517,18 @@ class SkyBackgroundConstraint(RustConstraintMixin):
     The values used are reported in ``constraint_values`` as
     ``sky_mag_arcsec2``, ``sky_brightness``, ``zodi_brightness`` and
     ``sky_zodi_ratio``. A value that no limit needs is NaN where no valid
-    sample provides it.
+    sample provides it. ``sky_background_bypassed`` is 1 where the limits
+    were bypassed, else 0.
+
+    **Bypassing the limits.** ``without_samples="pass"`` makes the constraint
+    pass for every target and time when it is evaluated with no samples at
+    all, so a stored constraint can be evaluated before any sky brightness
+    exists. It is stored with the limits. It applies only when nothing was
+    supplied: once any sample is attached, a target and time that no usable
+    sample covers raises as above. A bypassed evaluation has
+    ``sky_background_bypassed`` equal to 1 in ``constraint_values``, with
+    every value NaN, and the constraint's name carries
+    ``without_samples=pass``.
 
     Attributes:
         type: Always "sky_background"
@@ -2527,6 +2538,7 @@ class SkyBackgroundConstraint(RustConstraintMixin):
         zodi_reference: "sample" or "constant": where the denominator comes from
         zodi_reference_brightness: The constant reference, in ``brightness_unit``
         brightness_unit: Linear surface-brightness unit of the ratio's inputs
+        without_samples: ``"raise"`` (default) or ``"pass"``; see above
     """
 
     type: Literal["sky_background"] = "sky_background"
@@ -2561,6 +2573,11 @@ class SkyBackgroundConstraint(RustConstraintMixin):
         default=None,
         description="Linear surface-brightness unit of sky_brightness, "
         "zodi_brightness and zodi_reference_brightness, e.g. 'MJy/sr'",
+    )
+    without_samples: Literal["raise", "pass"] = Field(
+        default="raise",
+        description="What evaluating does when no samples at all were supplied: "
+        "'raise' an error, or 'pass' to bypass the limits",
     )
     # Sky brightness attached by with_sky_brightness. Not a field: it is
     # supplied when evaluating and never serialized.

@@ -414,6 +414,7 @@ class SkyBackgroundConstraint(RustConstraintMixin):
     zodi_reference: Literal["sample", "constant"] = "sample"
     zodi_reference_brightness: float | None = None
     brightness_unit: str | None = None
+    without_samples: Literal["raise", "pass"] = "raise"
     @property
     def samples(self) -> tuple[SkyBrightnessSample, ...]: ...
 

@@ -1274,7 +1274,7 @@ Sky-background constraint giving the maximum tolerable sky surface brightness in
 one band, as a surface brightness in mag/arcsec², as a multiple of a zodiacal-light
 reference, or both.
 
-.. py:class:: SkyBackgroundConstraint(band, min_sky_mag_arcsec2=None, max_zodi_ratio=None, zodi_reference="sample", zodi_reference_brightness=None, brightness_unit=None)
+.. py:class:: SkyBackgroundConstraint(band, min_sky_mag_arcsec2=None, max_zodi_ratio=None, zodi_reference="sample", zodi_reference_brightness=None, brightness_unit=None, without_samples="raise")
 
    :param str band: Observing band the limits are stated in
    :param float min_sky_mag_arcsec2: Sky no brighter than this many mag/arcsec², optional
@@ -1282,6 +1282,7 @@ reference, or both.
    :param str zodi_reference: ``"sample"`` (default) or ``"constant"``: how the reference is obtained
    :param float zodi_reference_brightness: The constant reference, in ``brightness_unit``
    :param str brightness_unit: Linear surface-brightness unit of the ratio's inputs, for example ``"MJy/sr"``. Required with ``max_zodi_ratio``.
+   :param str without_samples: What evaluating does when no samples at all were supplied: ``"raise"`` (default) an error, or ``"pass"`` to bypass the limits
 
    At least one limit is required.
 
@@ -1392,7 +1393,8 @@ reference, or both.
       tonight.in_constraint_batch(ephem, ras, decs)
 
    ``constraint.samples`` on a ``SkyBackgroundConstraint`` reads what is attached.
-   Evaluated without samples, the constraint raises (see below). The native
+   Evaluated without samples, the constraint raises unless it is set to be
+   bypassed then (see below). The native
    ``Constraint.with_sky_brightness(samples_json)`` does the same from a JSON
    array of samples.
 
@@ -1432,7 +1434,30 @@ reference, or both.
    ``constraint_values`` on a result reports the values that were used:
    ``sky_mag_arcsec2``, ``sky_brightness``, ``zodi_brightness`` and
    ``sky_zodi_ratio``. A value that no limit needs is NaN where no valid sample
-   provides it.
+   provides it. ``sky_background_bypassed`` is 1 where the limits were bypassed
+   for want of any samples, else 0.
+
+   **Bypassing the limits.** ``without_samples="pass"`` makes the constraint pass
+   for every target and time when it is evaluated with no samples at all, so a
+   stored constraint can be evaluated before any sky brightness exists. In a
+   combination the other terms then decide. The option is stored with the limits,
+   so each ``SkyBackgroundConstraint`` in a tree chooses for itself.
+
+   The bypass applies only when nothing was supplied. Once any sample is attached,
+   a target and time that no usable sample covers raises as above, so samples
+   that stop part-way through a night are not mistaken for a dark sky. A bypassed
+   evaluation says so: ``sky_background_bypassed`` is 1 in ``constraint_values``,
+   every value is NaN, and the constraint's name carries ``without_samples=pass``.
+
+   .. code-block:: python
+
+      limits = SkyBackgroundConstraint(
+          band="V", min_sky_mag_arcsec2=21.0, without_samples="pass"
+      )
+      constraints = limits | SunConstraint(min_angle=45.0)
+
+      constraints.in_constraint_batch(ephem, ras, decs)   # the Sun term alone
+      constraints.with_sky_brightness(samples)            # judged against the samples
 
    There is no ``Constraint.sky_background`` factory; build the native constraint
    with ``Constraint.from_json`` and attach samples with
@@ -1483,7 +1508,8 @@ reference, or both.
       # JSON form: the limits only, with or without samples attached
       # {"type": "sky_background", "band": "F184", "min_sky_mag_arcsec2": null,
       #  "max_zodi_ratio": 2.0, "zodi_reference": "sample",
-      #  "zodi_reference_brightness": null, "brightness_unit": "MJy/sr"}
+      #  "zodi_reference_brightness": null, "brightness_unit": "MJy/sr",
+      #  "without_samples": "raise"}
       json_str = field.model_dump_json()
 
 OrbitRamConstraint
@@ -2689,7 +2715,7 @@ by :py:meth:`evaluate`, :py:meth:`evaluate_batch`, and
      -
    * - ``SkyBackgroundConstraint``
      - ``sky_mag_arcsec2``, ``sky_brightness``, ``zodi_brightness``,
-       ``sky_zodi_ratio``
+       ``sky_zodi_ratio``, ``sky_background_bypassed``
      - A value that no limit needs is NaN where no valid sample provides it.
        Evaluating where a limit has no usable sample raises
    * - ``EarthLimbConstraint``

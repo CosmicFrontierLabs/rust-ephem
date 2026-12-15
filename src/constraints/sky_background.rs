@@ -29,6 +29,17 @@ pub enum SampleSource {
     Model,
 }
 
+/// What evaluating does when no samples at all were supplied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WithoutSamples {
+    /// Evaluating is an error.
+    #[default]
+    Raise,
+    /// The constraint is bypassed: it is satisfied for every target and time.
+    Pass,
+}
+
 /// One measured or modelled sky brightness in a band.
 ///
 /// Valid over the half-open interval `valid_from <= t < valid_until`. When
@@ -88,6 +99,11 @@ pub struct SkyBackgroundConfig {
     /// and `zodi_reference_brightness`, for example "MJy/sr".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brightness_unit: Option<String>,
+    /// What evaluating does when no samples at all were supplied. Once any
+    /// sample is supplied, a target and time that none covers is always an
+    /// error.
+    #[serde(default)]
+    pub without_samples: WithoutSamples,
     /// Measured or modelled sky brightness to evaluate the limits against.
     #[serde(default)]
     pub samples: Vec<SkyBrightnessSample>,
@@ -315,7 +331,23 @@ impl SkyBackgroundEvaluator {
         best.map(|(_, value)| value)
     }
 
+    /// Whether the limits are skipped because no samples were supplied and
+    /// the constraint is set to pass then.
+    fn bypassed(&self) -> bool {
+        self.config.samples.is_empty() && self.config.without_samples == WithoutSamples::Pass
+    }
+
     fn sky_at(&self, time: &DateTime<Utc>, ra: f64, dec: f64) -> Sky {
+        if self.bypassed() {
+            // Nothing is judged: no values and no limit unmet.
+            return Sky {
+                sky_mag_arcsec2: None,
+                sky_brightness: None,
+                zodi_brightness: None,
+                ratio: None,
+                reasons: 0,
+            };
+        }
         let sky_mag_arcsec2 = self.value_at(time, ra, dec, |s| s.sky_mag_arcsec2);
         let sky_brightness = self.value_at(time, ra, dec, |s| s.sky_brightness);
         let zodi_brightness = match self.config.zodi_reference {
@@ -419,7 +451,9 @@ impl SkyBackgroundEvaluator {
             )
         };
         let given = if self.config.samples.is_empty() {
-            "no sky brightness was supplied".to_string()
+            "no sky brightness was supplied (set without_samples=\"pass\" to bypass \
+             the limits then)"
+                .to_string()
         } else {
             format!(
                 "the {} supplied sample(s) do not cover them",
@@ -494,6 +528,9 @@ impl SkyBackgroundEvaluator {
         if let Some(limit) = self.config.max_zodi_ratio {
             parts.push(format!("max_zodi_ratio={limit}"));
         }
+        if self.config.without_samples == WithoutSamples::Pass {
+            parts.push("without_samples=pass".to_string());
+        }
         format!("SkyBackgroundConstraint({})", parts.join(", "))
     }
 
@@ -501,8 +538,11 @@ impl SkyBackgroundEvaluator {
     ///
     /// A quantity a limit needs always has a value, since evaluating a cell
     /// without one is an error. A quantity no limit needs is NaN where no
-    /// valid sample provides it.
-    fn named_rows(row: &[Sky]) -> [(&'static str, Vec<f64>); 4] {
+    /// valid sample provides it. `sky_background_bypassed` is 1 where the
+    /// limits were skipped because no samples were supplied, and every value
+    /// is NaN there.
+    fn named_rows(&self, row: &[Sky]) -> [(&'static str, Vec<f64>); 5] {
+        let bypassed = f64::from(u8::from(self.bypassed()));
         let value = |get: fn(&Sky) -> Option<f64>| -> Vec<f64> {
             row.iter().map(|sky| get(sky).unwrap_or(f64::NAN)).collect()
         };
@@ -511,6 +551,7 @@ impl SkyBackgroundEvaluator {
             ("sky_brightness", value(|sky| sky.sky_brightness)),
             ("zodi_brightness", value(|sky| sky.zodi_brightness)),
             ("sky_zodi_ratio", value(|sky| sky.ratio)),
+            ("sky_background_bypassed", vec![bypassed; row.len()]),
         ]
     }
 }
@@ -594,7 +635,8 @@ impl ConstraintEvaluator for SkyBackgroundEvaluator {
             let mut uncovered = Uncovered::default();
             let row = self.row(&times, 0.0, 0.0, &mut uncovered);
             self.checked(&uncovered)?;
-            return Ok(Self::named_rows(&row)
+            return Ok(self
+                .named_rows(&row)
                 .into_iter()
                 .map(|(name, cells)| {
                     (
@@ -609,7 +651,7 @@ impl ConstraintEvaluator for SkyBackgroundEvaluator {
         let mut values: HashMap<String, Array2<f64>> = HashMap::new();
         let mut uncovered = Uncovered::default();
         for (target, (&ra, &dec)) in target_ras.iter().zip(target_decs).enumerate() {
-            for (name, cells) in Self::named_rows(&self.row(&times, ra, dec, &mut uncovered)) {
+            for (name, cells) in self.named_rows(&self.row(&times, ra, dec, &mut uncovered)) {
                 let array = values
                     .entry(name.to_string())
                     .or_insert_with(|| Array2::from_elem(shape, f64::NAN));
@@ -633,7 +675,8 @@ impl ConstraintEvaluator for SkyBackgroundEvaluator {
         _target_decs: &[f64],
         _time_indices: Option<&[usize]>,
     ) -> PyResult<HashMap<String, Vec<String>>> {
-        let mut value_keys: Vec<String> = Self::named_rows(&[])
+        let mut value_keys: Vec<String> = self
+            .named_rows(&[])
             .into_iter()
             .map(|(name, _)| name.to_string())
             .collect();
@@ -689,6 +732,7 @@ mod tests {
             zodi_reference: ZodiReference::Sample,
             zodi_reference_brightness: None,
             brightness_unit: None,
+            without_samples: WithoutSamples::Raise,
             samples: Vec::new(),
         }
     }
@@ -701,6 +745,7 @@ mod tests {
             zodi_reference: ZodiReference::Sample,
             zodi_reference_brightness: None,
             brightness_unit: Some("MJy/sr".to_string()),
+            without_samples: WithoutSamples::Raise,
             samples: Vec::new(),
         }
     }
@@ -948,6 +993,47 @@ mod tests {
         let result = sky(&config, at(4), 0.0, 0.0);
         assert_eq!(result.reasons, 0);
         assert!(result.sky_brightness.is_none() && result.ratio.is_none());
+    }
+
+    #[test]
+    fn passing_without_samples_bypasses_the_limits() {
+        let mut config = ratio_limit(2.0);
+        config.min_sky_mag_arcsec2 = Some(21.0);
+        config.without_samples = WithoutSamples::Pass;
+        assert!(covered(&config, &[(3, 0.0, 0.0), (9, 190.0, -20.0)]).is_ok());
+        let result = sky(&config, at(4), 0.0, 0.0);
+        assert_eq!(result.reasons, 0);
+        assert!(result.sky_mag_arcsec2.is_none() && result.ratio.is_none());
+        let evaluator = SkyBackgroundEvaluator {
+            config: config.clone(),
+        };
+        let rows = evaluator.named_rows(&[result, result]);
+        assert_eq!(rows[4].0, "sky_background_bypassed");
+        assert_eq!(rows[4].1, vec![1.0, 1.0]);
+        assert!(rows[0].1.iter().all(|value| value.is_nan()));
+        assert!(evaluator.format_name().contains("without_samples=pass"));
+    }
+
+    #[test]
+    fn passing_without_samples_does_not_excuse_samples_that_fall_short() {
+        let mut config = mag_limit(21.0);
+        config.without_samples = WithoutSamples::Pass;
+        // Valid from 3:00 (inclusive) to 5:00 (exclusive).
+        config.samples.push(SkyBrightnessSample {
+            sky_mag_arcsec2: Some(22.0),
+            ..sample("V")
+        });
+        // Samples were supplied, so a time they do not cover is an error.
+        let error = covered(&config, &[(4, 0.0, 0.0), (5, 0.0, 0.0)]).expect_err("expired");
+        assert!(error.contains("1 of 2 evaluated times"), "{error}");
+        // Where they do cover, the limit is judged as usual.
+        assert!(covered(&config, &[(4, 0.0, 0.0)]).is_ok());
+        let evaluator = SkyBackgroundEvaluator {
+            config: config.clone(),
+        };
+        let rows = evaluator.named_rows(&[sky(&config, at(4), 0.0, 0.0)]);
+        assert_eq!(rows[4].1, vec![0.0]);
+        assert_eq!(rows[0].1, vec![22.0]);
     }
 
     #[test]
