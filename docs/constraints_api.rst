@@ -1212,13 +1212,12 @@ Site-condition constraint limiting a ground-based observation by seeing,
 transparency and precipitable water vapour (PWV). The limits are independent: set
 one, or any combination.
 
-.. py:class:: SiteConditionsConstraint(max_seeing_arcsec=None, min_transparency=None, max_pwv_mm=None, site=None, samples=[])
+.. py:class:: SiteConditionsConstraint(max_seeing_arcsec=None, min_transparency=None, max_pwv_mm=None, site=None)
 
    :param float max_seeing_arcsec: Largest acceptable seeing, as image full width at half maximum in arcseconds, optional
    :param str min_transparency: Worst acceptable transparency: ``"thin_cloud"``, ``"clear"`` or ``"photometric"``, optional
    :param float max_pwv_mm: Largest acceptable PWV, as column depth in millimetres, optional
    :param str site: Identifier of the site the limits apply to, optional
-   :param list samples: Measured or forecast conditions, as :py:class:`SiteConditionSample`
 
    At least one limit is required. The constraint is satisfied at a time only when
    every limit that is set is met.
@@ -1254,7 +1253,9 @@ one, or any combination.
    * ``"photometric"``: clear with stable extinction, fit for absolute photometry
 
    **Associating a value with a site and a time of validity.** The library does
-   not measure or forecast the atmosphere. The caller supplies ``samples``:
+   not measure or forecast the atmosphere, and the constraint holds limits only.
+   The caller supplies the conditions when evaluating, with
+   ``with_site_conditions(samples)``, as a list of samples:
 
 .. py:class:: SiteConditionSample(valid_from, valid_until, seeing_arcsec=None, transparency=None, pwv_mm=None, site=None, source=None)
 
@@ -1278,8 +1279,27 @@ one, or any combination.
      sample without a ``site``, or a constraint without one, matches anything. The
      identifier is the caller's own and is not compared with the ephemeris
      location.
-   * **New data.** ``constraint.with_samples(samples)`` returns a copy with the
-     samples replaced and every other field kept.
+   **Supplying conditions at evaluation time.** ``with_site_conditions(samples)``
+   is a method of every constraint model, combinations included. It returns a
+   copy in which every ``SiteConditionsConstraint``, at any depth, is judged
+   against the samples; they replace any attached before, and a constraint with
+   no site-condition limits comes back as an unchanged copy. The samples are not
+   fields: they are never written to JSON or TOML, and a constraint whose JSON
+   carries ``samples`` is rejected. Limits can therefore be stored as part of a
+   larger constraint and given each night's conditions after loading:
+
+   .. code-block:: python
+
+      stored = (limits | SunConstraint(min_angle=45.0)).model_dump_json()
+
+      constraints = CombinedConstraintConfig.validate_json(stored)
+      tonight = constraints.with_site_conditions(samples)
+      tonight.in_constraint_batch(ephem, ras, decs)
+
+   ``constraint.samples`` on a ``SiteConditionsConstraint`` reads what is attached.
+   Evaluated without conditions, every limit is missing (see below). The native
+   ``Constraint.with_site_conditions(samples_json)`` does the same from a JSON
+   array of samples.
 
    **Missing or expired samples.** A limit can only be established by a valid
    sample. Where a limit is set and no sample provides that quantity (none was
@@ -1309,7 +1329,8 @@ one, or any combination.
 
    The constraint depends only on time, so every target gets the same result.
    There is no ``Constraint.site_conditions`` factory; build the native constraint
-   with ``Constraint.from_json``.
+   with ``Constraint.from_json`` and attach conditions with
+   ``Constraint.with_site_conditions``.
 
    **Example:**
 
@@ -1326,7 +1347,7 @@ one, or any combination.
       )
 
       # Two samples from the same night: conditions degrade at 05:00
-      night = limits.with_samples([
+      night = limits.with_site_conditions([
           SiteConditionSample(
               valid_from=datetime(2024, 3, 20, 3, tzinfo=utc),
               valid_until=datetime(2024, 3, 20, 5, tzinfo=utc),
@@ -1345,10 +1366,9 @@ one, or any combination.
       result.constraint_array                             # False until 05:00, then True
       result.constraint_values["site_conditions_missing"] # 1 after 07:00
 
-      # JSON form
-      # {"type": "site_conditions", "max_seeing_arcsec": 0.8, "max_pwv_mm": 2.0,
-      #  "site": "cerro-example", "samples": [{"valid_from": "2024-03-20T03:00:00Z",
-      #  "valid_until": "2024-03-20T05:00:00Z", "seeing_arcsec": 0.7, "pwv_mm": 1.5, ...}]}
+      # JSON form: the limits only, with or without conditions attached
+      # {"type": "site_conditions", "max_seeing_arcsec": 0.8,
+      #  "min_transparency": null, "max_pwv_mm": 2.0, "site": "cerro-example"}
       json_str = night.model_dump_json()
 
 AltAzConstraint

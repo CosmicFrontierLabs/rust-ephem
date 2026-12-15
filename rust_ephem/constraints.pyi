@@ -16,6 +16,7 @@ import numpy as np
 import numpy.typing as npt
 from astropy.time import Time  # type: ignore[import-untyped]
 from pydantic import BaseModel, TypeAdapter
+from typing_extensions import Self
 
 from ._rust_ephem import ElementwiseResult as ElementwiseResult
 from ._rust_ephem import GridResult as GridResult
@@ -81,6 +82,7 @@ class MovingVisibilityResult(BaseModel):
 class RustConstraintMixin(BaseModel):
     """Base class for Rust constraint configurations"""
 
+    def with_site_conditions(self, samples: Sequence[SiteConditionSample]) -> Self: ...
     def route_around(
         self,
         ephemeris: Ephemeris,
@@ -395,10 +397,8 @@ class SiteConditionsConstraint(RustConstraintMixin):
     min_transparency: TransparencyLevel | None = None
     max_pwv_mm: float | None = None
     site: str | None = None
-    samples: list[SiteConditionSample] = ...
-    def with_samples(
-        self, samples: Sequence[SiteConditionSample]
-    ) -> SiteConditionsConstraint: ...
+    @property
+    def samples(self) -> tuple[SiteConditionSample, ...]: ...
 
 class AltAzConstraint(RustConstraintMixin):
     type: Literal["alt_az"] = "alt_az"

@@ -23,10 +23,14 @@ from pydantic import (
     ConfigDict,
     Field,
     PrivateAttr,
+    SerializationInfo,
+    SerializerFunctionWrapHandler,
     TypeAdapter,
     field_validator,
+    model_serializer,
     model_validator,
 )
+from typing_extensions import Self
 
 import rust_ephem
 
@@ -269,8 +273,73 @@ def _roll(value: SupportsFloat, index: int) -> float:
         ) from None
 
 
+#: Serialization context under which a sampled constraint writes the samples
+#: attached to it. Used only to hand a constraint to the native evaluator.
+_WITH_SAMPLES = {"rust_ephem_with_samples": True}
+
+
+def _native_constraint(config_json: str) -> Any:
+    """The native constraint for a model's JSON, attached samples included.
+
+    ``Constraint.from_json`` takes a constraint as it is serialized, which
+    never holds samples; only JSON that carries some needs the other door. Text
+    that merely contains the word is served by it just as well.
+    """
+    from rust_ephem import Constraint
+
+    if '"samples"' in config_json:
+        return Constraint._from_json_with_samples(config_json)
+    return Constraint.from_json(config_json)
+
+
 class RustConstraintMixin(BaseModel):
     """Base class for Rust constraint configurations"""
+
+    def with_site_conditions(self, samples: Sequence[SiteConditionSample]) -> Self:
+        """Return a copy of this constraint evaluated against ``samples``.
+
+        Every :class:`SiteConditionsConstraint` in the constraint, at any depth
+        of a combination, is judged against these measured or forecast
+        conditions; they replace any attached before. A constraint with no
+        site-condition limits is returned as an unchanged copy.
+
+        The samples are used for evaluation only. They are not fields of the
+        constraint and are never serialized, so limits can be stored and
+        loaded on their own and the conditions supplied when evaluating:
+
+        .. code-block:: python
+
+            constraints = CombinedConstraintConfig.validate_json(stored)
+            tonight = constraints.with_site_conditions(samples)
+            tonight.in_constraint_batch(ephemeris, ras, decs)
+        """
+        return self._attach_samples("site_conditions", tuple(samples))
+
+    def _attach_samples(self, kind: str, samples: tuple[object, ...]) -> Self:
+        """A copy of the tree in which constraints of type ``kind`` hold ``samples``."""
+        update: dict[str, object] = {}
+        for name in type(self).model_fields:
+            value = getattr(self, name)
+            if isinstance(value, RustConstraintMixin):
+                update[name] = value._attach_samples(kind, samples)
+            elif isinstance(value, list) and any(
+                isinstance(item, RustConstraintMixin) for item in value
+            ):
+                update[name] = [
+                    item._attach_samples(kind, samples)
+                    if isinstance(item, RustConstraintMixin)
+                    else item
+                    for item in value
+                ]
+        copy = self.model_copy(update=update)
+        # The copy must not reuse a native constraint built with other samples.
+        copy._rust_constraint = None
+        copy._rust_sweep_constraint = None
+        copy._take_samples(kind, samples)
+        return copy
+
+    def _take_samples(self, kind: str, samples: tuple[object, ...]) -> None:
+        """Hold ``samples`` if this constraint is of type ``kind``."""
 
     def to_toml(self) -> str:
         """Serialize this constraint config to an annotated TOML string.
@@ -380,9 +449,9 @@ class RustConstraintMixin(BaseModel):
     def _get_cached_rust_constraint(self) -> Any:
         """Return lazily cached Rust backend constraint for definition-only config."""
         if getattr(self, "_rust_constraint", None) is None:
-            from rust_ephem import Constraint
-
-            self._rust_constraint = Constraint.from_json(self.model_dump_json())
+            self._rust_constraint = _native_constraint(
+                self.model_dump_json(context=_WITH_SAMPLES)
+            )
         return self._rust_constraint
 
     def _get_cached_sweep_constraint(self) -> Any:
@@ -442,9 +511,8 @@ class RustConstraintMixin(BaseModel):
                 with non-zero pitch/yaw have their ``roll_deg`` set to ``null`` so
                 the Rust layer sweeps all spacecraft rolls for FoR computation.
         """
-        from rust_ephem import Constraint
 
-        config = self.model_dump(mode="json")
+        config = self.model_dump(mode="json", context=_WITH_SAMPLES)
 
         def apply_eval_roll(node: Any) -> None:
             if not isinstance(node, dict):
@@ -538,7 +606,7 @@ class RustConstraintMixin(BaseModel):
                 apply_eval_roll(node.get("constraint"))
 
         apply_eval_roll(config)
-        return Constraint.from_json(json.dumps(config))
+        return _native_constraint(json.dumps(config))
 
     def _is_roll_dependent(self) -> bool:
         """Return True if this constraint tree has a boresight offset with non-zero pitch/yaw."""
@@ -2273,14 +2341,20 @@ class SiteConditionsConstraint(RustConstraintMixin):
     rejects thin cloud.
 
     **Supplying conditions.** The library does not measure or forecast the
-    atmosphere. The caller supplies ``samples``, each a
-    :class:`SiteConditionSample` tying values to a site and a period of
-    validity. At each evaluated time, each quantity is taken from the sample
-    that provides it and is valid then; if several are, the one whose validity
+    atmosphere, and the constraint holds limits only. The caller supplies the
+    conditions when evaluating, with :meth:`with_site_conditions`, as a list of
+    :class:`SiteConditionSample` each tying values to a site and a period of
+    validity. The method is available on every constraint, so the limits can
+    be one part of a combination, stored and loaded as JSON or TOML, and given
+    the conditions afterwards:
+    ``(limits | sun).with_site_conditions(samples)``. The samples are never
+    serialized.
+
+    At each evaluated time, each quantity is taken from the sample that
+    provides it and is valid then; if several are, the one whose validity
     began most recently wins (a tie goes to the later one in the list). The
     three quantities are resolved independently, so they may come from
-    different samples. Use :meth:`with_samples` to evaluate the same limits
-    against new measurements.
+    different samples.
 
     **Sites.** ``site`` names the site the limits apply to. A sample whose own
     ``site`` differs is ignored. A sample without a ``site``, or a constraint
@@ -2289,9 +2363,10 @@ class SiteConditionsConstraint(RustConstraintMixin):
 
     **Missing data.** A limit can only be established by a valid sample. When
     a limit is set and no sample provides that quantity at the evaluated time,
-    whether because none was supplied, it is for another site, or the time is
-    outside every validity period, the constraint is reported as violated for
-    that time. A valid seeing measurement alone therefore cannot satisfy a
+    whether because none was supplied (as when the constraint is evaluated
+    without :meth:`with_site_conditions`), it is for another site, or the time
+    is outside every validity period, the constraint is reported as violated
+    for that time. A valid seeing measurement alone therefore cannot satisfy a
     combined seeing and PWV requirement. Because a missing sample counts as a
     violation, negating this constraint with ``~`` would turn missing data
     into a pass.
@@ -2314,7 +2389,6 @@ class SiteConditionsConstraint(RustConstraintMixin):
         min_transparency: Worst acceptable transparency, optional
         max_pwv_mm: Largest acceptable precipitable water vapour in mm, optional
         site: Identifier of the site the limits apply to, optional
-        samples: Measured or forecast conditions to evaluate against
     """
 
     type: Literal["site_conditions"] = "site_conditions"
@@ -2339,10 +2413,45 @@ class SiteConditionsConstraint(RustConstraintMixin):
     site: str | None = Field(
         default=None, description="Identifier of the site the limits apply to"
     )
-    samples: list[SiteConditionSample] = Field(
-        default_factory=list,
-        description="Measured or forecast conditions, each with a validity period",
-    )
+    # Conditions attached by with_site_conditions. Not a field: they are
+    # supplied when evaluating and never serialized.
+    _samples: tuple[SiteConditionSample, ...] = PrivateAttr(default=())
+
+    @property
+    def samples(self) -> tuple[SiteConditionSample, ...]:
+        """The conditions attached for evaluation; empty until
+        :meth:`with_site_conditions` supplies them. Not serialized."""
+        return self._samples
+
+    def _take_samples(self, kind: str, samples: tuple[object, ...]) -> None:
+        if kind == "site_conditions":
+            self._samples = tuple(
+                SiteConditionSample.model_validate(sample) for sample in samples
+            )
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_stored_samples(cls, data: object) -> object:
+        if isinstance(data, dict) and "samples" in data:
+            raise ValueError(
+                "samples are not part of the constraint: supply measured or "
+                "forecast conditions when evaluating, with "
+                "with_site_conditions(samples)"
+            )
+        return data
+
+    @model_serializer(mode="wrap")
+    def _serialize(
+        self, handler: SerializerFunctionWrapHandler, info: SerializationInfo
+    ) -> dict[str, object]:
+        data: dict[str, object] = handler(self)
+        # Only the hand-off to the native evaluator carries the samples.
+        if info.context is not None and info.context.get("rust_ephem_with_samples"):
+            data["samples"] = [
+                sample.model_dump(mode="json", exclude_none=True)
+                for sample in self._samples
+            ]
+        return data
 
     @model_validator(mode="after")
     def validate_limits(self) -> SiteConditionsConstraint:
@@ -2356,25 +2465,6 @@ class SiteConditionsConstraint(RustConstraintMixin):
                 "max_pwv_mm is required"
             )
         return self
-
-    def with_samples(
-        self, samples: Sequence[SiteConditionSample]
-    ) -> SiteConditionsConstraint:
-        """Return a copy of these limits evaluated against ``samples``.
-
-        Every other field is kept and the samples are replaced, so the same
-        requirement can be re-evaluated as new measurements or forecasts arrive.
-        """
-        # Built from every declared field rather than a fixed list, so a field
-        # added to the model or to a base class is carried over too. Validating
-        # afresh gives the copy native state of its own.
-        fields: dict[str, object] = {
-            name: getattr(self, name)
-            for name in type(self).model_fields
-            if name != "samples"
-        }
-        fields["samples"] = list(samples)
-        return type(self).model_validate(fields)
 
 
 class AltAzConstraint(RustConstraintMixin):

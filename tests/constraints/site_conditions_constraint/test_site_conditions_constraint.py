@@ -3,6 +3,7 @@ Test suite for SiteConditionsConstraint: seeing, transparency and PWV limits.
 """
 
 import json
+from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -51,6 +52,21 @@ def _sample(
 
 def _whole_night(**quantities: object) -> SiteConditionSample:
     return _sample(-1.0, 6.0, **quantities)
+
+
+def _limits(
+    samples: Sequence[SiteConditionSample], **limits: object
+) -> SiteConditionsConstraint:
+    """Limits with the conditions they are evaluated against attached."""
+    constraint = SiteConditionsConstraint(**limits)  # type: ignore[arg-type]
+    return constraint.with_site_conditions(samples)
+
+
+def _samples_json(samples: Sequence[SiteConditionSample]) -> str:
+    """Samples as the JSON array the native constraint takes."""
+    return json.dumps(
+        [sample.model_dump(mode="json", exclude_none=True) for sample in samples]
+    )
 
 
 def _evaluate(
@@ -120,16 +136,17 @@ class TestModel:
             SiteConditionSample(valid_from=after, valid_until=before, seeing_arcsec=0.7)
 
         # The native validator agrees in both orders.
-        limits = SiteConditionsConstraint(max_seeing_arcsec=0.8, samples=[sample])
-        payload = json.loads(limits.model_dump_json())
-        Constraint.from_json(json.dumps(payload))
-        stored = payload["samples"][0]
+        native = Constraint.from_json(
+            SiteConditionsConstraint(max_seeing_arcsec=0.8).model_dump_json()
+        )
+        stored = sample.model_dump(mode="json", exclude_none=True)
+        native.with_site_conditions(json.dumps([stored]))
         stored["valid_from"], stored["valid_until"] = (
             stored["valid_until"],
             stored["valid_from"],
         )
         with pytest.raises(ValueError, match="valid_until"):
-            Constraint.from_json(json.dumps(payload))
+            native.with_site_conditions(json.dumps([stored]))
 
     def test_sample_across_a_clock_change_covers_its_utc_period(
         self, ensure_planetary_data: None
@@ -148,7 +165,7 @@ class TestModel:
             end=datetime(2026, 11, 1, 6, 30, tzinfo=timezone.utc),
             step_size=900,
         )
-        limits = SiteConditionsConstraint(max_seeing_arcsec=0.8, samples=[sample])
+        limits = _limits(max_seeing_arcsec=0.8, samples=[sample])
         # Samples at 05:30, 05:45, 06:00, 06:15 and 06:30 UTC; the period is
         # 05:45 (inclusive) to 06:15 (exclusive).
         np.testing.assert_array_equal(
@@ -176,20 +193,32 @@ class TestModel:
             {"type": "site_conditions"},
             {"type": "site_conditions", "max_seeing_arcsec": 0.0},
             {"type": "site_conditions", "min_transparency": "hazy"},
-            {
-                "type": "site_conditions",
-                "max_pwv_mm": 2.0,
-                "samples": [
-                    {
-                        "valid_from": "2024-03-20T04:00:00Z",
-                        "valid_until": "2024-03-20T03:00:00Z",
-                        "pwv_mm": 1.0,
-                    }
-                ],
-            },
         ):
             with pytest.raises(ValueError, match="site_conditions|constraint JSON"):
                 Constraint.from_json(json.dumps(payload))
+
+    def test_native_rejects_bad_samples(self) -> None:
+        native = Constraint.from_json(
+            json.dumps({"type": "site_conditions", "max_pwv_mm": 2.0})
+        )
+        reversed_period = {
+            "valid_from": "2024-03-20T04:00:00Z",
+            "valid_until": "2024-03-20T03:00:00Z",
+            "pwv_mm": 1.0,
+        }
+        no_quantity = {
+            "valid_from": "2024-03-20T03:00:00Z",
+            "valid_until": "2024-03-20T04:00:00Z",
+        }
+        for samples, message in (
+            ([reversed_period], "valid_until"),
+            ([no_quantity], "at least one"),
+            ({"pwv_mm": 1.0}, "array"),
+        ):
+            with pytest.raises(ValueError, match=message):
+                native.with_site_conditions(json.dumps(samples))
+        with pytest.raises(ValueError, match="Invalid JSON"):
+            native.with_site_conditions("not json")
 
 
 class TestRoundTrip:
@@ -219,34 +248,21 @@ class TestRoundTrip:
         native = Constraint.from_json(constraint.model_dump_json())
         assert CombinedConstraintConfig.validate_json(native.to_json()) == constraint
 
-    def test_combination_of_limits_with_samples(self) -> None:
+    def test_combination_of_limits(self) -> None:
         constraint = SiteConditionsConstraint(
             max_seeing_arcsec=0.8,
             min_transparency="clear",
             max_pwv_mm=2.0,
             site="cerro-example",
-            samples=[
-                _sample(
-                    0.0,
-                    2.0,
-                    seeing_arcsec=0.7,
-                    transparency="photometric",
-                    pwv_mm=1.5,
-                    site="cerro-example",
-                    source="measured",
-                ),
-                _sample(2.0, 4.0, seeing_arcsec=0.9, source="forecast"),
-            ],
         )
         payload = json.loads(constraint.model_dump_json())
-        assert payload["max_seeing_arcsec"] == 0.8
-        assert payload["min_transparency"] == "clear"
-        assert payload["max_pwv_mm"] == 2.0
-        assert payload["site"] == "cerro-example"
-        assert payload["samples"][0]["valid_from"] == "2024-03-20T03:00:00Z"
-        assert payload["samples"][0]["valid_until"] == "2024-03-20T05:00:00Z"
-        assert payload["samples"][0]["source"] == "measured"
-        assert payload["samples"][1]["seeing_arcsec"] == 0.9
+        assert payload == {
+            "type": "site_conditions",
+            "max_seeing_arcsec": 0.8,
+            "min_transparency": "clear",
+            "max_pwv_mm": 2.0,
+            "site": "cerro-example",
+        }
 
         restored = CombinedConstraintConfig.validate_json(constraint.model_dump_json())
         assert restored == constraint
@@ -267,13 +283,7 @@ class TestRoundTrip:
         from rust_ephem.constraint_toml import parse_constraint_toml
 
         constraint = SiteConditionsConstraint(
-            max_seeing_arcsec=0.8,
-            max_pwv_mm=2.0,
-            site="cerro-example",
-            samples=[
-                _sample(0.0, 2.0, seeing_arcsec=0.7, source="measured"),
-                _sample(1.0, 2.0, pwv_mm=1.5),
-            ],
+            max_seeing_arcsec=0.8, max_pwv_mm=2.0, site="cerro-example"
         )
         assert parse_constraint_toml(constraint.to_toml()) == constraint
         combined = constraint | SunConstraint(min_angle=45.0)
@@ -283,10 +293,10 @@ class TestRoundTrip:
         self, night: rust_ephem.GroundEphemeris
     ) -> None:
         plus_two = timezone(timedelta(hours=2))
-        utc = SiteConditionsConstraint(
+        utc = _limits(
             max_seeing_arcsec=0.8, samples=[_sample(1.0, 2.0, seeing_arcsec=0.7)]
         )
-        offset = SiteConditionsConstraint(
+        offset = _limits(
             max_seeing_arcsec=0.8,
             samples=[
                 SiteConditionSample(
@@ -308,7 +318,7 @@ class TestLimits:
     def test_seeing(
         self, night: rust_ephem.GroundEphemeris, seeing: float, passes: bool
     ) -> None:
-        constraint = SiteConditionsConstraint(
+        constraint = _limits(
             max_seeing_arcsec=0.8, samples=[_whole_night(seeing_arcsec=seeing)]
         )
         result = _evaluate(constraint, night)
@@ -323,7 +333,7 @@ class TestLimits:
     def test_transparency(
         self, night: rust_ephem.GroundEphemeris, transparency: str, passes: bool
     ) -> None:
-        constraint = SiteConditionsConstraint(
+        constraint = _limits(
             min_transparency="clear",
             samples=[_whole_night(transparency=transparency)],
         )
@@ -332,7 +342,7 @@ class TestLimits:
     def test_transparency_scale_order(self, night: rust_ephem.GroundEphemeris) -> None:
         ranks = []
         for level in ("thin_cloud", "clear", "photometric"):
-            constraint = SiteConditionsConstraint(
+            constraint = _limits(
                 min_transparency="thin_cloud",
                 samples=[_whole_night(transparency=level)],
             )
@@ -341,7 +351,7 @@ class TestLimits:
             ranks.append(float(_value(result, "transparency_rank")[0]))
         assert ranks == [0.0, 1.0, 2.0]
 
-        photometric_only = SiteConditionsConstraint(
+        photometric_only = _limits(
             min_transparency="photometric", samples=[_whole_night(transparency="clear")]
         )
         assert not _evaluate(photometric_only, night).all_satisfied
@@ -352,9 +362,7 @@ class TestLimits:
     def test_pwv(
         self, night: rust_ephem.GroundEphemeris, pwv: float, passes: bool
     ) -> None:
-        constraint = SiteConditionsConstraint(
-            max_pwv_mm=2.0, samples=[_whole_night(pwv_mm=pwv)]
-        )
+        constraint = _limits(max_pwv_mm=2.0, samples=[_whole_night(pwv_mm=pwv)])
         result = _evaluate(constraint, night)
         assert result.all_satisfied is passes
         np.testing.assert_array_equal(_value(result, "pwv_mm"), pwv)
@@ -367,7 +375,7 @@ class TestLimits:
         )
         good = {"seeing_arcsec": 0.8, "transparency": "clear", "pwv_mm": 2.0}
         assert _evaluate(
-            limits.with_samples([_whole_night(**good)]), night
+            limits.with_site_conditions([_whole_night(**good)]), night
         ).all_satisfied
         for worse in (
             {"seeing_arcsec": 0.9},
@@ -375,13 +383,15 @@ class TestLimits:
             {"pwv_mm": 2.1},
         ):
             sample = _whole_night(**{**good, **worse})
-            assert not _evaluate(limits.with_samples([sample]), night).all_satisfied
+            assert not _evaluate(
+                limits.with_site_conditions([sample]), night
+            ).all_satisfied
 
     def test_unlimited_quantities_are_not_checked(
         self, night: rust_ephem.GroundEphemeris
     ) -> None:
         """A photometric calibration accepts poor seeing."""
-        constraint = SiteConditionsConstraint(
+        constraint = _limits(
             min_transparency="photometric",
             samples=[_whole_night(seeing_arcsec=2.5, transparency="photometric")],
         )
@@ -393,7 +403,7 @@ class TestConditionsChangeOverANight:
         self, night: rust_ephem.GroundEphemeris
     ) -> None:
         """Good seeing for the first two hours, poor seeing afterwards."""
-        constraint = SiteConditionsConstraint(
+        constraint = _limits(
             max_seeing_arcsec=0.8,
             site="cerro-example",
             samples=[
@@ -417,22 +427,22 @@ class TestConditionsChangeOverANight:
         late = constraint.evaluate(night, 0.0, 0.0, times=NIGHT_START + 3 * HOUR)
         assert early.all_satisfied and not late.all_satisfied
 
-    def test_with_samples_re_evaluates_the_same_limits(
+    def test_new_conditions_re_evaluate_the_same_limits(
         self, night: rust_ephem.GroundEphemeris
     ) -> None:
         limits = SiteConditionsConstraint(max_pwv_mm=2.0, site="cerro-example")
-        dry = limits.with_samples([_whole_night(pwv_mm=1.2)])
-        wet = limits.with_samples([_whole_night(pwv_mm=3.4)])
+        dry = limits.with_site_conditions([_whole_night(pwv_mm=1.2)])
+        wet = limits.with_site_conditions([_whole_night(pwv_mm=3.4)])
         assert dry.max_pwv_mm == wet.max_pwv_mm == 2.0
         assert dry.site == "cerro-example"
-        assert limits.samples == []
+        assert limits.samples == ()
         assert _evaluate(dry, night).all_satisfied
         assert not _evaluate(wet, night).all_satisfied
 
-    def test_with_samples_keeps_every_other_field(
+    def test_attaching_conditions_keeps_every_field(
         self, night: rust_ephem.GroundEphemeris
     ) -> None:
-        """Fields are carried over by the model, not from a fixed list."""
+        """The copy is the same model with the same fields, a subclass's too."""
 
         class Annotated(SiteConditionsConstraint):
             note: str = ""
@@ -445,44 +455,39 @@ class TestConditionsChangeOverANight:
             note="programme A",
         )
         samples = [_whole_night(seeing_arcsec=0.7, transparency="clear", pwv_mm=1.2)]
-        refreshed = limits.with_samples(samples)
+        refreshed = limits.with_site_conditions(samples)
         assert isinstance(refreshed, Annotated)
         assert refreshed.note == "programme A"
-        assert refreshed.model_dump(exclude={"samples"}) == limits.model_dump(
-            exclude={"samples"}
-        )
-        assert refreshed.samples == samples
+        assert refreshed.model_dump() == limits.model_dump()
+        assert refreshed.samples == tuple(samples)
+        assert limits.samples == ()
 
-    def test_with_samples_after_evaluation_uses_fresh_native_state(
+    def test_new_conditions_after_evaluation_use_fresh_native_state(
         self, night: rust_ephem.GroundEphemeris
     ) -> None:
-        wet = SiteConditionsConstraint(
-            max_pwv_mm=2.0, samples=[_whole_night(pwv_mm=3.4)]
-        )
+        wet = _limits(max_pwv_mm=2.0, samples=[_whole_night(pwv_mm=3.4)])
         assert not _evaluate(wet, night).all_satisfied
         assert _mask(wet, night).all()
 
-        dry = wet.with_samples([_whole_night(pwv_mm=1.2)])
+        dry = wet.with_site_conditions([_whole_night(pwv_mm=1.2)])
         assert _evaluate(dry, night).all_satisfied
         assert not _mask(dry, night).any()
         # The original is unchanged.
         assert not _evaluate(wet, night).all_satisfied
 
-    def test_with_samples_keeps_a_preferred_status(
+    def test_attaching_conditions_keeps_a_preferred_status(
         self, night: rust_ephem.GroundEphemeris
     ) -> None:
-        """A preferred limit stays preferred when its samples are refreshed."""
+        """A preferred limit stays preferred when its conditions are replaced."""
         as_preferred = getattr(SiteConditionsConstraint, "as_preferred", None)
         if as_preferred is None:
             pytest.skip("constraints carry no status in this build")
-        wet = SiteConditionsConstraint(
-            max_pwv_mm=2.0, samples=[_whole_night(pwv_mm=3.4)]
-        )
+        wet = _limits(max_pwv_mm=2.0, samples=[_whole_night(pwv_mm=3.4)])
         assert not _evaluate(wet, night).all_satisfied
         preferred = as_preferred(wet)
         assert not _evaluate(preferred, night).all_satisfied
 
-        dry = preferred.with_samples([_whole_night(pwv_mm=1.2)])
+        dry = preferred.with_site_conditions([_whole_night(pwv_mm=1.2)])
         assert dry.model_dump()["status"] == "preferred"
         assert json.loads(dry.model_dump_json())["status"] == "preferred"
         assert _evaluate(dry, night).all_satisfied
@@ -492,7 +497,7 @@ class TestConditionsChangeOverANight:
     def test_most_recent_valid_sample_wins(
         self, night: rust_ephem.GroundEphemeris
     ) -> None:
-        constraint = SiteConditionsConstraint(
+        constraint = _limits(
             max_seeing_arcsec=0.8,
             samples=[
                 _sample(0.0, 5.0, seeing_arcsec=0.7),
@@ -512,7 +517,7 @@ class TestConditionsChangeOverANight:
     def test_quantities_come_from_different_samples(
         self, night: rust_ephem.GroundEphemeris
     ) -> None:
-        constraint = SiteConditionsConstraint(
+        constraint = _limits(
             max_seeing_arcsec=0.8,
             max_pwv_mm=2.0,
             samples=[
@@ -537,7 +542,7 @@ class TestMissingSamples:
     def test_seeing_alone_cannot_satisfy_seeing_and_pwv(
         self, night: rust_ephem.GroundEphemeris
     ) -> None:
-        constraint = SiteConditionsConstraint(
+        constraint = _limits(
             max_seeing_arcsec=0.8,
             max_pwv_mm=2.0,
             samples=[_whole_night(seeing_arcsec=0.7)],
@@ -552,14 +557,14 @@ class TestMissingSamples:
         assert np.isnan(_value(result, "pwv_mm")).all()
 
         # The same seeing sample does satisfy a seeing-only requirement.
-        seeing_only = SiteConditionsConstraint(
+        seeing_only = _limits(
             max_seeing_arcsec=0.8, samples=[_whole_night(seeing_arcsec=0.7)]
         )
         assert _evaluate(seeing_only, night).all_satisfied
 
     def test_outside_validity_period(self, night: rust_ephem.GroundEphemeris) -> None:
         """Validity is half-open: the start is included and the end is not."""
-        constraint = SiteConditionsConstraint(
+        constraint = _limits(
             max_seeing_arcsec=0.8, samples=[_sample(1.0, 2.0, seeing_arcsec=0.7)]
         )
         result = _evaluate(constraint, night)
@@ -579,7 +584,7 @@ class TestMissingSamples:
     def test_missing_is_distinguished_from_exceeded(
         self, night: rust_ephem.GroundEphemeris
     ) -> None:
-        constraint = SiteConditionsConstraint(
+        constraint = _limits(
             max_seeing_arcsec=0.8, samples=[_sample(0.0, 2.0, seeing_arcsec=1.2)]
         )
         result = _evaluate(constraint, night)
@@ -595,9 +600,13 @@ class TestMissingSamples:
         self, night: rust_ephem.GroundEphemeris
     ) -> None:
         limits = SiteConditionsConstraint(max_seeing_arcsec=0.8, site="north")
-        other = limits.with_samples([_whole_night(seeing_arcsec=0.7, site="south")])
-        same = limits.with_samples([_whole_night(seeing_arcsec=0.7, site="north")])
-        unnamed = limits.with_samples([_whole_night(seeing_arcsec=0.7)])
+        other = limits.with_site_conditions(
+            [_whole_night(seeing_arcsec=0.7, site="south")]
+        )
+        same = limits.with_site_conditions(
+            [_whole_night(seeing_arcsec=0.7, site="north")]
+        )
+        unnamed = limits.with_site_conditions([_whole_night(seeing_arcsec=0.7)])
         other_result = _evaluate(other, night)
         assert not other_result.all_satisfied
         assert _value(other_result, "seeing_missing").all()
@@ -607,7 +616,7 @@ class TestMissingSamples:
     def test_unlimited_quantity_is_never_reported_missing(
         self, night: rust_ephem.GroundEphemeris
     ) -> None:
-        constraint = SiteConditionsConstraint(
+        constraint = _limits(
             max_seeing_arcsec=0.8, samples=[_whole_night(seeing_arcsec=0.7)]
         )
         result = _evaluate(constraint, night)
@@ -618,7 +627,7 @@ class TestMissingSamples:
 
 class TestEvaluationPaths:
     def _constraint(self) -> SiteConditionsConstraint:
-        return SiteConditionsConstraint(
+        return _limits(
             max_seeing_arcsec=0.8,
             samples=[
                 _sample(0.0, 2.0, seeing_arcsec=0.7),
@@ -638,8 +647,12 @@ class TestEvaluationPaths:
     def test_native_matches_model(self, night: rust_ephem.GroundEphemeris) -> None:
         constraint = self._constraint()
         native = Constraint.from_json(constraint.model_dump_json())
+        # Without conditions every limit is missing, natively as in the model.
+        assert native.in_constraint_batch(night, [0.0], [0.0]).all()
+        attached = native.with_site_conditions(_samples_json(constraint.samples))
         np.testing.assert_array_equal(
-            native.in_constraint_batch(night, [0.0], [0.0])[0], _mask(constraint, night)
+            attached.in_constraint_batch(night, [0.0], [0.0])[0],
+            _mask(constraint, night),
         )
 
     def test_violation_intervals_agree_with_mask(
@@ -666,3 +679,236 @@ class TestEvaluationPaths:
             night, ras, decs
         ) | sun.in_constraint_batch(night, ras, decs)
         np.testing.assert_array_equal(combined, expected)
+
+
+class TestConditionsAtEvaluationTime:
+    """Limits are stored on their own; conditions arrive when evaluating."""
+
+    GOOD = (0.0, 2.0)
+    RAS, DECS = [0.0, 180.0], [0.0, 30.0]
+
+    def _samples(self) -> list[SiteConditionSample]:
+        return [
+            _sample(0.0, 2.0, seeing_arcsec=0.7),
+            _sample(2.0, 3.0, seeing_arcsec=1.1),
+        ]
+
+    def _site_mask(self, night: rust_ephem.GroundEphemeris) -> npt.NDArray[np.bool_]:
+        """Seeing is within the limit for the first two hours only."""
+        hours = np.arange(25) / 6.0
+        mask: npt.NDArray[np.bool_] = hours >= 2.0
+        np.testing.assert_array_equal(
+            _mask(_limits(self._samples(), max_seeing_arcsec=0.8), night), mask
+        )
+        return mask
+
+    def test_samples_are_not_a_field(self) -> None:
+        assert "samples" not in SiteConditionsConstraint.model_fields
+        sample = _whole_night(seeing_arcsec=0.7)
+        with pytest.raises(ValidationError, match="with_site_conditions"):
+            SiteConditionsConstraint(
+                max_seeing_arcsec=0.8,
+                samples=[sample],  # type: ignore[call-arg]
+            )
+        payload = {
+            "type": "site_conditions",
+            "max_seeing_arcsec": 0.8,
+            "samples": [sample.model_dump(mode="json", exclude_none=True)],
+        }
+        with pytest.raises(ValidationError, match="with_site_conditions"):
+            CombinedConstraintConfig.validate_json(json.dumps(payload))
+        with pytest.raises(ValueError, match="with_site_conditions"):
+            Constraint.from_json(json.dumps(payload))
+        nested = {
+            "type": "or",
+            "constraints": [payload, {"type": "sun", "min_angle": 45.0}],
+        }
+        with pytest.raises(ValueError, match="with_site_conditions"):
+            Constraint.from_json(json.dumps(nested))
+
+    def test_attached_samples_are_never_serialized(self) -> None:
+        from rust_ephem.constraint_toml import parse_constraint_toml
+
+        limits = SiteConditionsConstraint(max_seeing_arcsec=0.8, site="cerro-example")
+        attached = limits.with_site_conditions(self._samples())
+        assert attached.samples == tuple(self._samples())
+        assert attached != limits
+
+        assert attached.model_dump() == limits.model_dump()
+        assert attached.model_dump_json() == limits.model_dump_json()
+        assert "samples" not in attached.model_dump_json()
+        assert "valid_from" not in attached.to_toml()
+        assert parse_constraint_toml(attached.to_toml()) == limits
+        assert CombinedConstraintConfig.validate_json(attached.model_dump_json()) == (
+            limits
+        )
+
+        combined = attached | SunConstraint(min_angle=45.0)
+        assert "samples" not in combined.model_dump_json()
+        assert parse_constraint_toml(combined.to_toml()) == (
+            limits | SunConstraint(min_angle=45.0)
+        )
+
+    @pytest.mark.parametrize("through", ["json", "toml"])
+    def test_stored_combination_takes_conditions_when_evaluated(
+        self, night: rust_ephem.GroundEphemeris, through: str
+    ) -> None:
+        """The use case: store limits | sun, load it, then supply the night."""
+        from rust_ephem.constraint_toml import parse_constraint_toml
+
+        sun = SunConstraint(min_angle=45.0)
+        written = SiteConditionsConstraint(max_seeing_arcsec=0.8) | sun
+        loaded = (
+            CombinedConstraintConfig.validate_json(written.model_dump_json())
+            if through == "json"
+            else parse_constraint_toml(written.to_toml())
+        )
+        assert loaded == written
+
+        sun_mask = sun.in_constraint_batch(night, self.RAS, self.DECS)
+        assert not sun_mask.all()
+        # No conditions yet: the site limit cannot be established anywhere.
+        assert loaded.in_constraint_batch(night, self.RAS, self.DECS).all()
+
+        tonight = loaded.with_site_conditions(self._samples())
+        np.testing.assert_array_equal(
+            tonight.in_constraint_batch(night, self.RAS, self.DECS),
+            sun_mask | self._site_mask(night),
+        )
+        single = tonight.evaluate(night, self.RAS[1], self.DECS[1])
+        np.testing.assert_array_equal(
+            np.asarray(single.constraint_array, dtype=bool),
+            sun_mask[1] | self._site_mask(night),
+        )
+        # The stored constraint is untouched and can take another night.
+        assert loaded == written
+        assert loaded.in_constraint_batch(night, self.RAS, self.DECS).all()
+        clear = loaded.with_site_conditions([_whole_night(seeing_arcsec=0.5)])
+        np.testing.assert_array_equal(
+            clear.in_constraint_batch(night, self.RAS, self.DECS), sun_mask
+        )
+
+    def test_conditions_reach_every_site_limit_in_a_tree(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        from rust_ephem import AtLeastConstraint, BoresightOffsetConstraint
+
+        seeing = SiteConditionsConstraint(max_seeing_arcsec=0.8)
+        pwv = SiteConditionsConstraint(max_pwv_mm=2.0)
+        sun = SunConstraint(min_angle=45.0)
+        tree = AtLeastConstraint(
+            min_violated=1,
+            constraints=[
+                ~(~seeing),
+                BoresightOffsetConstraint(constraint=pwv & sun, yaw_deg=0.0),
+                sun | (seeing & pwv),
+            ],
+        )
+        samples = [_whole_night(seeing_arcsec=0.7, pwv_mm=1.5)]
+        attached = tree.with_site_conditions(samples)
+
+        def site_limits(node: object) -> list[SiteConditionsConstraint]:
+            if isinstance(node, SiteConditionsConstraint):
+                return [node]
+            children: list[object] = list(getattr(node, "constraints", []))
+            child = getattr(node, "constraint", None)
+            if child is not None:
+                children.append(child)
+            return [found for item in children for found in site_limits(item)]
+
+        found = site_limits(attached)
+        assert len(found) == 4
+        assert all(limit.samples == tuple(samples) for limit in found)
+        # The tree it was made from is unchanged.
+        assert all(limit.samples == () for limit in site_limits(tree))
+        assert attached.model_dump() == tree.model_dump()
+
+        # With every limit met, only the Sun term is left.
+        np.testing.assert_array_equal(
+            (seeing | pwv | sun)
+            .with_site_conditions(samples)
+            .in_constraint_batch(night, self.RAS, self.DECS),
+            sun.in_constraint_batch(night, self.RAS, self.DECS),
+        )
+
+    def test_new_conditions_replace_the_old(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        tree = SiteConditionsConstraint(max_seeing_arcsec=0.8) | SunConstraint(
+            min_angle=0.0
+        )
+        poor = tree.with_site_conditions([_whole_night(seeing_arcsec=1.5)])
+        assert poor.in_constraint_batch(night, [0.0], [0.0]).all()
+        good = poor.with_site_conditions([_whole_night(seeing_arcsec=0.5)])
+        assert not good.in_constraint_batch(night, [0.0], [0.0]).any()
+        assert poor.in_constraint_batch(night, [0.0], [0.0]).all()
+        cleared = good.with_site_conditions([])
+        assert cleared == tree
+        assert cleared.in_constraint_batch(night, [0.0], [0.0]).all()
+
+    def test_conditions_attached_before_combining_are_kept(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        attached = SiteConditionsConstraint(max_seeing_arcsec=0.8).with_site_conditions(
+            self._samples()
+        )
+        sun = SunConstraint(min_angle=45.0)
+        np.testing.assert_array_equal(
+            (attached | sun).in_constraint_batch(night, self.RAS, self.DECS),
+            sun.in_constraint_batch(night, self.RAS, self.DECS)
+            | self._site_mask(night),
+        )
+
+    def test_a_constraint_without_site_limits_is_unchanged(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        sun = SunConstraint(min_angle=45.0) & SunConstraint(min_angle=30.0)
+        attached = sun.with_site_conditions(self._samples())
+        assert attached == sun and attached is not sun
+        np.testing.assert_array_equal(
+            attached.in_constraint_batch(night, self.RAS, self.DECS),
+            sun.in_constraint_batch(night, self.RAS, self.DECS),
+        )
+        native = Constraint.from_json(sun.model_dump_json())
+        assert json.loads(
+            native.with_site_conditions(_samples_json(self._samples())).to_json()
+        ) == json.loads(native.to_json())
+
+    def test_native_constraint_takes_conditions_when_evaluated(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        sun = SunConstraint(min_angle=45.0)
+        written = SiteConditionsConstraint(max_seeing_arcsec=0.8) | sun
+        stored = written.model_dump_json()
+        native = Constraint.from_json(stored)
+        assert native.in_constraint_batch(night, self.RAS, self.DECS).all()
+
+        tonight = native.with_site_conditions(_samples_json(self._samples()))
+        expected = sun.in_constraint_batch(
+            night, self.RAS, self.DECS
+        ) | self._site_mask(night)
+        np.testing.assert_array_equal(
+            tonight.in_constraint_batch(night, self.RAS, self.DECS), expected
+        )
+        # Its JSON is still the stored constraint, with no samples.
+        assert json.loads(tonight.to_json()) == json.loads(stored)
+        assert tonight.to_dict() == json.loads(stored)
+        assert "samples" not in tonight.to_json()
+        # The conditions survive a native combination made afterwards.
+        both = Constraint.and_(tonight, tonight)
+        np.testing.assert_array_equal(
+            both.in_constraint_batch(night, self.RAS, self.DECS), expected
+        )
+        assert "samples" not in both.to_json()
+        # The original is untouched.
+        assert native.in_constraint_batch(night, self.RAS, self.DECS).all()
+
+    def test_thresholds_survive_attaching_conditions_exactly(self) -> None:
+        limit = 1.1300000000000099
+        native = Constraint.from_json(
+            json.dumps({"type": "site_conditions", "max_seeing_arcsec": limit})
+        )
+        attached = native.with_site_conditions(
+            _samples_json([_whole_night(seeing_arcsec=limit)])
+        )
+        assert json.loads(attached.to_json())["max_seeing_arcsec"] == limit
