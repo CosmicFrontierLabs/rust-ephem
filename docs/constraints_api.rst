@@ -831,6 +831,26 @@ Serialization Methods
    :returns: Dictionary representation of the constraint
    :rtype: dict
 
+.. py:attribute:: Constraint.status
+
+   How a violation of this constraint should be treated: ``"required"`` or
+   ``"preferred"``. Read from the ``status`` key of the constraint's JSON, and
+   ``"required"`` when that key is absent. See
+   :ref:`required-and-preferred-constraints`.
+
+   :type: str
+
+.. py:method:: Constraint.with_status(status)
+
+   Return a copy of this constraint with the given status. The copy evaluates
+   identically and its JSON carries the status. Statuses on nested constraints are
+   left unchanged.
+
+   :param str status: ``"required"`` or ``"preferred"``
+   :returns: A new Constraint instance
+   :rtype: Constraint
+   :raises ValueError: If status is not ``"required"`` or ``"preferred"``
+
 
 Pydantic Configuration Models
 -----------------------------
@@ -866,6 +886,113 @@ Import all constraint models:
        NotConstraint,
        ConstraintConfig,
    )
+
+.. _required-and-preferred-constraints:
+
+Required and Preferred Constraints
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Every constraint model carries a ``status`` field that tells a scheduler what a
+violation means:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 80
+
+   * - ``status``
+     - Meaning of a violation
+   * - ``"required"``
+     - The observation is ineligible. This is the default.
+   * - ``"preferred"``
+     - The observation stays eligible; the preference is simply not met.
+
+The status is metadata. It never changes how a constraint is evaluated: the
+violations, masks and values are the same for either status. The caller reads the
+status alongside the result to decide what the result means.
+
+**Default.** A payload that omits ``status`` reads back as ``"required"``, in the
+Pydantic models and in ``Constraint.from_json`` alike. That is how every
+constraint was interpreted before the field existed, so existing payloads keep
+both their evaluation and their meaning. The Pydantic models always write the
+field; the native factory methods write it only once ``with_status`` has set it.
+
+**Example.** An observation requires at least 45° of Sun separation and prefers
+at least 60°. Both use the same angular calculation and differ only in status:
+
+.. code-block:: python
+
+   from rust_ephem import Constraint, ConstraintListConfig, SunConstraint
+
+   constraints = [
+       SunConstraint(min_angle=45.0, status="required"),
+       SunConstraint(min_angle=60.0, status="preferred"),
+   ]
+   text = ConstraintListConfig.dump_json(constraints).decode()
+
+   # In another process: Pydantic models ...
+   restored = ConstraintListConfig.validate_json(text)
+   required = [c for c in restored if c.is_required]
+   preferred = [c for c in restored if c.is_preferred]
+
+   # ... or native constraints, one JSON object each
+   native = Constraint.from_json(constraints[1].model_dump_json())
+   native.status  # "preferred"
+
+   eligible = all(c.evaluate(ephem, ra, dec).all_satisfied for c in required)
+   preference_met = all(c.evaluate(ephem, ra, dec).all_satisfied for c in preferred)
+
+.. list-table::
+   :header-rows: 1
+   :widths: 25 25 25 25
+
+   * - Sun separation
+     - Required (45°)
+     - Preferred (60°)
+     - Outcome
+   * - 40°
+     - violated
+     - violated
+     - ineligible
+   * - 50°
+     - satisfied
+     - violated
+     - eligible, preference unmet
+   * - 65°
+     - satisfied
+     - satisfied
+     - eligible, preference met
+
+``as_required()`` and ``as_preferred()`` return a copy of a model with the status
+changed, and ``is_required`` / ``is_preferred`` read it.
+
+**Compound expressions.** On a combinator the status describes the result of the
+whole expression. Combinators work on violations, so "prefer A or B", which is
+met when either child passes, is the combinator that is violated only when every
+child is violated:
+
+.. code-block:: python
+
+   prefer_either = (a & b).as_preferred()
+   prefer_either.status                 # "preferred", for the whole expression
+   prefer_either.constraints[0].status  # "required", the child's own status
+
+**Children can also carry a status**, and it survives a round trip through the
+models and through ``Constraint.from_json`` / ``to_json``. A child's status is not
+consulted when its parent is evaluated, though: the parent combines its children's
+pass/fail results exactly as it would without statuses. A preferred child of a
+required parent therefore still makes the parent fail when the parent's logic says
+so. To have a required term and a preferred term interpreted separately, keep them
+as separate constraints, as in the example above, rather than as children of one
+combinator.
+
+**TOML.** A definition writes its own ``status``. The outermost combinator's
+status is written as a top-level ``status`` key beside ``expression``, only when
+it is ``"preferred"``. An expression string cannot hold the status of a combinator
+nested deeper in the tree, so ``to_toml()`` raises ``ValueError`` for such a tree
+instead of dropping the preference; use JSON for it. The same holds for an
+``and`` or ``or`` combinator with a single child: it is written as the
+child alone, so ``to_toml()`` raises ``ValueError`` when its status differs from
+the child's, and otherwise the file reads back as the child with that status.
 
 SunConstraint
 ^^^^^^^^^^^^^

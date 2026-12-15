@@ -16,6 +16,7 @@ import numpy as np
 import numpy.typing as npt
 from astropy.time import Time  # type: ignore[import-untyped]
 from pydantic import BaseModel, TypeAdapter
+from typing_extensions import Self
 
 from ._rust_ephem import ElementwiseResult as ElementwiseResult
 from ._rust_ephem import GridResult as GridResult
@@ -78,9 +79,18 @@ class MovingVisibilityResult(BaseModel):
     constraint_values: dict[str, list[float]] = ...
     cause_value_keys: dict[str, list[str]] = ...
 
+ConstraintStatus: TypeAlias = Literal["required", "preferred"]
+
 class RustConstraintMixin(BaseModel):
     """Base class for Rust constraint configurations"""
 
+    status: ConstraintStatus = "required"
+    @property
+    def is_required(self) -> bool: ...
+    @property
+    def is_preferred(self) -> bool: ...
+    def as_required(self) -> Self: ...
+    def as_preferred(self) -> Self: ...
     def route_around(
         self,
         ephemeris: Ephemeris,
@@ -507,3 +517,4 @@ ConstraintConfig: TypeAlias = (
     | BrightStarConstraint
 )
 CombinedConstraintConfig: TypeAdapter[ConstraintConfig]
+ConstraintListConfig: TypeAdapter[list[ConstraintConfig]]

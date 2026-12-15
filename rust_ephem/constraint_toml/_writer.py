@@ -45,6 +45,12 @@ _EXPRESSION_LEGEND = (
     "at_least(k, a, b, ...) spells out a k-of-n threshold combinator."
 )
 
+_EXPRESSION_STATUS_COMMENT = (
+    "status -- how to treat a violation of the whole expression: 'required' "
+    "makes the observation ineligible, 'preferred' leaves it eligible with the "
+    "preference unmet. Omitted when 'required'."
+)
+
 _CONSTRAINT_EXPRESSION_COMMENT = (
     "constraint_expression -- boolean expression for the wrapped constraint, "
     "see [definitions.*] {ref}"
@@ -67,8 +73,37 @@ class _Compiler:
             index += 1
         return f"{base}_{index}"
 
-    def compile(self, node: RustConstraintMixin) -> tuple[str, int]:
+    def compile(
+        self, node: RustConstraintMixin, *, root: bool = False
+    ) -> tuple[str, int]:
+        # An expression string has nowhere to hold a field of a combinator. The
+        # root combinator's status is written beside ``expression``; one deeper
+        # in the tree cannot be represented, and dropping it would silently
+        # turn a preference into a requirement.
+        if _is_combinator(node) and not root and node.status != "required":
+            raise ValueError(
+                "TOML cannot represent status="
+                f"{node.status!r} on a nested {node.type!r} combinator; "  # type: ignore[attr-defined]
+                "only the outermost combinator and the individual constraints "
+                "can carry a status. Use JSON for this constraint."
+            )
         if isinstance(node, (AndConstraint, OrConstraint, XorConstraint)):
+            # One child compiles to that child alone, so the combinator and its
+            # status are not in the file. That loses nothing while the two
+            # statuses agree. When they differ, reading the file back would
+            # give the child's status to the whole expression: a preference
+            # would become a requirement, or a requirement a preference.
+            if len(node.constraints) == 1:
+                child_status = node.constraints[0].status
+                if child_status != node.status:
+                    raise ValueError(
+                        "TOML cannot represent a one-child "
+                        f"{node.type!r} combinator whose status "
+                        f"({node.status!r}) differs from its child's "
+                        f"({child_status!r}): the expression is written as the "
+                        "child alone, so only one status can be kept. Give both "
+                        "the same status, or use JSON for this constraint."
+                    )
             symbol, level = _LOGICAL_OPERATORS[node.type]
             parts = []
             for child in node.constraints:
@@ -135,10 +170,14 @@ def constraint_to_toml_document(
 
     if _is_combinator(constraint):
         compiler = _Compiler()
-        expression, _ = compiler.compile(constraint)
+        expression, _ = compiler.compile(constraint, root=True)
         _add_comment_lines(doc, _EXPRESSION_LEGEND)
         doc.add("expression", expression)
         doc.add(tomlkit.nl())
+        if constraint.status != "required":
+            _add_comment_lines(doc, _EXPRESSION_STATUS_COMMENT)
+            doc.add("status", constraint.status)
+            doc.add(tomlkit.nl())
         _write_definitions(compiler.definitions, doc)
         return doc
 
