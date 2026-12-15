@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, SupportsFloat, cast
@@ -18,14 +18,19 @@ from typing import TYPE_CHECKING, Any, Literal, SupportsFloat, cast
 import numpy as np
 import numpy.typing as npt
 from pydantic import (
+    AwareDatetime,
     BaseModel,
     ConfigDict,
     Field,
     PrivateAttr,
+    SerializationInfo,
+    SerializerFunctionWrapHandler,
     TypeAdapter,
     field_validator,
+    model_serializer,
     model_validator,
 )
+from typing_extensions import Self
 
 import rust_ephem
 
@@ -268,8 +273,82 @@ def _roll(value: SupportsFloat, index: int) -> float:
         ) from None
 
 
+#: Serialization context under which a sampled constraint writes the samples
+#: attached to it. Used only to hand a constraint to the native evaluator.
+_WITH_SAMPLES = {"rust_ephem_with_samples": True}
+
+
+def _native_constraint(config_json: str) -> Any:
+    """The native constraint for a model's JSON, attached samples included.
+
+    ``Constraint.from_json`` takes a constraint as it is serialized, which
+    never holds samples; only JSON that carries some needs the other door. Text
+    that merely contains the word is served by it just as well.
+    """
+    from rust_ephem import Constraint
+
+    if '"samples"' in config_json:
+        return Constraint._from_json_with_samples(config_json)
+    return Constraint.from_json(config_json)
+
+
 class RustConstraintMixin(BaseModel):
     """Base class for Rust constraint configurations"""
+
+    def with_site_conditions(
+        self, conditions: SiteCondition | Sequence[SiteCondition]
+    ) -> Self:
+        """Return a copy of this constraint evaluated against ``conditions``.
+
+        .. code-block:: python
+
+            now = SiteCondition(seeing_arcsec=0.7, pwv_mm=1.5)
+            constraint.with_site_conditions(now).in_constraint_batch(
+                ephemeris, ras, decs
+            )
+
+        Every :class:`SiteConditionsConstraint` in the constraint, at any depth
+        of a combination, is judged against the conditions; they replace any
+        attached before. A constraint with no site-condition limits is
+        returned as an unchanged copy.
+
+        The conditions are used for evaluation only. They are not fields of
+        the constraint and are never serialized, so limits can be stored and
+        loaded on their own and the conditions supplied when evaluating.
+
+        Args:
+            conditions: One :class:`SiteCondition`, or several when the
+                conditions change over the evaluated period.
+        """
+        if isinstance(conditions, SiteCondition):
+            conditions = [conditions]
+        return self._attach_samples("site_conditions", tuple(conditions))
+
+    def _attach_samples(self, kind: str, samples: tuple[object, ...]) -> Self:
+        """A copy of the tree in which constraints of type ``kind`` hold ``samples``."""
+        update: dict[str, object] = {}
+        for name in type(self).model_fields:
+            value = getattr(self, name)
+            if isinstance(value, RustConstraintMixin):
+                update[name] = value._attach_samples(kind, samples)
+            elif isinstance(value, list) and any(
+                isinstance(item, RustConstraintMixin) for item in value
+            ):
+                update[name] = [
+                    item._attach_samples(kind, samples)
+                    if isinstance(item, RustConstraintMixin)
+                    else item
+                    for item in value
+                ]
+        copy = self.model_copy(update=update)
+        # The copy must not reuse a native constraint built with other samples.
+        copy._rust_constraint = None
+        copy._rust_sweep_constraint = None
+        copy._take_samples(kind, samples)
+        return copy
+
+    def _take_samples(self, kind: str, samples: tuple[object, ...]) -> None:
+        """Hold ``samples`` if this constraint is of type ``kind``."""
 
     def to_toml(self) -> str:
         """Serialize this constraint config to an annotated TOML string.
@@ -379,9 +458,9 @@ class RustConstraintMixin(BaseModel):
     def _get_cached_rust_constraint(self) -> Any:
         """Return lazily cached Rust backend constraint for definition-only config."""
         if getattr(self, "_rust_constraint", None) is None:
-            from rust_ephem import Constraint
-
-            self._rust_constraint = Constraint.from_json(self.model_dump_json())
+            self._rust_constraint = _native_constraint(
+                self.model_dump_json(context=_WITH_SAMPLES)
+            )
         return self._rust_constraint
 
     def _get_cached_sweep_constraint(self) -> Any:
@@ -441,9 +520,8 @@ class RustConstraintMixin(BaseModel):
                 with non-zero pitch/yaw have their ``roll_deg`` set to ``null`` so
                 the Rust layer sweeps all spacecraft rolls for FoR computation.
         """
-        from rust_ephem import Constraint
 
-        config = self.model_dump(mode="json")
+        config = self.model_dump(mode="json", context=_WITH_SAMPLES)
 
         def apply_eval_roll(node: Any) -> None:
             if not isinstance(node, dict):
@@ -537,7 +615,7 @@ class RustConstraintMixin(BaseModel):
                 apply_eval_roll(node.get("constraint"))
 
         apply_eval_roll(config)
-        return Constraint.from_json(json.dumps(config))
+        return _native_constraint(json.dumps(config))
 
     def _is_roll_dependent(self) -> bool:
         """Return True if this constraint tree has a boresight offset with non-zero pitch/yaw."""
@@ -2169,6 +2247,253 @@ class SAAConstraint(RustConstraintMixin):
     )
 
 
+TransparencyLevel = Literal["thin_cloud", "clear", "photometric"]
+"""Sky transparency, ordered from worst to best.
+
+``"thin_cloud"``: thin cloud is present; extinction is variable.
+``"clear"``: no visible cloud, but extinction is not guaranteed stable.
+``"photometric"``: clear with stable extinction, fit for absolute photometry.
+"""
+
+
+class SiteCondition(BaseModel):
+    """Atmospheric conditions at a site: seeing, transparency and water vapour.
+
+    Give any of the three quantities and pass the result to
+    :meth:`~RustConstraintMixin.with_site_conditions` to evaluate a constraint
+    against it:
+
+    .. code-block:: python
+
+        now = SiteCondition(seeing_arcsec=0.7, transparency="clear", pwv_mm=1.5)
+
+    With no ``valid_from`` or ``valid_until`` the condition holds at every
+    evaluated time, which is what evaluating against the current conditions
+    needs.
+
+    **Conditions that change over time.** ``valid_from`` and ``valid_until``
+    limit a condition to the half-open interval
+    ``valid_from <= t < valid_until``, so several can describe one night and
+    consecutive ones can share an endpoint. Either bound may be given alone.
+    Where more than one condition provides a quantity at a time, the one
+    whose ``valid_from`` is latest is used, and one with no ``valid_from``
+    yields to any that has one; that makes an undated condition a baseline
+    that dated measurements override while they are valid.
+
+    Attributes:
+        seeing_arcsec: Seeing as image full width at half maximum, in arcseconds
+        transparency: Sky transparency: "thin_cloud", "clear" or "photometric"
+        pwv_mm: Precipitable water vapour as column depth, in millimetres
+        site: Identifier of the site the condition belongs to, optional. A
+            condition naming a different site from the constraint is ignored;
+            one naming no site applies to any site.
+        source: "measured" or "forecast", optional. Carried for the caller; it
+            does not affect evaluation.
+        valid_from: Start of validity (inclusive), optional. Must be
+            timezone-aware.
+        valid_until: End of validity (exclusive), optional. Must be
+            timezone-aware and later than ``valid_from``.
+    """
+
+    valid_from: AwareDatetime | None = Field(
+        default=None,
+        description="Start of validity (inclusive), timezone-aware; "
+        "omitted, the sample has always been valid",
+    )
+    valid_until: AwareDatetime | None = Field(
+        default=None,
+        description="End of validity (exclusive), timezone-aware; "
+        "omitted, the sample never expires",
+    )
+    seeing_arcsec: float | None = Field(
+        default=None,
+        gt=0.0,
+        allow_inf_nan=False,
+        description="Seeing as image FWHM in arcseconds",
+    )
+    transparency: TransparencyLevel | None = Field(
+        default=None,
+        description="Sky transparency: thin_cloud, clear or photometric",
+    )
+    pwv_mm: float | None = Field(
+        default=None,
+        ge=0.0,
+        allow_inf_nan=False,
+        description="Precipitable water vapour column depth in millimetres",
+    )
+    site: str | None = Field(
+        default=None, description="Identifier of the site the sample belongs to"
+    )
+    source: Literal["measured", "forecast"] | None = Field(
+        default=None, description="Whether the sample was measured or forecast"
+    )
+
+    @model_validator(mode="after")
+    def validate_sample(self) -> SiteCondition:
+        # Compared as instants. Two datetimes that share a tzinfo object are
+        # compared by Python on their wall-clock fields, ignoring ``fold``, so
+        # a period across the end of daylight saving time would otherwise look
+        # reversed (and a reversed one valid).
+        if (
+            self.valid_from is not None
+            and self.valid_until is not None
+            and self.valid_until.astimezone(timezone.utc)
+            <= self.valid_from.astimezone(timezone.utc)
+        ):
+            raise ValueError("valid_until must be later than valid_from")
+        if (
+            self.seeing_arcsec is None
+            and self.transparency is None
+            and self.pwv_mm is None
+        ):
+            raise ValueError(
+                "at least one of seeing_arcsec, transparency or pwv_mm is required"
+            )
+        return self
+
+
+class SiteConditionsConstraint(RustConstraintMixin):
+    """Site-condition constraint: seeing, transparency and water vapour
+
+    Limits a ground-based observation by atmospheric conditions. Any
+    combination of the three limits can be set; each is checked independently
+    and the constraint is satisfied only when every limit that is set is met.
+
+    * Seeing: ``max_seeing_arcsec``, image full width at half maximum in
+      arcseconds. Satisfied when the seeing is at or below the limit.
+    * Transparency: ``min_transparency``, on a three-level scale. Satisfied
+      when the level is at or better than the limit.
+    * PWV: ``max_pwv_mm``, precipitable water vapour as column depth in
+      millimetres. Satisfied when the depth is at or below the limit.
+
+    All limits are inclusive: with a 0.8 arcsec seeing limit, 0.8 passes and
+    0.9 fails. The transparency scale runs ``thin_cloud`` < ``clear`` <
+    ``photometric``, so a limit of ``clear`` admits clear and photometric and
+    rejects thin cloud.
+
+    **Supplying the conditions.** The constraint holds limits only. Give it
+    the conditions to judge them against with :meth:`with_site_conditions`:
+
+    .. code-block:: python
+
+        limits = SiteConditionsConstraint(max_seeing_arcsec=0.8, max_pwv_mm=2.0)
+        now = SiteCondition(seeing_arcsec=0.7, pwv_mm=1.5)
+        limits.with_site_conditions(now).evaluate(ephemeris, ra, dec)
+
+    The method is available on every constraint, so the limits can be one
+    part of a combination, stored and loaded as JSON or TOML, and given the
+    conditions afterwards: ``(limits | sun).with_site_conditions(now)``. The
+    conditions are never serialized.
+
+    **A limit with no condition.** If a limit is set and no condition
+    provides that quantity at an evaluated time, evaluating raises
+    ``ValueError`` naming what is missing. A violation therefore always means
+    the conditions were supplied and were not good enough. Set
+    ``without_samples="pass"`` to have the constraint pass instead when no
+    conditions at all were supplied; ``site_conditions_bypassed`` in
+    ``constraint_values`` is then 1.
+
+    **Reported values.** ``constraint_values`` on a result holds the
+    conditions that were used: ``seeing_arcsec``, ``transparency_rank``
+    (0 thin cloud, 1 clear, 2 photometric) and ``pwv_mm`` at each time, NaN
+    for a quantity that has no limit and no condition.
+
+    Conditions that change over a night, baselines and sites are described on
+    :class:`SiteCondition`. The constraint depends only on time, not on the
+    target.
+
+    Attributes:
+        type: Always "site_conditions"
+        max_seeing_arcsec: Largest acceptable seeing FWHM in arcseconds, optional
+        min_transparency: Worst acceptable transparency, optional
+        max_pwv_mm: Largest acceptable precipitable water vapour in mm, optional
+        site: Identifier of the site the limits apply to, optional. A
+            condition naming a different site is ignored.
+        without_samples: ``"raise"`` (default) or ``"pass"``: what evaluating
+            does when no conditions at all were supplied
+    """
+
+    type: Literal["site_conditions"] = "site_conditions"
+    max_seeing_arcsec: float | None = Field(
+        default=None,
+        gt=0.0,
+        allow_inf_nan=False,
+        description="Largest acceptable seeing FWHM in arcseconds (inclusive)",
+    )
+    min_transparency: TransparencyLevel | None = Field(
+        default=None,
+        description="Worst acceptable transparency (inclusive) on the scale "
+        "thin_cloud < clear < photometric",
+    )
+    max_pwv_mm: float | None = Field(
+        default=None,
+        ge=0.0,
+        allow_inf_nan=False,
+        description="Largest acceptable precipitable water vapour in millimetres "
+        "(inclusive)",
+    )
+    site: str | None = Field(
+        default=None, description="Identifier of the site the limits apply to"
+    )
+    without_samples: Literal["raise", "pass"] = Field(
+        default="raise",
+        description="What evaluating does when no samples at all were supplied: "
+        "'raise' an error, or 'pass' to bypass the limits",
+    )
+    # Conditions attached by with_site_conditions. Not a field: they are
+    # supplied when evaluating and never serialized.
+    _samples: tuple[SiteCondition, ...] = PrivateAttr(default=())
+
+    @property
+    def samples(self) -> tuple[SiteCondition, ...]:
+        """The conditions attached for evaluation; empty until
+        :meth:`with_site_conditions` supplies them. Not serialized."""
+        return self._samples
+
+    def _take_samples(self, kind: str, samples: tuple[object, ...]) -> None:
+        if kind == "site_conditions":
+            self._samples = tuple(
+                SiteCondition.model_validate(sample) for sample in samples
+            )
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_stored_samples(cls, data: object) -> object:
+        if isinstance(data, dict) and "samples" in data:
+            raise ValueError(
+                "samples are not part of the constraint: supply measured or "
+                "forecast conditions when evaluating, with "
+                "with_site_conditions(samples)"
+            )
+        return data
+
+    @model_serializer(mode="wrap")
+    def _serialize(
+        self, handler: SerializerFunctionWrapHandler, info: SerializationInfo
+    ) -> dict[str, object]:
+        data: dict[str, object] = handler(self)
+        # Only the hand-off to the native evaluator carries the samples.
+        if info.context is not None and info.context.get("rust_ephem_with_samples"):
+            data["samples"] = [
+                sample.model_dump(mode="json", exclude_none=True)
+                for sample in self._samples
+            ]
+        return data
+
+    @model_validator(mode="after")
+    def validate_limits(self) -> SiteConditionsConstraint:
+        if (
+            self.max_seeing_arcsec is None
+            and self.min_transparency is None
+            and self.max_pwv_mm is None
+        ):
+            raise ValueError(
+                "at least one of max_seeing_arcsec, min_transparency or "
+                "max_pwv_mm is required"
+            )
+        return self
+
+
 class AltAzConstraint(RustConstraintMixin):
     """Altitude/Azimuth constraint
 
@@ -2781,6 +3106,7 @@ ConstraintConfig = (
     | OrbitRamConstraint
     | OrbitPoleConstraint
     | SAAConstraint
+    | SiteConditionsConstraint
     | AltAzConstraint
     | BrightStarConstraint
     | AndConstraint
