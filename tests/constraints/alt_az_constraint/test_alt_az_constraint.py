@@ -226,34 +226,50 @@ class TestSignedMinimumAltitude:
         The bound is the altitude exactly as computed, with all its digits, so
         this fails if any path (the native constructor, a native JSON round
         trip, or the model) moves the bound by even one unit in the last place.
+
+        The whole grid and a single sample are checked against their own
+        altitudes: frame rotations are interpolated between neighbouring
+        samples, so a sample evaluated alone can differ from the same sample
+        on the grid in the last digits (about 1e-14 degrees).
         """
         ra, dec = 270.0, 0.0
-        altitudes = np.asarray(ground_ephemeris.radec_to_altaz(ra, dec))[:, 0]
+        on_grid = np.asarray(ground_ephemeris.radec_to_altaz(ra, dec))[:, 0]
         # Index 41 (about -1.9966 degrees) is a value that a parse which is
         # not exact moves upward; the rest widen the net.
-        assert altitudes[41] < 0.0
+        assert on_grid[41] < 0.0
 
-        def violated(constraint: "Constraint | AltAzConstraint", sample: int) -> bool:
-            single = constraint.evaluate(ground_ephemeris, ra, dec, indices=[sample])
+        def grid_violated(
+            constraint: "Constraint | AltAzConstraint", sample: int
+        ) -> bool:
             batch = constraint.in_constraint_batch(ground_ephemeris, [ra], [dec])
-            assert bool(single.constraint_array[0]) == bool(batch[0, sample])
             return bool(batch[0, sample])
 
-        for sample, value in enumerate(altitudes):
-            bound = float(value)
-            native = Constraint.alt_az(min_altitude=bound)
-            round_tripped = Constraint.from_json(native.to_json())
-            assert json.loads(native.to_json())["min_altitude"] == bound
-            assert json.loads(round_tripped.to_json())["min_altitude"] == bound
-            assert not violated(native, sample), (sample, bound)
-            assert not violated(round_tripped, sample), (sample, bound)
-            assert not violated(AltAzConstraint(min_altitude=bound), sample)
+        def alone_violated(
+            constraint: "Constraint | AltAzConstraint", sample: int
+        ) -> bool:
+            single = constraint.evaluate(ground_ephemeris, ra, dec, indices=[sample])
+            return bool(single.constraint_array[0])
 
-            # The next float up is a bound the same sample falls below.
-            above = float(np.nextafter(bound, np.inf))
-            native_above = Constraint.alt_az(min_altitude=above)
-            assert violated(Constraint.from_json(native_above.to_json()), sample)
-            assert violated(AltAzConstraint(min_altitude=above), sample)
+        for sample in range(len(on_grid)):
+            alone = ground_ephemeris.radec_to_altaz(ra, dec, time_indices=[sample])
+            for value, violated in (
+                (on_grid[sample], grid_violated),
+                (np.asarray(alone)[0, 0], alone_violated),
+            ):
+                bound = float(value)
+                native = Constraint.alt_az(min_altitude=bound)
+                round_tripped = Constraint.from_json(native.to_json())
+                assert json.loads(native.to_json())["min_altitude"] == bound
+                assert json.loads(round_tripped.to_json())["min_altitude"] == bound
+                assert not violated(native, sample), (sample, bound)
+                assert not violated(round_tripped, sample), (sample, bound)
+                assert not violated(AltAzConstraint(min_altitude=bound), sample)
+
+                # The next float up is a bound the same sample falls below.
+                above = float(np.nextafter(bound, np.inf))
+                native_above = Constraint.alt_az(min_altitude=above)
+                assert violated(Constraint.from_json(native_above.to_json()), sample)
+                assert violated(AltAzConstraint(min_altitude=above), sample)
 
     def test_signed_bound_differs_from_horizontal_bound(
         self, ground_ephemeris: "rust_ephem.GroundEphemeris"
