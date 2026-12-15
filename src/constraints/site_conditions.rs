@@ -161,7 +161,9 @@ impl ConstraintConfig for SiteConditionsConfig {
     }
 }
 
-// Reasons a sample of time is violated. Several can hold at once.
+// Reasons the limits are not met at a time. Several can hold at once. The
+// `*_MISSING` reasons are never reported as a violation: evaluating a time
+// that has one is an error, see `SiteConditionsEvaluator::conditions`.
 const SEEING_EXCEEDED: u8 = 1;
 const SEEING_MISSING: u8 = 1 << 1;
 const TRANSPARENCY_BELOW: u8 = 1 << 2;
@@ -251,12 +253,67 @@ impl SiteConditionsEvaluator {
         }
     }
 
-    fn conditions(&self, times: &[DateTime<Utc>]) -> Vec<Conditions> {
-        times.iter().map(|time| self.conditions_at(time)).collect()
+    /// The conditions at every evaluated time.
+    ///
+    /// A limit can only be judged against a sample that is valid at that time,
+    /// so it is an error for any evaluated time to lack one: the caller did not
+    /// supply the data the constraint requires. Nothing is evaluated then,
+    /// rather than reporting the target as blocked.
+    fn conditions(&self, times: &[DateTime<Utc>]) -> Result<Vec<Conditions>, String> {
+        let conditions: Vec<Conditions> =
+            times.iter().map(|time| self.conditions_at(time)).collect();
+        let uncovered: Vec<usize> = (0..conditions.len())
+            .filter(|&i| conditions[i].reasons & ANY_MISSING != 0)
+            .collect();
+        let (Some(&first), Some(&last)) = (uncovered.first(), uncovered.last()) else {
+            return Ok(conditions);
+        };
+        let missing = uncovered
+            .iter()
+            .fold(0, |bits, &i| bits | conditions[i].reasons);
+        let mut quantities = Vec::new();
+        if missing & SEEING_MISSING != 0 {
+            quantities.push("seeing_arcsec");
+        }
+        if missing & TRANSPARENCY_MISSING != 0 {
+            quantities.push("transparency");
+        }
+        if missing & PWV_MISSING != 0 {
+            quantities.push("pwv_mm");
+        }
+        let site = self
+            .config
+            .site
+            .as_ref()
+            .map_or(String::new(), |site| format!(" for site '{site}'"));
+        let given = if self.config.samples.is_empty() {
+            "no site conditions were supplied".to_string()
+        } else {
+            format!(
+                "the {} supplied sample(s) do not cover them",
+                self.config.samples.len()
+            )
+        };
+        Err(format!(
+            "{}: no valid sample{site} provides {} at {} of {} evaluated times \
+             (first {}, last {}); {given}. Supply conditions covering every \
+             evaluated time with with_site_conditions(samples)",
+            self.format_name(),
+            quantities.join(", "),
+            uncovered.len(),
+            times.len(),
+            times[first].to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            times[last].to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        ))
+    }
+
+    /// `conditions`, with the error raised to Python as a `ValueError`.
+    fn required_conditions(&self, times: &[DateTime<Utc>]) -> PyResult<Vec<Conditions>> {
+        self.conditions(times)
+            .map_err(pyo3::exceptions::PyValueError::new_err)
     }
 
     fn describe(&self, conditions: &Conditions) -> String {
-        const MISSING: &str = "sample missing or outside its validity period";
         let mut parts = Vec::new();
         let reasons = conditions.reasons;
         if reasons & SEEING_EXCEEDED != 0 {
@@ -265,9 +322,6 @@ impl SiteConditionsEvaluator {
                 conditions.seeing_arcsec.unwrap_or(f64::NAN),
                 self.config.max_seeing_arcsec.unwrap_or(f64::NAN)
             ));
-        }
-        if reasons & SEEING_MISSING != 0 {
-            parts.push(format!("seeing {MISSING}"));
         }
         if reasons & TRANSPARENCY_BELOW != 0 {
             parts.push(format!(
@@ -278,18 +332,12 @@ impl SiteConditionsEvaluator {
                     .map_or("unknown", |t| t.label())
             ));
         }
-        if reasons & TRANSPARENCY_MISSING != 0 {
-            parts.push(format!("transparency {MISSING}"));
-        }
         if reasons & PWV_EXCEEDED != 0 {
             parts.push(format!(
                 "PWV {} mm exceeds limit {} mm",
                 conditions.pwv_mm.unwrap_or(f64::NAN),
                 self.config.max_pwv_mm.unwrap_or(f64::NAN)
             ));
-        }
-        if reasons & PWV_MISSING != 0 {
-            parts.push(format!("PWV {MISSING}"));
         }
         format!("Site conditions: {}", parts.join("; "))
     }
@@ -339,16 +387,10 @@ impl SiteConditionsEvaluator {
 
     /// Per-time values reported alongside the mask.
     ///
-    /// Each quantity is NaN where no valid sample provides it. A `*_missing`
-    /// flag is 1 where a limit is set but no valid sample provides that
-    /// quantity, which is what makes the limit impossible to establish.
-    fn named_rows(conditions: &[Conditions]) -> [(&'static str, Vec<f64>); 7] {
-        let flag = |bits: u8| -> Vec<f64> {
-            conditions
-                .iter()
-                .map(|c| f64::from(u8::from(c.reasons & bits != 0)))
-                .collect()
-        };
+    /// A quantity with a limit always has a value, since evaluating a time
+    /// without one is an error. A quantity with no limit is NaN where no valid
+    /// sample provides it.
+    fn named_rows(conditions: &[Conditions]) -> [(&'static str, Vec<f64>); 3] {
         [
             (
                 "seeing_arcsec",
@@ -371,10 +413,6 @@ impl SiteConditionsEvaluator {
                     .map(|c| c.pwv_mm.unwrap_or(f64::NAN))
                     .collect(),
             ),
-            ("seeing_missing", flag(SEEING_MISSING)),
-            ("transparency_missing", flag(TRANSPARENCY_MISSING)),
-            ("pwv_missing", flag(PWV_MISSING)),
-            ("site_conditions_missing", flag(ANY_MISSING)),
         ]
     }
 
@@ -399,7 +437,7 @@ impl ConstraintEvaluator for SiteConditionsEvaluator {
     ) -> PyResult<super::diagonal::DiagonalEvaluation> {
         let indices = super::diagonal::time_indices(ephemeris, ras, decs, indices)?;
         let times = ephemeris.get_times_at_indices(Some(&indices))?;
-        let conditions = self.conditions(&times);
+        let conditions = self.required_conditions(&times)?;
         let mask = conditions.iter().map(|c| c.reasons != 0).collect();
         let values = Self::named_rows(&conditions)
             .into_iter()
@@ -420,7 +458,7 @@ impl ConstraintEvaluator for SiteConditionsEvaluator {
         time_indices: Option<&[usize]>,
     ) -> PyResult<ConstraintResult> {
         let times = ephemeris.get_times_at_indices(time_indices)?;
-        let conditions = self.conditions(&times);
+        let conditions = self.required_conditions(&times)?;
         let violations = self.violations(&times, &conditions);
         let all_satisfied = violations.is_empty();
         Ok(ConstraintResult::new(
@@ -439,7 +477,7 @@ impl ConstraintEvaluator for SiteConditionsEvaluator {
         time_indices: Option<&[usize]>,
     ) -> PyResult<Array2<bool>> {
         let times = ephemeris.get_times_at_indices(time_indices)?;
-        let conditions = self.conditions(&times);
+        let conditions = self.required_conditions(&times)?;
         Ok(Self::broadcast_mask(target_ras.len(), &conditions))
     }
 
@@ -455,7 +493,7 @@ impl ConstraintEvaluator for SiteConditionsEvaluator {
             ));
         }
         let times = ephemeris.get_times_at_indices(time_indices)?;
-        let conditions = self.conditions(&times);
+        let conditions = self.required_conditions(&times)?;
         Ok(Some(Self::broadcast_mask(
             target_unit_vectors.nrows(),
             &conditions,
@@ -470,7 +508,7 @@ impl ConstraintEvaluator for SiteConditionsEvaluator {
         time_indices: Option<&[usize]>,
     ) -> PyResult<HashMap<String, Array2<f64>>> {
         let times = ephemeris.get_times_at_indices(time_indices)?;
-        let conditions = self.conditions(&times);
+        let conditions = self.required_conditions(&times)?;
         let n_targets = target_ras.len();
         Ok(Self::named_rows(&conditions)
             .into_iter()
@@ -481,6 +519,27 @@ impl ConstraintEvaluator for SiteConditionsEvaluator {
                 )
             })
             .collect())
+    }
+
+    /// The value keys are fixed, so they are listed without evaluating: the
+    /// default probes the first time of the ephemeris, which need not be one
+    /// the caller asked for or one the samples cover.
+    fn compute_cause_value_keys(
+        &self,
+        _ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
+        _target_ras: &[f64],
+        _target_decs: &[f64],
+        _time_indices: Option<&[usize]>,
+    ) -> PyResult<HashMap<String, Vec<String>>> {
+        let mut value_keys: Vec<String> = Self::named_rows(&[])
+            .into_iter()
+            .map(|(name, _)| name.to_string())
+            .collect();
+        value_keys.sort();
+        Ok(HashMap::from([(
+            super::core::value_key_prefix(&self.name()),
+            value_keys,
+        )]))
     }
 
     fn name(&self) -> String {
@@ -652,30 +711,107 @@ mod tests {
     fn violation_windows_split_when_the_reason_changes() {
         let mut config = limits();
         config.max_seeing_arcsec = Some(0.8);
+        config.max_pwv_mm = Some(2.0);
+        config.samples.push(SiteConditionSample {
+            seeing_arcsec: Some(0.7),
+            pwv_mm: Some(1.0),
+            ..sample(at(3, 0), at(4, 0))
+        });
         config.samples.push(SiteConditionSample {
             seeing_arcsec: Some(0.9),
             ..sample(at(3, 0), at(3, 20))
         });
         config.samples.push(SiteConditionSample {
-            seeing_arcsec: Some(0.7),
-            ..sample(at(3, 40), at(3, 50))
+            pwv_mm: Some(2.5),
+            ..sample(at(3, 20), at(3, 40))
+        });
+        config.samples.push(SiteConditionSample {
+            seeing_arcsec: Some(1.1),
+            ..sample(at(3, 50), at(4, 0))
         });
         let evaluator = SiteConditionsEvaluator {
             config: config.clone(),
         };
         let times: Vec<_> = (0..6).map(|i| at(3, i * 10)).collect();
-        let conditions = evaluator.conditions(&times);
+        let conditions = evaluator.conditions(&times).expect("every time is covered");
         let violations = evaluator.violations(&times, &conditions);
-        // 3:00-3:10 exceeded, 3:20-3:30 missing, 3:40 fine, 3:50 missing.
+        // 3:00-3:10 seeing, 3:20-3:30 PWV, 3:40 fine, 3:50 seeing.
         assert_eq!(violations.len(), 3);
         assert_eq!(violations[0].start_time_internal, at(3, 0));
         assert_eq!(violations[0].end_time_internal, at(3, 10));
-        assert!(violations[0].description.contains("exceeds"));
+        assert!(violations[0]
+            .description
+            .contains("seeing 0.9 arcsec exceeds"));
         assert_eq!(violations[1].start_time_internal, at(3, 20));
         assert_eq!(violations[1].end_time_internal, at(3, 30));
-        assert!(violations[1].description.contains("missing"));
+        assert!(violations[1].description.contains("PWV 2.5 mm exceeds"));
         assert_eq!(violations[2].start_time_internal, at(3, 50));
         assert_eq!(violations[2].end_time_internal, at(3, 50));
+    }
+
+    #[test]
+    fn evaluating_without_any_samples_is_an_error() {
+        let mut config = limits();
+        config.max_seeing_arcsec = Some(0.8);
+        config.max_pwv_mm = Some(2.0);
+        config.site = Some("north".to_string());
+        let evaluator = SiteConditionsEvaluator { config };
+        let times: Vec<_> = (0..6).map(|i| at(3, i * 10)).collect();
+        let error = evaluator.conditions(&times).expect_err("nothing supplied");
+        assert!(
+            error.contains("no site conditions were supplied"),
+            "{error}"
+        );
+        assert!(error.contains("for site 'north'"), "{error}");
+        assert!(error.contains("seeing_arcsec, pwv_mm"), "{error}");
+        assert!(error.contains("6 of 6 evaluated times"), "{error}");
+        assert!(error.contains("with_site_conditions(samples)"), "{error}");
+    }
+
+    #[test]
+    fn evaluating_a_time_no_sample_covers_is_an_error() {
+        let mut config = limits();
+        config.max_seeing_arcsec = Some(0.8);
+        config.max_pwv_mm = Some(2.0);
+        // Seeing for the whole hour, PWV only until 3:40.
+        config.samples.push(SiteConditionSample {
+            seeing_arcsec: Some(0.7),
+            ..sample(at(3, 0), at(4, 0))
+        });
+        config.samples.push(SiteConditionSample {
+            pwv_mm: Some(1.0),
+            ..sample(at(3, 0), at(3, 40))
+        });
+        let evaluator = SiteConditionsEvaluator { config };
+        let times: Vec<_> = (0..6).map(|i| at(3, i * 10)).collect();
+
+        // The covered part evaluates, and bad conditions there are violations.
+        assert!(evaluator.conditions(&times[..4]).is_ok());
+
+        let error = evaluator.conditions(&times).expect_err("PWV runs out");
+        assert!(error.contains("provides pwv_mm at 2 of 6"), "{error}");
+        assert!(error.contains("first 2024-03-20T03:40:00Z"), "{error}");
+        assert!(error.contains("last 2024-03-20T03:50:00Z"), "{error}");
+        assert!(
+            error.contains("2 supplied sample(s) do not cover"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_quantity_without_a_limit_needs_no_sample() {
+        let mut config = limits();
+        config.max_seeing_arcsec = Some(0.8);
+        config.samples.push(SiteConditionSample {
+            seeing_arcsec: Some(0.7),
+            ..sample(at(3, 0), at(4, 0))
+        });
+        let evaluator = SiteConditionsEvaluator { config };
+        let conditions = evaluator
+            .conditions(&[at(3, 30)])
+            .expect("seeing is covered");
+        assert_eq!(conditions[0].reasons, 0);
+        assert!(conditions[0].pwv_mm.is_none());
     }
 
     #[test]

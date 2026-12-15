@@ -166,11 +166,12 @@ class TestModel:
             step_size=900,
         )
         limits = _limits(max_seeing_arcsec=0.8, samples=[sample])
-        # Samples at 05:30, 05:45, 06:00, 06:15 and 06:30 UTC; the period is
+        # Times at 05:30, 05:45, 06:00, 06:15 and 06:30 UTC; the period is
         # 05:45 (inclusive) to 06:15 (exclusive).
-        np.testing.assert_array_equal(
-            _mask(limits, ephemeris), [True, False, False, True, True]
-        )
+        assert limits.evaluate(ephemeris, 0.0, 0.0, indices=[1, 2]).all_satisfied
+        for uncovered in (0, 3, 4):
+            with pytest.raises(ValueError, match="no valid sample"):
+                limits.evaluate(ephemeris, 0.0, 0.0, indices=[uncovered])
 
     def test_sample_needs_timezone(self) -> None:
         with pytest.raises(ValidationError):
@@ -293,19 +294,23 @@ class TestRoundTrip:
         self, night: rust_ephem.GroundEphemeris
     ) -> None:
         plus_two = timezone(timedelta(hours=2))
+        poor = _whole_night(seeing_arcsec=1.5)
         utc = _limits(
-            max_seeing_arcsec=0.8, samples=[_sample(1.0, 2.0, seeing_arcsec=0.7)]
+            max_seeing_arcsec=0.8, samples=[poor, _sample(1.0, 2.0, seeing_arcsec=0.7)]
         )
         offset = _limits(
             max_seeing_arcsec=0.8,
             samples=[
+                poor,
                 SiteConditionSample(
                     valid_from=(NIGHT_START + HOUR).astimezone(plus_two),
                     valid_until=(NIGHT_START + 2 * HOUR).astimezone(plus_two),
                     seeing_arcsec=0.7,
-                )
+                ),
             ],
         )
+        hours = np.arange(25) / 6.0
+        np.testing.assert_array_equal(_mask(utc, night), (hours < 1.0) | (hours >= 2.0))
         np.testing.assert_array_equal(_mask(utc, night), _mask(offset, night))
 
 
@@ -324,7 +329,6 @@ class TestLimits:
         result = _evaluate(constraint, night)
         assert result.all_satisfied is passes
         np.testing.assert_array_equal(_value(result, "seeing_arcsec"), seeing)
-        assert not _value(result, "seeing_missing").any()
 
     @pytest.mark.parametrize(
         ("transparency", "passes"),
@@ -529,15 +533,48 @@ class TestConditionsChangeOverANight:
 
 
 class TestMissingSamples:
-    def test_no_samples_cannot_establish_the_limit(
+    """Evaluating a time no valid sample covers is an error, not a violation."""
+
+    COVERED = tuple(range(6, 12))  # 04:00 to 04:50, inside a 04:00-05:00 sample
+
+    def test_no_samples_is_an_error(self, night: rust_ephem.GroundEphemeris) -> None:
+        limits = SiteConditionsConstraint(max_seeing_arcsec=0.8)
+        with pytest.raises(ValueError, match="no site conditions were supplied") as e:
+            _evaluate(limits, night)
+        message = str(e.value)
+        assert "SiteConditionsConstraint(max_seeing=0.8arcsec)" in message
+        assert "provides seeing_arcsec at 25 of 25 evaluated times" in message
+        assert "first 2024-03-20T03:00:00Z, last 2024-03-20T07:00:00Z" in message
+        assert "with_site_conditions(samples)" in message
+
+    def test_every_evaluation_path_raises(
         self, night: rust_ephem.GroundEphemeris
     ) -> None:
-        result = _evaluate(SiteConditionsConstraint(max_seeing_arcsec=0.8), night)
-        assert not result.all_satisfied
-        assert np.asarray(result.constraint_array, dtype=bool).all()
-        assert _value(result, "seeing_missing").all()
-        assert _value(result, "site_conditions_missing").all()
-        assert np.isnan(_value(result, "seeing_arcsec")).all()
+        limits = SiteConditionsConstraint(max_seeing_arcsec=0.8)
+        native = Constraint.from_json(limits.model_dump_json())
+        match = "no site conditions were supplied"
+        with pytest.raises(ValueError, match=match):
+            limits.evaluate(night, 0.0, 0.0)
+        with pytest.raises(ValueError, match=match):
+            limits.in_constraint_batch(night, [0.0, 10.0], [0.0, 5.0])
+        with pytest.raises(ValueError, match=match):
+            limits.evaluate_batch(night, [0.0, 10.0], [0.0, 5.0])
+        with pytest.raises(ValueError, match=match):
+            limits.in_constraint(NIGHT_START + HOUR, night, 0.0, 0.0)
+        with pytest.raises(ValueError, match=match):
+            native.evaluate(night, 0.0, 0.0)
+        with pytest.raises(ValueError, match=match):
+            native.in_constraint_batch(night, [0.0], [0.0])
+
+    def test_a_combination_raises_too(self, night: rust_ephem.GroundEphemeris) -> None:
+        """Another term cannot hide that the conditions were not supplied."""
+        limits = SiteConditionsConstraint(max_seeing_arcsec=0.8)
+        sun = SunConstraint(min_angle=45.0)
+        for tree in (limits | sun, limits & sun, sun | limits, sun & limits, ~limits):
+            with pytest.raises(ValueError, match="no site conditions were supplied"):
+                tree.in_constraint_batch(night, [0.0, 180.0], [0.0, 30.0])
+            with pytest.raises(ValueError, match="no site conditions were supplied"):
+                tree.evaluate(night, 180.0, 30.0)
 
     def test_seeing_alone_cannot_satisfy_seeing_and_pwv(
         self, night: rust_ephem.GroundEphemeris
@@ -547,14 +584,11 @@ class TestMissingSamples:
             max_pwv_mm=2.0,
             samples=[_whole_night(seeing_arcsec=0.7)],
         )
-        result = _evaluate(constraint, night)
-        assert not result.all_satisfied
-        # The report says which quantity is missing, and that seeing is fine.
-        assert not _value(result, "seeing_missing").any()
-        assert _value(result, "pwv_missing").all()
-        assert _value(result, "site_conditions_missing").all()
-        np.testing.assert_array_equal(_value(result, "seeing_arcsec"), 0.7)
-        assert np.isnan(_value(result, "pwv_mm")).all()
+        # The error names the quantity that is missing, and only that one.
+        with pytest.raises(ValueError, match="provides pwv_mm at 25 of 25") as e:
+            _evaluate(constraint, night)
+        assert "seeing_arcsec" not in str(e.value)
+        assert "the 1 supplied sample(s) do not cover them" in str(e.value)
 
         # The same seeing sample does satisfy a seeing-only requirement.
         seeing_only = _limits(
@@ -567,34 +601,47 @@ class TestMissingSamples:
         constraint = _limits(
             max_seeing_arcsec=0.8, samples=[_sample(1.0, 2.0, seeing_arcsec=0.7)]
         )
-        result = _evaluate(constraint, night)
-        hours = np.array(
-            [(t - NIGHT_START).total_seconds() / 3600.0 for t in result.timestamps]
-        )
-        valid = (hours >= 1.0) & (hours < 2.0)
-        violated = np.asarray(result.constraint_array, dtype=bool)
-        np.testing.assert_array_equal(violated, ~valid)
-        np.testing.assert_array_equal(_value(result, "seeing_missing"), ~valid)
-        assert np.isnan(_value(result, "seeing_arcsec")[~valid]).all()
-        # Before, during and after the validity period.
-        assert len(result.violations) == 2
-        assert result.violations[0].end_time == NIGHT_START + 50 * timedelta(minutes=1)
-        assert result.violations[1].start_time == NIGHT_START + 2 * HOUR
+        with pytest.raises(ValueError, match="at 19 of 25 evaluated times") as e:
+            _evaluate(constraint, night)
+        assert "first 2024-03-20T03:00:00Z, last 2024-03-20T07:00:00Z" in str(e.value)
 
-    def test_missing_is_distinguished_from_exceeded(
+        # The times the sample covers evaluate.
+        inside = constraint.evaluate(night, 0.0, 0.0, indices=list(self.COVERED))
+        assert inside.all_satisfied
+        np.testing.assert_array_equal(_value(inside, "seeing_arcsec"), 0.7)
+        assert not constraint.in_constraint_batch(
+            night, [0.0], [0.0], indices=list(self.COVERED)
+        ).any()
+        # The instant before the start and the end itself are not covered.
+        for index in (5, 12):
+            with pytest.raises(ValueError, match="at 1 of 1 evaluated times"):
+                constraint.evaluate(night, 0.0, 0.0, indices=[index])
+
+    def test_a_gap_between_samples_is_an_error(
         self, night: rust_ephem.GroundEphemeris
     ) -> None:
         constraint = _limits(
-            max_seeing_arcsec=0.8, samples=[_sample(0.0, 2.0, seeing_arcsec=1.2)]
+            max_seeing_arcsec=0.8,
+            samples=[
+                _sample(-1.0, 1.0, seeing_arcsec=0.7),
+                _sample(2.0, 6.0, seeing_arcsec=0.7),
+            ],
+        )
+        with pytest.raises(ValueError, match="at 6 of 25 evaluated times") as e:
+            _evaluate(constraint, night)
+        assert "first 2024-03-20T04:00:00Z, last 2024-03-20T04:50:00Z" in str(e.value)
+        assert "the 2 supplied sample(s) do not cover them" in str(e.value)
+
+    def test_poor_conditions_are_a_violation_not_an_error(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        constraint = _limits(
+            max_seeing_arcsec=0.8, samples=[_whole_night(seeing_arcsec=1.2)]
         )
         result = _evaluate(constraint, night)
-        hours = np.array(
-            [(t - NIGHT_START).total_seconds() / 3600.0 for t in result.timestamps]
-        )
+        assert not result.all_satisfied
         assert np.asarray(result.constraint_array, dtype=bool).all()
-        missing = _value(result, "seeing_missing").astype(bool)
-        np.testing.assert_array_equal(missing, hours >= 2.0)
-        np.testing.assert_array_equal(_value(result, "seeing_arcsec")[~missing], 1.2)
+        np.testing.assert_array_equal(_value(result, "seeing_arcsec"), 1.2)
 
     def test_sample_for_another_site_is_ignored(
         self, night: rust_ephem.GroundEphemeris
@@ -607,22 +654,52 @@ class TestMissingSamples:
             [_whole_night(seeing_arcsec=0.7, site="north")]
         )
         unnamed = limits.with_site_conditions([_whole_night(seeing_arcsec=0.7)])
-        other_result = _evaluate(other, night)
-        assert not other_result.all_satisfied
-        assert _value(other_result, "seeing_missing").all()
+        with pytest.raises(ValueError, match="no valid sample for site 'north'"):
+            _evaluate(other, night)
         assert _evaluate(same, night).all_satisfied
         assert _evaluate(unnamed, night).all_satisfied
 
-    def test_unlimited_quantity_is_never_reported_missing(
+    def test_a_quantity_without_a_limit_needs_no_sample(
         self, night: rust_ephem.GroundEphemeris
     ) -> None:
         constraint = _limits(
             max_seeing_arcsec=0.8, samples=[_whole_night(seeing_arcsec=0.7)]
         )
         result = _evaluate(constraint, night)
-        assert not _value(result, "pwv_missing").any()
-        assert not _value(result, "transparency_missing").any()
-        assert not _value(result, "site_conditions_missing").any()
+        assert result.all_satisfied
+        assert set(result.constraint_values) == {
+            "seeing_arcsec",
+            "transparency_rank",
+            "pwv_mm",
+        }
+        assert np.isnan(_value(result, "pwv_mm")).all()
+        assert np.isnan(_value(result, "transparency_rank")).all()
+
+    def test_a_baseline_sample_supplies_assumed_conditions(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        """Assumed conditions for the period, overridden by what is measured."""
+        baseline = _whole_night(
+            seeing_arcsec=0.8, transparency="clear", pwv_mm=1.8, source="forecast"
+        )
+        measured = _sample(1.0, 2.0, seeing_arcsec=1.3, source="measured")
+        limits = SiteConditionsConstraint(
+            max_seeing_arcsec=0.8, min_transparency="clear", max_pwv_mm=2.0
+        )
+        assert _evaluate(limits.with_site_conditions([baseline]), night).all_satisfied
+
+        result = _evaluate(limits.with_site_conditions([baseline, measured]), night)
+        hours = np.arange(25) / 6.0
+        measured_hour = (hours >= 1.0) & (hours < 2.0)
+        np.testing.assert_array_equal(
+            np.asarray(result.constraint_array, dtype=bool), measured_hour
+        )
+        np.testing.assert_array_equal(
+            _value(result, "seeing_arcsec"), np.where(measured_hour, 1.3, 0.8)
+        )
+        # The quantities the measurement lacks still come from the baseline.
+        np.testing.assert_array_equal(_value(result, "pwv_mm"), 1.8)
+        np.testing.assert_array_equal(_value(result, "transparency_rank"), 1.0)
 
 
 class TestEvaluationPaths:
@@ -631,7 +708,7 @@ class TestEvaluationPaths:
             max_seeing_arcsec=0.8,
             samples=[
                 _sample(0.0, 2.0, seeing_arcsec=0.7),
-                _sample(2.0, 3.0, seeing_arcsec=1.1),
+                _sample(2.0, 5.0, seeing_arcsec=1.1),
             ],
         )
 
@@ -647,8 +724,9 @@ class TestEvaluationPaths:
     def test_native_matches_model(self, night: rust_ephem.GroundEphemeris) -> None:
         constraint = self._constraint()
         native = Constraint.from_json(constraint.model_dump_json())
-        # Without conditions every limit is missing, natively as in the model.
-        assert native.in_constraint_batch(night, [0.0], [0.0]).all()
+        # Without conditions it cannot be evaluated, natively as in the model.
+        with pytest.raises(ValueError, match="no site conditions were supplied"):
+            native.in_constraint_batch(night, [0.0], [0.0])
         attached = native.with_site_conditions(_samples_json(constraint.samples))
         np.testing.assert_array_equal(
             attached.in_constraint_batch(night, [0.0], [0.0])[0],
@@ -690,7 +768,7 @@ class TestConditionsAtEvaluationTime:
     def _samples(self) -> list[SiteConditionSample]:
         return [
             _sample(0.0, 2.0, seeing_arcsec=0.7),
-            _sample(2.0, 3.0, seeing_arcsec=1.1),
+            _sample(2.0, 5.0, seeing_arcsec=1.1),
         ]
 
     def _site_mask(self, night: rust_ephem.GroundEphemeris) -> npt.NDArray[np.bool_]:
@@ -767,8 +845,9 @@ class TestConditionsAtEvaluationTime:
 
         sun_mask = sun.in_constraint_batch(night, self.RAS, self.DECS)
         assert not sun_mask.all()
-        # No conditions yet: the site limit cannot be established anywhere.
-        assert loaded.in_constraint_batch(night, self.RAS, self.DECS).all()
+        # No conditions yet: the stored constraint cannot be evaluated.
+        with pytest.raises(ValueError, match="no site conditions were supplied"):
+            loaded.in_constraint_batch(night, self.RAS, self.DECS)
 
         tonight = loaded.with_site_conditions(self._samples())
         np.testing.assert_array_equal(
@@ -782,7 +861,8 @@ class TestConditionsAtEvaluationTime:
         )
         # The stored constraint is untouched and can take another night.
         assert loaded == written
-        assert loaded.in_constraint_batch(night, self.RAS, self.DECS).all()
+        with pytest.raises(ValueError, match="no site conditions were supplied"):
+            loaded.in_constraint_batch(night, self.RAS, self.DECS)
         clear = loaded.with_site_conditions([_whole_night(seeing_arcsec=0.5)])
         np.testing.assert_array_equal(
             clear.in_constraint_batch(night, self.RAS, self.DECS), sun_mask
@@ -844,7 +924,8 @@ class TestConditionsAtEvaluationTime:
         assert poor.in_constraint_batch(night, [0.0], [0.0]).all()
         cleared = good.with_site_conditions([])
         assert cleared == tree
-        assert cleared.in_constraint_batch(night, [0.0], [0.0]).all()
+        with pytest.raises(ValueError, match="no site conditions were supplied"):
+            cleared.in_constraint_batch(night, [0.0], [0.0])
 
     def test_conditions_attached_before_combining_are_kept(
         self, night: rust_ephem.GroundEphemeris
@@ -881,7 +962,8 @@ class TestConditionsAtEvaluationTime:
         written = SiteConditionsConstraint(max_seeing_arcsec=0.8) | sun
         stored = written.model_dump_json()
         native = Constraint.from_json(stored)
-        assert native.in_constraint_batch(night, self.RAS, self.DECS).all()
+        with pytest.raises(ValueError, match="no site conditions were supplied"):
+            native.in_constraint_batch(night, self.RAS, self.DECS)
 
         tonight = native.with_site_conditions(_samples_json(self._samples()))
         expected = sun.in_constraint_batch(
@@ -901,7 +983,8 @@ class TestConditionsAtEvaluationTime:
         )
         assert "samples" not in both.to_json()
         # The original is untouched.
-        assert native.in_constraint_batch(night, self.RAS, self.DECS).all()
+        with pytest.raises(ValueError, match="no site conditions were supplied"):
+            native.in_constraint_batch(night, self.RAS, self.DECS)
 
     def test_thresholds_survive_attaching_conditions_exactly(self) -> None:
         limit = 1.1300000000000099

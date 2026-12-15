@@ -2361,25 +2361,23 @@ class SiteConditionsConstraint(RustConstraintMixin):
     without one, matches anything. The identifier is the caller's; it is not
     compared with the ephemeris location.
 
-    **Missing data.** A limit can only be established by a valid sample. When
-    a limit is set and no sample provides that quantity at the evaluated time,
-    whether because none was supplied (as when the constraint is evaluated
-    without :meth:`with_site_conditions`), it is for another site, or the time
-    is outside every validity period, the constraint is reported as violated
-    for that time. A valid seeing measurement alone therefore cannot satisfy a
-    combined seeing and PWV requirement. Because a missing sample counts as a
-    violation, negating this constraint with ``~`` would turn missing data
-    into a pass.
+    **Missing data.** A limit can only be judged against a valid sample. When
+    a limit is set and, at any evaluated time, no sample provides that
+    quantity, whether because none was supplied (as when the constraint is
+    evaluated without :meth:`with_site_conditions`), it is for another site,
+    or the time is outside every validity period, evaluating raises
+    ``ValueError`` naming the missing quantities and the times. This holds for
+    every evaluation method and inside a combination. A violation therefore
+    always means the conditions were supplied and were not good enough, and a
+    valid seeing measurement alone cannot satisfy a combined seeing and PWV
+    requirement. To evaluate where no measurement exists yet, supply the
+    conditions to assume as a sample spanning the period; a sample that
+    begins later overrides it while valid.
 
-    **Reported values.** ``constraint_values`` on a result tells a missing
-    sample apart from a limit that was exceeded:
-
-    * ``seeing_arcsec``, ``transparency_rank`` (0 thin cloud, 1 clear,
-      2 photometric) and ``pwv_mm``: the value in force at each time, NaN when
-      no valid sample provides it.
-    * ``seeing_missing``, ``transparency_missing`` and ``pwv_missing``: 1 where
-      that limit is set and no valid sample provides the quantity, else 0.
-    * ``site_conditions_missing``: 1 where any of the three is missing.
+    **Reported values.** ``constraint_values`` on a result holds the
+    conditions that were used: ``seeing_arcsec``, ``transparency_rank``
+    (0 thin cloud, 1 clear, 2 photometric) and ``pwv_mm`` at each time. A
+    quantity with no limit is NaN where no valid sample provides it.
 
     The constraint depends only on time, not on the target.
 

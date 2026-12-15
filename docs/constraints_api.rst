@@ -1279,6 +1279,7 @@ one, or any combination.
      sample without a ``site``, or a constraint without one, matches anything. The
      identifier is the caller's own and is not compared with the ephemeris
      location.
+
    **Supplying conditions at evaluation time.** ``with_site_conditions(samples)``
    is a method of every constraint model, combinations included. It returns a
    copy in which every ``SiteConditionsConstraint``, at any depth, is judged
@@ -1297,17 +1298,40 @@ one, or any combination.
       tonight.in_constraint_batch(ephem, ras, decs)
 
    ``constraint.samples`` on a ``SiteConditionsConstraint`` reads what is attached.
-   Evaluated without conditions, every limit is missing (see below). The native
+   Evaluated without conditions, the constraint raises (see below). The native
    ``Constraint.with_site_conditions(samples_json)`` does the same from a JSON
    array of samples.
 
-   **Missing or expired samples.** A limit can only be established by a valid
-   sample. Where a limit is set and no sample provides that quantity (none was
-   supplied, it belongs to another site, or the time falls outside every validity
-   period), the constraint is violated for that time. A valid seeing measurement
-   alone therefore cannot satisfy a combined seeing and PWV requirement.
+   **Missing or expired samples.** A limit can only be judged against a valid
+   sample. If a limit is set and, at any evaluated time, no sample provides that
+   quantity (none was supplied, it belongs to another site, or the time falls
+   outside every validity period), evaluating raises ``ValueError``. Nothing is
+   reported as blocked for want of data, so a violation always means the
+   conditions were supplied and were not good enough. A valid seeing measurement
+   alone therefore cannot satisfy a combined seeing and PWV requirement: the
+   evaluation raises, naming ``pwv_mm``.
 
-   ``constraint_values`` on a result reports which case applies:
+   The error names the constraint, the quantities that are missing, how many of
+   the evaluated times lack them and the first and last of those times. It is
+   raised by every evaluation method, and from inside a combination, so
+   ``limits | sun`` cannot be evaluated without conditions either. A quantity
+   with no limit needs no sample.
+
+   To evaluate part of a period, pass ``times`` or ``indices`` that the samples
+   cover. To evaluate where no measurement or forecast exists yet, as in
+   long-range planning, supply the conditions to assume as a sample that spans
+   the period. A sample that begins later takes precedence while it is valid, so
+   measurements override the assumption as they arrive:
+
+   .. code-block:: python
+
+      assumed = SiteConditionSample(
+          valid_from=semester_start, valid_until=semester_end,
+          seeing_arcsec=0.8, transparency="clear", pwv_mm=3.0, source="forecast",
+      )
+      tonight = constraints.with_site_conditions([assumed, *measurements])
+
+   ``constraint_values`` on a result reports the conditions that were used:
 
    .. list-table::
       :header-rows: 1
@@ -1316,16 +1340,11 @@ one, or any combination.
       * - Value
         - Meaning
       * - ``seeing_arcsec``, ``pwv_mm``
-        - The value in force, NaN where no valid sample provides it
+        - The value in force
       * - ``transparency_rank``
-        - 0 thin cloud, 1 clear, 2 photometric; NaN where no valid sample provides it
-      * - ``seeing_missing``, ``transparency_missing``, ``pwv_missing``
-        - 1 where that limit is set and no valid sample provides the quantity
-      * - ``site_conditions_missing``
-        - 1 where any of the three is missing
+        - 0 thin cloud, 1 clear, 2 photometric
 
-   Because a missing sample counts as a violation, negating this constraint with
-   ``~`` would turn missing data into a pass.
+   A quantity with no limit is NaN where no valid sample provides it.
 
    The constraint depends only on time, so every target gets the same result.
    There is no ``Constraint.site_conditions`` factory; build the native constraint
@@ -1356,15 +1375,18 @@ one, or any combination.
           ),
           SiteConditionSample(
               valid_from=datetime(2024, 3, 20, 5, tzinfo=utc),
-              valid_until=datetime(2024, 3, 20, 7, tzinfo=utc),
+              valid_until=datetime(2024, 3, 20, 8, tzinfo=utc),
               seeing_arcsec=1.1, pwv_mm=1.6,
               site="cerro-example", source="forecast",
           ),
       ])
 
       result = night.evaluate(ephem, target_ra, target_dec)
-      result.constraint_array                             # False until 05:00, then True
-      result.constraint_values["site_conditions_missing"] # 1 after 07:00
+      result.constraint_array                    # False until 05:00, then True
+      result.constraint_values["seeing_arcsec"]  # 0.7 until 05:00, then 1.1
+
+      # An ephemeris running past 08:00 has times no sample covers
+      night.evaluate(longer_ephem, target_ra, target_dec)   # raises ValueError
 
       # JSON form: the limits only, with or without conditions attached
       # {"type": "site_conditions", "max_seeing_arcsec": 0.8,
@@ -2626,10 +2648,9 @@ by :py:meth:`evaluate`, :py:meth:`evaluate_batch`, and
      - ``sun_altitude_deg``
      -
    * - ``SiteConditionsConstraint``
-     - ``seeing_arcsec``, ``transparency_rank``, ``pwv_mm``, ``seeing_missing``,
-       ``transparency_missing``, ``pwv_missing``, ``site_conditions_missing``
-     - Quantities are NaN where no valid sample provides them; the ``*_missing``
-       flags are 1 where a limit cannot be established
+     - ``seeing_arcsec``, ``transparency_rank``, ``pwv_mm``
+     - A quantity with no limit is NaN where no valid sample provides it.
+       Evaluating a time where a limit has no valid sample raises
    * - ``MoonPhaseConstraint``
      - ``moon_illumination_frac``, ``moon_distance_deg``
      -
