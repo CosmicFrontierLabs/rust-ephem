@@ -193,7 +193,9 @@ impl ConstraintConfig for SkyBackgroundConfig {
     }
 }
 
-// Reasons the limits are not established as met. Several can hold at once.
+// Reasons the limits are not met. Several can hold at once. The `UNEVALUABLE`
+// ones are never reported as a violation: evaluating a target and time that
+// has one is an error, see `Uncovered`.
 const TOO_BRIGHT: u8 = 1;
 const SKY_MAG_MISSING: u8 = 1 << 1;
 const RATIO_EXCEEDED: u8 = 1 << 2;
@@ -213,6 +215,41 @@ struct Sky {
     ratio: Option<f64>,
     /// Bitmask of the reasons the limits are not established as met.
     reasons: u8,
+}
+
+/// The evaluated targets and times at which a limit could not be judged.
+///
+/// A limit can only be judged against a sample that is valid at that time and
+/// covers that target, so it is an error for any evaluated cell to lack one:
+/// the caller did not supply the data the constraint requires. Nothing is
+/// evaluated then, rather than reporting the target as blocked.
+#[derive(Default)]
+struct Uncovered {
+    cells: usize,
+    uncovered: usize,
+    reasons: u8,
+    /// Earliest uncovered time, with the first target found uncovered then.
+    first: Option<(DateTime<Utc>, f64, f64)>,
+    last: Option<DateTime<Utc>>,
+}
+
+impl Uncovered {
+    /// Record one evaluated cell and hand it back.
+    fn note(&mut self, sky: Sky, time: &DateTime<Utc>, ra: f64, dec: f64) -> Sky {
+        self.cells += 1;
+        let reasons = sky.reasons & UNEVALUABLE;
+        if reasons != 0 {
+            self.uncovered += 1;
+            self.reasons |= reasons;
+            if self.first.is_none_or(|(first, _, _)| *time < first) {
+                self.first = Some((*time, ra, dec));
+            }
+            if self.last.is_none_or(|last| *time > last) {
+                self.last = Some(*time);
+            }
+        }
+        sky
+    }
 }
 
 /// Angular separation of two directions, in degrees.
@@ -321,17 +358,90 @@ impl SkyBackgroundEvaluator {
         }
     }
 
-    /// The sky for one target at every time.
-    fn row(&self, times: &[DateTime<Utc>], ra: f64, dec: f64) -> Vec<Sky> {
+    /// The sky for one target at every time, recording what could not be judged.
+    fn row(
+        &self,
+        times: &[DateTime<Utc>],
+        ra: f64,
+        dec: f64,
+        uncovered: &mut Uncovered,
+    ) -> Vec<Sky> {
         times
             .iter()
-            .map(|time| self.sky_at(time, ra, dec))
+            .map(|time| uncovered.note(self.sky_at(time, ra, dec), time, ra, dec))
             .collect()
+    }
+
+    /// The error for cells that could not be judged, if there were any.
+    fn require_covered(&self, uncovered: &Uncovered) -> Result<(), String> {
+        let (Some((first, ra, dec)), Some(last)) = (uncovered.first, uncovered.last) else {
+            return Ok(());
+        };
+        let band = &self.config.band;
+        let mut missing = Vec::new();
+        if uncovered.reasons & SKY_MAG_MISSING != 0 {
+            missing.push("sky_mag_arcsec2");
+        }
+        if uncovered.reasons & SKY_BRIGHTNESS_MISSING != 0 {
+            missing.push("sky_brightness");
+        }
+        if uncovered.reasons & ZODI_REFERENCE_MISSING != 0 {
+            missing.push("zodi_brightness");
+        }
+        let mut problems = Vec::new();
+        if !missing.is_empty() {
+            problems.push(format!(
+                "no valid {band} sample provides {}",
+                missing.join(", ")
+            ));
+        }
+        if uncovered.reasons & ZODI_REFERENCE_ZERO != 0 {
+            problems.push(format!(
+                "the {band} zodiacal reference is zero, so no ratio to it exists"
+            ));
+        }
+        let stamp = |time: DateTime<Utc>| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let extent = if self.has_directional_samples() {
+            format!(
+                "{} of {} evaluated target and time pairs (first {} at ra={ra}, dec={dec}, last {})",
+                uncovered.uncovered,
+                uncovered.cells,
+                stamp(first),
+                stamp(last)
+            )
+        } else {
+            format!(
+                "{} of {} evaluated times (first {}, last {})",
+                uncovered.uncovered,
+                uncovered.cells,
+                stamp(first),
+                stamp(last)
+            )
+        };
+        let given = if self.config.samples.is_empty() {
+            "no sky brightness was supplied".to_string()
+        } else {
+            format!(
+                "the {} supplied sample(s) do not cover them",
+                self.config.samples.len()
+            )
+        };
+        Err(format!(
+            "{}: {} at {extent}; {given}. Supply sky brightness covering every \
+             evaluated time and target with with_sky_brightness(samples)",
+            self.format_name(),
+            problems.join(" and "),
+        ))
+    }
+
+    /// `require_covered`, with the error raised to Python as a `ValueError`.
+    fn checked(&self, uncovered: &Uncovered) -> PyResult<()> {
+        self.require_covered(uncovered)
+            .map_err(pyo3::exceptions::PyValueError::new_err)
     }
 
     fn describe(&self, sky: &Sky) -> String {
         let band = &self.config.band;
-        let unit = self.config.brightness_unit.as_deref().unwrap_or("");
         let mut parts = Vec::new();
         let reasons = sky.reasons;
         if reasons & TOO_BRIGHT != 0 {
@@ -341,24 +451,12 @@ impl SkyBackgroundEvaluator {
                 self.config.min_sky_mag_arcsec2.unwrap_or(f64::NAN)
             ));
         }
-        if reasons & SKY_MAG_MISSING != 0 {
-            parts.push(format!("no valid {band} sky brightness in mag/arcsec2"));
-        }
         if reasons & RATIO_EXCEEDED != 0 {
             parts.push(format!(
                 "sky is {} times the zodiacal reference in {band}, above limit {}",
                 sky.ratio.unwrap_or(f64::NAN),
                 self.config.max_zodi_ratio.unwrap_or(f64::NAN)
             ));
-        }
-        if reasons & SKY_BRIGHTNESS_MISSING != 0 {
-            parts.push(format!("no valid {band} sky brightness in {unit}"));
-        }
-        if reasons & ZODI_REFERENCE_MISSING != 0 {
-            parts.push(format!("no valid {band} zodiacal reference in {unit}"));
-        }
-        if reasons & ZODI_REFERENCE_ZERO != 0 {
-            parts.push(format!("{band} zodiacal reference brightness is zero"));
         }
         format!("Sky background: {}", parts.join("; "))
     }
@@ -401,27 +499,18 @@ impl SkyBackgroundEvaluator {
 
     /// Per-time values for one target, reported alongside the mask.
     ///
-    /// A quantity is NaN where no valid sample provides it. Each flag is 1
-    /// where the named problem keeps a limit from being evaluated.
-    fn named_rows(row: &[Sky]) -> [(&'static str, Vec<f64>); 9] {
+    /// A quantity a limit needs always has a value, since evaluating a cell
+    /// without one is an error. A quantity no limit needs is NaN where no
+    /// valid sample provides it.
+    fn named_rows(row: &[Sky]) -> [(&'static str, Vec<f64>); 4] {
         let value = |get: fn(&Sky) -> Option<f64>| -> Vec<f64> {
             row.iter().map(|sky| get(sky).unwrap_or(f64::NAN)).collect()
-        };
-        let flag = |bits: u8| -> Vec<f64> {
-            row.iter()
-                .map(|sky| f64::from(u8::from(sky.reasons & bits != 0)))
-                .collect()
         };
         [
             ("sky_mag_arcsec2", value(|sky| sky.sky_mag_arcsec2)),
             ("sky_brightness", value(|sky| sky.sky_brightness)),
             ("zodi_brightness", value(|sky| sky.zodi_brightness)),
             ("sky_zodi_ratio", value(|sky| sky.ratio)),
-            ("sky_mag_missing", flag(SKY_MAG_MISSING)),
-            ("sky_brightness_missing", flag(SKY_BRIGHTNESS_MISSING)),
-            ("zodi_reference_missing", flag(ZODI_REFERENCE_MISSING)),
-            ("zodi_reference_zero", flag(ZODI_REFERENCE_ZERO)),
-            ("sky_background_unevaluable", flag(UNEVALUABLE)),
         ]
     }
 }
@@ -439,7 +528,9 @@ impl ConstraintEvaluator for SkyBackgroundEvaluator {
         time_indices: Option<&[usize]>,
     ) -> PyResult<ConstraintResult> {
         let times = ephemeris.get_times_at_indices(time_indices)?;
-        let row = self.row(&times, target_ra, target_dec);
+        let mut uncovered = Uncovered::default();
+        let row = self.row(&times, target_ra, target_dec, &mut uncovered);
+        self.checked(&uncovered)?;
         let violations = self.violations(&times, &row);
         let all_satisfied = violations.is_empty();
         Ok(ConstraintResult::new(
@@ -459,6 +550,7 @@ impl ConstraintEvaluator for SkyBackgroundEvaluator {
     ) -> PyResult<Array2<bool>> {
         let times = ephemeris.get_times_at_indices(time_indices)?;
         let shape = (target_ras.len(), times.len());
+        let mut uncovered = Uncovered::default();
         // Only the mask is wanted, so no sky record is kept: each cell is
         // reduced to its boolean as it is computed.
         if !self.has_directional_samples() {
@@ -466,15 +558,25 @@ impl ConstraintEvaluator for SkyBackgroundEvaluator {
             // and repeat the booleans for each target.
             let violated: Vec<bool> = times
                 .iter()
-                .map(|time| self.sky_at(time, 0.0, 0.0).reasons != 0)
+                .map(|time| {
+                    uncovered
+                        .note(self.sky_at(time, 0.0, 0.0), time, 0.0, 0.0)
+                        .reasons
+                        != 0
+                })
                 .collect();
+            self.checked(&uncovered)?;
             return Ok(Array2::from_shape_fn(shape, |(_, time)| violated[time]));
         }
-        Ok(Array2::from_shape_fn(shape, |(target, time)| {
-            self.sky_at(&times[time], target_ras[target], target_decs[target])
-                .reasons
-                != 0
-        }))
+        let mut violated = Array2::from_elem(shape, false);
+        for (target, (&ra, &dec)) in target_ras.iter().zip(target_decs).enumerate() {
+            for (time, instant) in times.iter().enumerate() {
+                let sky = uncovered.note(self.sky_at(instant, ra, dec), instant, ra, dec);
+                violated[[target, time]] = sky.reasons != 0;
+            }
+        }
+        self.checked(&uncovered)?;
+        Ok(violated)
     }
 
     fn compute_named_values(
@@ -489,7 +591,10 @@ impl ConstraintEvaluator for SkyBackgroundEvaluator {
         if !self.has_directional_samples() {
             // Every target sees the same samples: evaluate one row and
             // repeat it.
-            return Ok(Self::named_rows(&self.row(&times, 0.0, 0.0))
+            let mut uncovered = Uncovered::default();
+            let row = self.row(&times, 0.0, 0.0, &mut uncovered);
+            self.checked(&uncovered)?;
+            return Ok(Self::named_rows(&row)
                 .into_iter()
                 .map(|(name, cells)| {
                     (
@@ -502,8 +607,9 @@ impl ConstraintEvaluator for SkyBackgroundEvaluator {
         // One target's sky records at a time, so only the output arrays grow
         // with the number of targets.
         let mut values: HashMap<String, Array2<f64>> = HashMap::new();
+        let mut uncovered = Uncovered::default();
         for (target, (&ra, &dec)) in target_ras.iter().zip(target_decs).enumerate() {
-            for (name, cells) in Self::named_rows(&self.row(&times, ra, dec)) {
+            for (name, cells) in Self::named_rows(&self.row(&times, ra, dec, &mut uncovered)) {
                 let array = values
                     .entry(name.to_string())
                     .or_insert_with(|| Array2::from_elem(shape, f64::NAN));
@@ -512,7 +618,30 @@ impl ConstraintEvaluator for SkyBackgroundEvaluator {
                 }
             }
         }
+        self.checked(&uncovered)?;
         Ok(values)
+    }
+
+    /// The value keys are fixed, so they are listed without evaluating: the
+    /// default probes the first time of the ephemeris at one direction, which
+    /// need not be a time or target the caller asked for or one the samples
+    /// cover.
+    fn compute_cause_value_keys(
+        &self,
+        _ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
+        _target_ras: &[f64],
+        _target_decs: &[f64],
+        _time_indices: Option<&[usize]>,
+    ) -> PyResult<HashMap<String, Vec<String>>> {
+        let mut value_keys: Vec<String> = Self::named_rows(&[])
+            .into_iter()
+            .map(|(name, _)| name.to_string())
+            .collect();
+        value_keys.sort();
+        Ok(HashMap::from([(
+            super::core::value_key_prefix(&self.name()),
+            value_keys,
+        )]))
     }
 
     fn name(&self) -> String {
@@ -717,6 +846,108 @@ mod tests {
         assert!((separation_deg(10.0, 20.0, 10.0, 25.0) - 5.0).abs() < 1e-9);
         assert!((separation_deg(359.0, 0.0, 1.0, 0.0) - 2.0).abs() < 1e-9);
         assert!((separation_deg(0.0, 90.0, 123.0, -90.0) - 180.0).abs() < 1e-9);
+    }
+
+    fn covered(config: &SkyBackgroundConfig, cells: &[(u32, f64, f64)]) -> Result<(), String> {
+        config.validate().expect("valid config");
+        let evaluator = SkyBackgroundEvaluator {
+            config: config.clone(),
+        };
+        let mut uncovered = Uncovered::default();
+        for &(hour, ra, dec) in cells {
+            uncovered.note(evaluator.sky_at(&at(hour), ra, dec), &at(hour), ra, dec);
+        }
+        evaluator.require_covered(&uncovered)
+    }
+
+    #[test]
+    fn evaluating_without_any_samples_is_an_error() {
+        let error = covered(&mag_limit(21.0), &[(3, 0.0, 0.0), (4, 0.0, 0.0)])
+            .expect_err("nothing supplied");
+        assert!(error.contains("no sky brightness was supplied"), "{error}");
+        assert!(
+            error.contains("no valid V sample provides sky_mag_arcsec2"),
+            "{error}"
+        );
+        assert!(error.contains("2 of 2 evaluated times"), "{error}");
+        assert!(error.contains("with_sky_brightness(samples)"), "{error}");
+
+        let error = covered(&ratio_limit(2.0), &[(4, 0.0, 0.0)]).expect_err("nothing supplied");
+        assert!(
+            error.contains("provides sky_brightness, zodi_brightness"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn evaluating_a_time_no_sample_covers_is_an_error() {
+        let mut config = mag_limit(21.0);
+        // Valid from 3:00 (inclusive) to 5:00 (exclusive); too bright.
+        config.samples.push(SkyBrightnessSample {
+            sky_mag_arcsec2: Some(20.0),
+            ..sample("V")
+        });
+        // A sky that is too bright is a violation, not an error.
+        assert!(covered(&config, &[(3, 0.0, 0.0), (4, 0.0, 0.0)]).is_ok());
+
+        let error = covered(&config, &[(3, 0.0, 0.0), (4, 0.0, 0.0), (5, 0.0, 0.0)])
+            .expect_err("expired at 5:00");
+        assert!(error.contains("1 of 3 evaluated times"), "{error}");
+        assert!(error.contains("first 2024-03-20T05:00:00Z"), "{error}");
+        assert!(
+            error.contains("1 supplied sample(s) do not cover"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn evaluating_a_target_no_sample_covers_is_an_error() {
+        let mut config = mag_limit(21.0);
+        config.samples.push(SkyBrightnessSample {
+            sky_mag_arcsec2: Some(22.0),
+            ra_deg: Some(10.0),
+            dec_deg: Some(20.0),
+            radius_deg: Some(5.0),
+            ..sample("V")
+        });
+        assert!(covered(&config, &[(4, 10.0, 20.0), (4, 10.0, 24.0)]).is_ok());
+
+        let error = covered(&config, &[(4, 10.0, 20.0), (4, 190.0, -20.0)])
+            .expect_err("the second target is outside the sample");
+        assert!(
+            error.contains("1 of 2 evaluated target and time pairs"),
+            "{error}"
+        );
+        assert!(error.contains("at ra=190, dec=-20"), "{error}");
+    }
+
+    #[test]
+    fn a_zero_reference_is_an_error() {
+        let mut config = ratio_limit(2.0);
+        config.samples.push(SkyBrightnessSample {
+            sky_brightness: Some(0.2),
+            zodi_brightness: Some(0.0),
+            ..sample("V")
+        });
+        let error = covered(&config, &[(4, 0.0, 0.0)]).expect_err("no ratio to zero");
+        assert!(
+            error.contains("the V zodiacal reference is zero"),
+            "{error}"
+        );
+        assert!(!error.contains("provides"), "{error}");
+    }
+
+    #[test]
+    fn a_quantity_no_limit_needs_takes_no_sample() {
+        let mut config = mag_limit(21.0);
+        config.samples.push(SkyBrightnessSample {
+            sky_mag_arcsec2: Some(22.0),
+            ..sample("V")
+        });
+        assert!(covered(&config, &[(4, 0.0, 0.0)]).is_ok());
+        let result = sky(&config, at(4), 0.0, 0.0);
+        assert_eq!(result.reasons, 0);
+        assert!(result.sky_brightness.is_none() && result.ratio.is_none());
     }
 
     #[test]

@@ -1392,36 +1392,47 @@ reference, or both.
       tonight.in_constraint_batch(ephem, ras, decs)
 
    ``constraint.samples`` on a ``SkyBackgroundConstraint`` reads what is attached.
-   Evaluated without samples, no limit can be evaluated (see below). The native
+   Evaluated without samples, the constraint raises (see below). The native
    ``Constraint.with_sky_brightness(samples_json)`` does the same from a JSON
    array of samples.
 
-   **When the comparison cannot be evaluated.** A limit can only be established
-   from valid values. Where a limit is set and its inputs are unavailable, the
-   constraint is violated for that target and time, and ``constraint_values``
-   reports why:
+   **When the comparison cannot be evaluated.** A limit can only be judged from
+   valid values. Evaluating raises ``ValueError`` if, for any evaluated target
+   and time, a limit is set and
 
-   .. list-table::
-      :header-rows: 1
-      :widths: 35 65
+   * no valid sample in the band provides the value it needs: ``sky_mag_arcsec2``
+     for the magnitude limit, ``sky_brightness`` and (with a sample reference)
+     ``zodi_brightness`` for the ratio limit. None was supplied, it is in another
+     band, the time falls outside every validity period, or the target lies
+     outside every directional sample; or
+   * the zodiacal reference is zero, which leaves no ratio to compare.
 
-      * - Value
-        - Meaning
-      * - ``sky_mag_arcsec2``, ``sky_brightness``, ``zodi_brightness``, ``sky_zodi_ratio``
-        - The values in force, NaN where unavailable
-      * - ``sky_mag_missing``
-        - 1 where the magnitude limit is set and no valid sample in the band gives ``sky_mag_arcsec2``
-      * - ``sky_brightness_missing``
-        - 1 where the ratio limit is set and no valid sample in the band gives ``sky_brightness``
-      * - ``zodi_reference_missing``
-        - 1 where the ratio limit is set and no reference is available
-      * - ``zodi_reference_zero``
-        - 1 where the reference brightness is zero, which leaves the ratio undefined
-      * - ``sky_background_unevaluable``
-        - 1 where any of the above holds
+   Nothing is reported as blocked for want of data, so a violation always means
+   the sky brightness was supplied and was too bright. The error names the
+   constraint, what is missing, how many of the evaluated times (or target and
+   time pairs, with directional samples) lack it, and the first and last of
+   those times. It is raised by every evaluation method, and from inside a
+   combination, so ``limits | sun`` cannot be evaluated without samples either.
+   A value that no limit needs takes no sample.
 
-   Because an unevaluable comparison counts as a violation, negating this
-   constraint with ``~`` would turn missing data into a pass.
+   To evaluate part of a period, pass ``times`` or ``indices`` that the samples
+   cover. To evaluate where no measurement exists yet, supply the sky to assume
+   as a sample that spans the period and carries no direction. A sample that
+   begins later takes precedence while it is valid and covers the target, so
+   measurements override the assumption as they arrive:
+
+   .. code-block:: python
+
+      assumed = SkyBrightnessSample(
+          valid_from=semester_start, valid_until=semester_end, band="V",
+          sky_mag_arcsec2=21.5, source="model",
+      )
+      tonight = constraints.with_sky_brightness([assumed, *measurements])
+
+   ``constraint_values`` on a result reports the values that were used:
+   ``sky_mag_arcsec2``, ``sky_brightness``, ``zodi_brightness`` and
+   ``sky_zodi_ratio``. A value that no limit needs is NaN where no valid sample
+   provides it.
 
    There is no ``Constraint.sky_background`` factory; build the native constraint
    with ``Constraint.from_json`` and attach samples with
@@ -1463,8 +1474,11 @@ reference, or both.
       ])
 
       result = field.evaluate(ephem, 150.1, 2.2)
-      result.constraint_values["sky_zodi_ratio"]              # 1.5
-      result.constraint_values["sky_background_unevaluable"]  # 0 while the sample is valid
+      result.constraint_values["sky_zodi_ratio"]   # 1.5
+
+      # A target outside the sample's radius, or a time outside its validity,
+      # has no sky brightness to judge the limit against
+      field.evaluate(ephem, 10.0, 60.0)             # raises ValueError
 
       # JSON form: the limits only, with or without samples attached
       # {"type": "sky_background", "band": "F184", "min_sky_mag_arcsec2": null,
@@ -2675,11 +2689,9 @@ by :py:meth:`evaluate`, :py:meth:`evaluate_batch`, and
      -
    * - ``SkyBackgroundConstraint``
      - ``sky_mag_arcsec2``, ``sky_brightness``, ``zodi_brightness``,
-       ``sky_zodi_ratio``, ``sky_mag_missing``, ``sky_brightness_missing``,
-       ``zodi_reference_missing``, ``zodi_reference_zero``,
-       ``sky_background_unevaluable``
-     - Quantities are NaN where unavailable; the flags are 1 where a limit
-       cannot be evaluated
+       ``sky_zodi_ratio``
+     - A value that no limit needs is NaN where no valid sample provides it.
+       Evaluating where a limit has no usable sample raises
    * - ``EarthLimbConstraint``
      - ``earth_limb_angle_deg``
      - Measured from the Earth's limb (angle from the centre minus the apparent

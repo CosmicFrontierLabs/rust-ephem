@@ -2497,22 +2497,27 @@ class SkyBackgroundConstraint(RustConstraintMixin):
     resolved independently. The constraint depends on the target only when a
     sample carries a direction.
 
-    **When the comparison cannot be evaluated.** A limit can only be
-    established from valid values. The constraint is reported as violated,
-    with the reason flagged in ``constraint_values``, when a limit is set and
+    **When the comparison cannot be evaluated.** A limit can only be judged
+    from valid values. Evaluating raises ``ValueError``, naming what is
+    missing and the times, if for any evaluated target and time a limit is
+    set and
 
     * no valid sample in the band provides the needed value, as when the
-      constraint is evaluated without :meth:`with_sky_brightness`
-      (``sky_mag_missing``, ``sky_brightness_missing``,
-      ``zodi_reference_missing``), or
-    * the zodiacal reference is zero, which leaves the ratio undefined
-      (``zodi_reference_zero``).
+      constraint is evaluated without :meth:`with_sky_brightness`, the time
+      is outside every validity period, or the target is outside every
+      directional sample, or
+    * the zodiacal reference is zero, which leaves no ratio to compare.
 
-    ``sky_background_unevaluable`` is 1 where any of these holds. The values in
-    force are reported as ``sky_mag_arcsec2``, ``sky_brightness``,
-    ``zodi_brightness`` and ``sky_zodi_ratio``, each NaN where unavailable.
-    Because an unevaluable comparison counts as a violation, negating this
-    constraint with ``~`` would turn missing data into a pass.
+    This holds for every evaluation method and inside a combination. A
+    violation therefore always means the sky brightness was supplied and was
+    too bright. To evaluate where no measurement exists yet, supply the sky to
+    assume as a sample spanning the period with no direction; a sample that
+    begins later overrides it while valid.
+
+    The values used are reported in ``constraint_values`` as
+    ``sky_mag_arcsec2``, ``sky_brightness``, ``zodi_brightness`` and
+    ``sky_zodi_ratio``. A value that no limit needs is NaN where no valid
+    sample provides it.
 
     Attributes:
         type: Always "sky_background"

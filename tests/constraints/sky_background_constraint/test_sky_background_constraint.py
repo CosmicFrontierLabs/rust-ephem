@@ -204,14 +204,13 @@ class TestModel:
             end=datetime(2026, 11, 1, 6, 30, tzinfo=timezone.utc),
             step_size=900,
         )
-        # Samples at 05:30, 05:45, 06:00, 06:15 and 06:30 UTC; the period is
+        # Times at 05:30, 05:45, 06:00, 06:15 and 06:30 UTC; the period is
         # 05:45 (inclusive) to 06:15 (exclusive).
-        np.testing.assert_array_equal(
-            np.asarray(
-                _evaluate(_mag_limit(sample), ephemeris).constraint_array, dtype=bool
-            ),
-            [True, False, False, True, True],
-        )
+        limits = _mag_limit(sample)
+        assert limits.evaluate(ephemeris, 10.0, 20.0, indices=[1, 2]).all_satisfied
+        for uncovered in (0, 3, 4):
+            with pytest.raises(ValueError, match="no valid V sample"):
+                limits.evaluate(ephemeris, 10.0, 20.0, indices=[uncovered])
 
     def test_sample_needs_timezone(self) -> None:
         with pytest.raises(ValidationError):
@@ -353,7 +352,6 @@ class TestMagnitudeLimit:
         result = _evaluate(_mag_limit(_sample(sky_mag_arcsec2=magnitude)), night)
         assert result.all_satisfied is passes
         np.testing.assert_array_equal(_value(result, "sky_mag_arcsec2"), magnitude)
-        assert not _value(result, "sky_background_unevaluable").any()
 
     def test_changes_through_the_night(self, night: rust_ephem.GroundEphemeris) -> None:
         """The Moon rises at the two-hour mark and the sky brightens."""
@@ -386,7 +384,6 @@ class TestZodiacalRatio:
         assert result.all_satisfied is passes
         np.testing.assert_array_equal(_value(result, "sky_zodi_ratio"), ratio)
         np.testing.assert_array_equal(_value(result, "zodi_brightness"), 0.5)
-        assert not _value(result, "sky_background_unevaluable").any()
 
     @pytest.mark.parametrize(
         ("ratio", "passes"), [(1.5, True), (2.0, True), (2.5, False)]
@@ -457,14 +454,60 @@ class TestZodiacalRatio:
 
 
 class TestCannotBeEvaluated:
+    """Evaluating where a limit has no usable sample is an error, not a violation."""
+
+    COVERED = tuple(range(6, 12))  # 04:00 to 04:50, inside a 04:00-05:00 sample
+    NOTHING = "no sky brightness was supplied"
+
+    def test_no_samples_is_an_error(self, night: rust_ephem.GroundEphemeris) -> None:
+        with pytest.raises(ValueError, match=self.NOTHING) as e:
+            _evaluate(_mag_limit(), night)
+        message = str(e.value)
+        assert "SkyBackgroundConstraint(band=V, min_sky_mag=21mag/arcsec2)" in message
+        assert "no valid V sample provides sky_mag_arcsec2" in message
+        assert "at 25 of 25 evaluated times" in message
+        assert "first 2024-03-20T03:00:00Z, last 2024-03-20T07:00:00Z" in message
+        assert "with_sky_brightness(samples)" in message
+
+        with pytest.raises(
+            ValueError, match="provides sky_brightness, zodi_brightness"
+        ):
+            _evaluate(_ratio_limit(), night)
+
+    def test_every_evaluation_path_raises(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        limits = _mag_limit()
+        native = Constraint.from_json(limits.model_dump_json())
+        with pytest.raises(ValueError, match=self.NOTHING):
+            limits.evaluate(night, 10.0, 20.0)
+        with pytest.raises(ValueError, match=self.NOTHING):
+            limits.in_constraint_batch(night, [0.0, 10.0], [0.0, 5.0])
+        with pytest.raises(ValueError, match=self.NOTHING):
+            limits.evaluate_batch(night, [0.0, 10.0], [0.0, 5.0])
+        with pytest.raises(ValueError, match=self.NOTHING):
+            limits.in_constraint(NIGHT_START + HOUR, night, 10.0, 20.0)
+        with pytest.raises(ValueError, match=self.NOTHING):
+            native.evaluate(night, 10.0, 20.0)
+        with pytest.raises(ValueError, match=self.NOTHING):
+            native.in_constraint_batch(night, [10.0], [20.0])
+
+    def test_a_combination_raises_too(self, night: rust_ephem.GroundEphemeris) -> None:
+        """Another term cannot hide that the sky brightness was not supplied."""
+        limits = _mag_limit()
+        sun = SunConstraint(min_angle=45.0)
+        for tree in (limits | sun, limits & sun, sun | limits, sun & limits, ~limits):
+            with pytest.raises(ValueError, match=self.NOTHING):
+                tree.in_constraint_batch(night, [0.0, 180.0], [0.0, 30.0])
+            with pytest.raises(ValueError, match=self.NOTHING):
+                tree.evaluate(night, 180.0, 30.0)
+
     def test_missing_band_measurement(self, night: rust_ephem.GroundEphemeris) -> None:
         """A measurement in another band does not establish the V limit."""
-        result = _evaluate(_mag_limit(_sample(band="R", sky_mag_arcsec2=22.0)), night)
-        assert not result.all_satisfied
-        assert np.asarray(result.constraint_array, dtype=bool).all()
-        assert _value(result, "sky_mag_missing").all()
-        assert _value(result, "sky_background_unevaluable").all()
-        assert np.isnan(_value(result, "sky_mag_arcsec2")).all()
+        other_band = _mag_limit(_sample(band="R", sky_mag_arcsec2=22.0))
+        with pytest.raises(ValueError, match="no valid V sample") as e:
+            _evaluate(other_band, night)
+        assert "the 1 supplied sample(s) do not cover them" in str(e.value)
 
         same_band = _evaluate(
             _mag_limit(_sample(band="V", sky_mag_arcsec2=22.0)), night
@@ -472,27 +515,14 @@ class TestCannotBeEvaluated:
         assert same_band.all_satisfied
 
     def test_band_match_is_exact(self, night: rust_ephem.GroundEphemeris) -> None:
-        result = _evaluate(_mag_limit(_sample(band="v", sky_mag_arcsec2=22.0)), night)
-        assert _value(result, "sky_mag_missing").all()
-
-    def test_no_samples(self, night: rust_ephem.GroundEphemeris) -> None:
-        magnitude = _evaluate(_mag_limit(), night)
-        assert _value(magnitude, "sky_mag_missing").all()
-        ratio = _evaluate(_ratio_limit(), night)
-        assert not ratio.all_satisfied
-        assert _value(ratio, "sky_brightness_missing").all()
-        assert _value(ratio, "zodi_reference_missing").all()
-        assert np.isnan(_value(ratio, "sky_zodi_ratio")).all()
+        with pytest.raises(ValueError, match="no valid V sample"):
+            _evaluate(_mag_limit(_sample(band="v", sky_mag_arcsec2=22.0)), night)
 
     def test_zero_reference(self, night: rust_ephem.GroundEphemeris) -> None:
         sample = _sample(sky_brightness=0.2, zodi_brightness=0.0)
-        result = _evaluate(_ratio_limit(sample), night)
-        assert not result.all_satisfied
-        assert _value(result, "zodi_reference_zero").all()
-        assert _value(result, "sky_background_unevaluable").all()
-        assert not _value(result, "zodi_reference_missing").any()
-        assert np.isnan(_value(result, "sky_zodi_ratio")).all()
-        np.testing.assert_array_equal(_value(result, "zodi_brightness"), 0.0)
+        with pytest.raises(ValueError, match="the V zodiacal reference is zero") as e:
+            _evaluate(_ratio_limit(sample), night)
+        assert "provides" not in str(e.value)
 
     def test_zero_constant_reference(self, night: rust_ephem.GroundEphemeris) -> None:
         constraint = _limits(
@@ -503,21 +533,17 @@ class TestCannotBeEvaluated:
             brightness_unit=UNIT,
             samples=[_sample(sky_brightness=0.2)],
         )
-        result = _evaluate(constraint, night)
-        assert not result.all_satisfied
-        assert _value(result, "zodi_reference_zero").all()
+        with pytest.raises(ValueError, match="the V zodiacal reference is zero"):
+            _evaluate(constraint, night)
 
     def test_missing_reference(self, night: rust_ephem.GroundEphemeris) -> None:
-        result = _evaluate(_ratio_limit(_sample(sky_brightness=0.2)), night)
-        assert not result.all_satisfied
-        assert _value(result, "zodi_reference_missing").all()
-        assert not _value(result, "sky_brightness_missing").any()
+        with pytest.raises(ValueError, match="provides zodi_brightness at") as e:
+            _evaluate(_ratio_limit(_sample(sky_brightness=0.2)), night)
+        assert "sky_brightness," not in str(e.value)
 
     def test_missing_numerator(self, night: rust_ephem.GroundEphemeris) -> None:
-        result = _evaluate(_ratio_limit(_sample(zodi_brightness=ZODI)), night)
-        assert not result.all_satisfied
-        assert _value(result, "sky_brightness_missing").all()
-        assert not _value(result, "zodi_reference_missing").any()
+        with pytest.raises(ValueError, match="provides sky_brightness at"):
+            _evaluate(_ratio_limit(_sample(zodi_brightness=ZODI)), night)
 
     def test_magnitude_does_not_stand_in_for_linear_brightness(
         self, night: rust_ephem.GroundEphemeris
@@ -530,19 +556,30 @@ class TestCannotBeEvaluated:
             brightness_unit=UNIT,
             samples=[_sample(sky_mag_arcsec2=22.0)],
         )
-        result = _evaluate(constraint, night)
-        assert not result.all_satisfied
-        assert not _value(result, "sky_mag_missing").any()
-        assert _value(result, "sky_brightness_missing").all()
+        with pytest.raises(
+            ValueError, match="provides sky_brightness, zodi_brightness"
+        ) as e:
+            _evaluate(constraint, night)
+        assert "sky_mag_arcsec2" not in str(e.value)
 
     def test_outside_validity_period(self, night: rust_ephem.GroundEphemeris) -> None:
-        result = _evaluate(_mag_limit(_sample(1.0, 2.0, sky_mag_arcsec2=22.0)), night)
-        hours = _hours(result)
-        valid = (hours >= 1.0) & (hours < 2.0)
-        np.testing.assert_array_equal(
-            np.asarray(result.constraint_array, dtype=bool), ~valid
-        )
-        np.testing.assert_array_equal(_value(result, "sky_mag_missing"), ~valid)
+        """Validity is half-open: the start is included and the end is not."""
+        constraint = _mag_limit(_sample(1.0, 2.0, sky_mag_arcsec2=22.0))
+        with pytest.raises(ValueError, match="at 19 of 25 evaluated times") as e:
+            _evaluate(constraint, night)
+        assert "first 2024-03-20T03:00:00Z, last 2024-03-20T07:00:00Z" in str(e.value)
+
+        # The times the sample covers evaluate.
+        inside = constraint.evaluate(night, 10.0, 20.0, indices=list(self.COVERED))
+        assert inside.all_satisfied
+        np.testing.assert_array_equal(_value(inside, "sky_mag_arcsec2"), 22.0)
+        assert not constraint.in_constraint_batch(
+            night, [10.0], [20.0], indices=list(self.COVERED)
+        ).any()
+        # The instant before the start and the end itself are not covered.
+        for index in (5, 12):
+            with pytest.raises(ValueError, match="at 1 of 1 evaluated times"):
+                constraint.evaluate(night, 10.0, 20.0, indices=[index])
 
     def test_outside_a_sample_direction(
         self, night: rust_ephem.GroundEphemeris
@@ -552,24 +589,76 @@ class TestCannotBeEvaluated:
         )
         assert _evaluate(constraint, night, 10.0, 20.0).all_satisfied
         assert _evaluate(constraint, night, 10.0, 24.0).all_satisfied
-        far = _evaluate(constraint, night, 10.0, 26.0)
-        assert not far.all_satisfied
-        assert _value(far, "sky_mag_missing").all()
+        with pytest.raises(ValueError, match="at ra=10, dec=26"):
+            _evaluate(constraint, night, 10.0, 26.0)
+        # One uncovered target among several is enough.
+        with pytest.raises(
+            ValueError, match="25 of 75 evaluated target and time pairs"
+        ):
+            constraint.in_constraint_batch(
+                night, [10.0, 10.0, 10.0], [20.0, 26.0, 24.0]
+            )
+        assert not constraint.in_constraint_batch(
+            night, [10.0, 10.0], [20.0, 24.0]
+        ).any()
 
-    def test_missing_is_distinguished_from_too_bright(
+    def test_a_bright_sky_is_a_violation_not_an_error(
         self, night: rust_ephem.GroundEphemeris
     ) -> None:
-        result = _evaluate(_mag_limit(_sample(0.0, 2.0, sky_mag_arcsec2=19.0)), night)
-        hours = _hours(result)
+        result = _evaluate(_mag_limit(_sample(sky_mag_arcsec2=19.0)), night)
+        assert not result.all_satisfied
         assert np.asarray(result.constraint_array, dtype=bool).all()
-        np.testing.assert_array_equal(_value(result, "sky_mag_missing"), hours >= 2.0)
+        np.testing.assert_array_equal(_value(result, "sky_mag_arcsec2"), 19.0)
+
+    def test_a_quantity_no_limit_needs_takes_no_sample(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        result = _evaluate(_mag_limit(_sample(sky_mag_arcsec2=22.0)), night)
+        assert result.all_satisfied
+        assert set(result.constraint_values) == {
+            "sky_mag_arcsec2",
+            "sky_brightness",
+            "zodi_brightness",
+            "sky_zodi_ratio",
+        }
+        assert np.isnan(_value(result, "sky_brightness")).all()
+        assert np.isnan(_value(result, "sky_zodi_ratio")).all()
+
+    def test_a_baseline_sample_supplies_an_assumed_sky(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        """An assumed sky for the period, overridden by what is measured."""
+        baseline = _sample(sky_mag_arcsec2=21.5, source="model")
+        measured = _sample(
+            1.0,
+            2.0,
+            sky_mag_arcsec2=19.5,
+            ra_deg=10.0,
+            dec_deg=20.0,
+            radius_deg=5.0,
+            source="measured",
+        )
+        assert _evaluate(_mag_limit(baseline), night).all_satisfied
+
+        constraint = _mag_limit(baseline, measured)
+        result = _evaluate(constraint, night)
+        hours = _hours(result)
+        measured_hour = (hours >= 1.0) & (hours < 2.0)
+        np.testing.assert_array_equal(
+            np.asarray(result.constraint_array, dtype=bool), measured_hour
+        )
+        np.testing.assert_array_equal(
+            _value(result, "sky_mag_arcsec2"), np.where(measured_hour, 19.5, 21.5)
+        )
+        # A target away from the measured patch keeps the assumed sky.
+        assert _evaluate(constraint, night, 200.0, -30.0).all_satisfied
 
 
 class TestEvaluationPaths:
     def _constraint(self) -> SkyBackgroundConstraint:
         return _mag_limit(
             _sample(0.0, 2.0, sky_mag_arcsec2=21.8),
-            _sample(2.0, 3.0, sky_mag_arcsec2=19.5),
+            _sample(2.0, 5.0, sky_mag_arcsec2=19.5),
         )
 
     def test_new_sky_brightness_keeps_the_limits(
@@ -724,9 +813,9 @@ class TestEvaluationPaths:
     def test_native_matches_model(self, night: rust_ephem.GroundEphemeris) -> None:
         constraint = self._constraint()
         bare = Constraint.from_json(constraint.model_dump_json())
-        # Without sky brightness the limit cannot be evaluated, natively as in
-        # the model.
-        assert bare.in_constraint_batch(night, [10.0], [20.0]).all()
+        # Without sky brightness it cannot be evaluated, natively as in the model.
+        with pytest.raises(ValueError, match="no sky brightness was supplied"):
+            bare.in_constraint_batch(night, [10.0], [20.0])
         np.testing.assert_array_equal(
             _native(constraint).in_constraint_batch(night, [10.0], [20.0]),
             constraint.in_constraint_batch(night, [10.0], [20.0]),
@@ -849,8 +938,9 @@ class TestSkyBrightnessAtEvaluationTime:
 
         sun_mask = sun.in_constraint_batch(night, self.RAS, self.DECS)
         assert not sun_mask.all()
-        # No sky brightness yet: the limit cannot be evaluated anywhere.
-        assert loaded.in_constraint_batch(night, self.RAS, self.DECS).all()
+        # No sky brightness yet: the stored constraint cannot be evaluated.
+        with pytest.raises(ValueError, match="no sky brightness was supplied"):
+            loaded.in_constraint_batch(night, self.RAS, self.DECS)
 
         tonight = loaded.with_sky_brightness(self._samples())
         np.testing.assert_array_equal(
@@ -864,7 +954,8 @@ class TestSkyBrightnessAtEvaluationTime:
         )
         # The stored constraint is untouched and can take another night.
         assert loaded == written
-        assert loaded.in_constraint_batch(night, self.RAS, self.DECS).all()
+        with pytest.raises(ValueError, match="no sky brightness was supplied"):
+            loaded.in_constraint_batch(night, self.RAS, self.DECS)
         dark = loaded.with_sky_brightness([_sample(sky_mag_arcsec2=22.0)])
         np.testing.assert_array_equal(
             dark.in_constraint_batch(night, self.RAS, self.DECS), sun_mask
@@ -926,7 +1017,8 @@ class TestSkyBrightnessAtEvaluationTime:
         assert bright.in_constraint_batch(night, [0.0], [0.0]).all()
         cleared = dark.with_sky_brightness([])
         assert cleared == tree
-        assert cleared.in_constraint_batch(night, [0.0], [0.0]).all()
+        with pytest.raises(ValueError, match="no sky brightness was supplied"):
+            cleared.in_constraint_batch(night, [0.0], [0.0])
 
     def test_sky_brightness_attached_before_combining_is_kept(
         self, night: rust_ephem.GroundEphemeris
@@ -959,7 +1051,8 @@ class TestSkyBrightnessAtEvaluationTime:
         sun = SunConstraint(min_angle=45.0)
         stored = (_mag_limit() | sun).model_dump_json()
         native = Constraint.from_json(stored)
-        assert native.in_constraint_batch(night, self.RAS, self.DECS).all()
+        with pytest.raises(ValueError, match="no sky brightness was supplied"):
+            native.in_constraint_batch(night, self.RAS, self.DECS)
 
         tonight = native.with_sky_brightness(_samples_json(self._samples()))
         expected = sun.in_constraint_batch(night, self.RAS, self.DECS) | self._sky_mask(
@@ -979,7 +1072,8 @@ class TestSkyBrightnessAtEvaluationTime:
         )
         assert "samples" not in both.to_json()
         # The original is untouched.
-        assert native.in_constraint_batch(night, self.RAS, self.DECS).all()
+        with pytest.raises(ValueError, match="no sky brightness was supplied"):
+            native.in_constraint_batch(night, self.RAS, self.DECS)
 
     def test_native_rejects_bad_samples(self) -> None:
         native = Constraint.from_json(_mag_limit().model_dump_json())
