@@ -16,6 +16,7 @@ import numpy as np
 import numpy.typing as npt
 from astropy.time import Time  # type: ignore[import-untyped]
 from pydantic import BaseModel, TypeAdapter
+from typing_extensions import Self
 
 from ._rust_ephem import ElementwiseResult as ElementwiseResult
 from ._rust_ephem import GridResult as GridResult
@@ -81,6 +82,7 @@ class MovingVisibilityResult(BaseModel):
 class RustConstraintMixin(BaseModel):
     """Base class for Rust constraint configurations"""
 
+    def with_sky_brightness(self, samples: Sequence[SkyBrightnessSample]) -> Self: ...
     def route_around(
         self,
         ephemeris: Ephemeris,
@@ -412,10 +414,8 @@ class SkyBackgroundConstraint(RustConstraintMixin):
     zodi_reference: Literal["sample", "constant"] = "sample"
     zodi_reference_brightness: float | None = None
     brightness_unit: str | None = None
-    samples: list[SkyBrightnessSample] = ...
-    def with_samples(
-        self, samples: Sequence[SkyBrightnessSample]
-    ) -> SkyBackgroundConstraint: ...
+    @property
+    def samples(self) -> tuple[SkyBrightnessSample, ...]: ...
 
 class OrbitRamConstraint(RustConstraintMixin):
     type: Literal["orbit_ram"] = "orbit_ram"

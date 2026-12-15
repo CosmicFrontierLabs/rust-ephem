@@ -810,9 +810,7 @@ class Constraint:
             {"type": "daytime", "twilight": "civil"}
             {"type": "airmass", "max_airmass": 2.0}
             {"type": "moon_phase", "max_illumination": 0.5}
-            {"type": "sky_background", "band": "V", "min_sky_mag_arcsec2": 21.0, "samples": [
-                {"valid_from": "2024-03-20T03:00:00Z", "valid_until": "2024-03-20T04:00:00Z",
-                 "band": "V", "sky_mag_arcsec2": 21.6}]}
+            {"type": "sky_background", "band": "V", "min_sky_mag_arcsec2": 21.0}
             {"type": "saa", "polygon": [[-60, -20], [-30, -60], [0, -60], [0, -20]]}
             {"type": "alt_az", "min_altitude": 10.0}
             {"type": "and", "constraints": [ ... ]}
@@ -1237,9 +1235,36 @@ class Constraint:
             TypeError: If ephemeris type is not supported
         """
 
+    def with_sky_brightness(self, samples_json: str) -> Constraint:
+        """
+        Return a copy of this constraint evaluated against sky-brightness samples.
+
+        Every ``sky_background`` constraint, at any depth of a combination, is
+        judged against the samples; they replace any attached before. A
+        constraint with no ``sky_background`` part is returned unchanged. The
+        samples are used for evaluation only and are left out of ``to_json``
+        and ``to_dict``.
+
+        Args:
+            samples_json: JSON array of samples, each with ``valid_from``,
+                ``valid_until``, ``band`` and any of ``sky_mag_arcsec2``,
+                ``sky_brightness``, ``zodi_brightness``, ``ra_deg``,
+                ``dec_deg``, ``radius_deg`` and ``source``
+
+        Returns:
+            A new Constraint
+
+        Raises:
+            ValueError: If the JSON is not an array of valid samples
+        """
+
+    @staticmethod
+    def _from_json_with_samples(json_str: str) -> Constraint: ...
     def to_json(self) -> str:
         """
         Get constraint configuration as JSON string.
+
+        Samples attached for evaluation are not part of the configuration.
 
         Returns:
             JSON string representation of the constraint
@@ -1248,6 +1273,8 @@ class Constraint:
     def to_dict(self) -> dict[str, Any]:
         """
         Get constraint configuration as Python dictionary.
+
+        Samples attached for evaluation are not part of the configuration.
 
         Returns:
             Dictionary representation of the constraint

@@ -4,6 +4,7 @@ and relative to zodiacal light.
 """
 
 import json
+from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -54,14 +55,34 @@ def _sample(
     )
 
 
-def _mag_limit(*samples: SkyBrightnessSample) -> SkyBackgroundConstraint:
-    return SkyBackgroundConstraint(
-        band="V", min_sky_mag_arcsec2=21.0, samples=list(samples)
+def _limits(
+    samples: Sequence[SkyBrightnessSample], **limits: object
+) -> SkyBackgroundConstraint:
+    """Limits with the sky brightness they are evaluated against attached."""
+    constraint = SkyBackgroundConstraint(**limits)  # type: ignore[arg-type]
+    return constraint.with_sky_brightness(samples)
+
+
+def _samples_json(samples: Sequence[SkyBrightnessSample]) -> str:
+    """Samples as the JSON array the native constraint takes."""
+    return json.dumps(
+        [sample.model_dump(mode="json", exclude_none=True) for sample in samples]
     )
 
 
+def _native(constraint: SkyBackgroundConstraint) -> Constraint:
+    """The native constraint with the model's samples attached."""
+    return Constraint.from_json(constraint.model_dump_json()).with_sky_brightness(
+        _samples_json(constraint.samples)
+    )
+
+
+def _mag_limit(*samples: SkyBrightnessSample) -> SkyBackgroundConstraint:
+    return _limits(band="V", min_sky_mag_arcsec2=21.0, samples=list(samples))
+
+
 def _ratio_limit(*samples: SkyBrightnessSample) -> SkyBackgroundConstraint:
-    return SkyBackgroundConstraint(
+    return _limits(
         band="V", max_zodi_ratio=2.0, brightness_unit=UNIT, samples=list(samples)
     )
 
@@ -155,15 +176,15 @@ class TestModel:
             )
 
         # The native validator agrees in both orders.
-        payload = json.loads(_mag_limit(sample).model_dump_json())
-        Constraint.from_json(json.dumps(payload))
-        stored = payload["samples"][0]
+        native = Constraint.from_json(_mag_limit().model_dump_json())
+        stored = sample.model_dump(mode="json", exclude_none=True)
+        native.with_sky_brightness(json.dumps([stored]))
         stored["valid_from"], stored["valid_until"] = (
             stored["valid_until"],
             stored["valid_from"],
         )
         with pytest.raises(ValueError, match="valid_until"):
-            Constraint.from_json(json.dumps(payload))
+            native.with_sky_brightness(json.dumps([stored]))
 
     def test_sample_across_a_clock_change_covers_its_utc_period(
         self, ensure_planetary_data: None
@@ -245,16 +266,17 @@ class TestRoundTrip:
         assert payload["band"] == "V"
         # The unit is part of the field name.
         assert payload["min_sky_mag_arcsec2"] == 21.0
-        assert payload["samples"][0]["sky_mag_arcsec2"] == 21.6
-        assert payload["samples"][0]["band"] == "V"
+        # The limits are what is stored; the sky comes at evaluation time.
+        assert "samples" not in payload
+        limits = _mag_limit()
 
         restored = CombinedConstraintConfig.validate_json(constraint.model_dump_json())
         assert isinstance(restored, SkyBackgroundConstraint)
-        assert restored == constraint
+        assert restored == limits
 
         native = Constraint.from_json(constraint.model_dump_json())
         again = Constraint.from_json(native.to_json())
-        assert CombinedConstraintConfig.validate_json(again.to_json()) == constraint
+        assert CombinedConstraintConfig.validate_json(again.to_json()) == limits
 
     def test_ratio_limit_with_sample_reference(self) -> None:
         constraint = _ratio_limit(
@@ -273,14 +295,17 @@ class TestRoundTrip:
         assert payload["brightness_unit"] == UNIT
         assert payload["band"] == "V"
 
+        assert "samples" not in payload
+        limits = _ratio_limit()
+
         restored = CombinedConstraintConfig.validate_json(constraint.model_dump_json())
         assert isinstance(restored, SkyBackgroundConstraint)
-        assert restored == constraint
+        assert restored == limits
         assert restored.brightness_unit == UNIT
         assert restored.zodi_reference == "sample"
 
         native = Constraint.from_json(constraint.model_dump_json())
-        assert CombinedConstraintConfig.validate_json(native.to_json()) == constraint
+        assert CombinedConstraintConfig.validate_json(native.to_json()) == limits
 
     def test_ratio_limit_with_constant_reference(self) -> None:
         constraint = SkyBackgroundConstraint(
@@ -308,10 +333,6 @@ class TestRoundTrip:
             min_sky_mag_arcsec2=21.0,
             max_zodi_ratio=2.0,
             brightness_unit=UNIT,
-            samples=[
-                _sample(0.0, 2.0, sky_mag_arcsec2=21.6),
-                _sample(0.0, 2.0, sky_brightness=0.15, zodi_brightness=ZODI),
-            ],
         )
         restored = CombinedConstraintConfig.validate_json(constraint.model_dump_json())
         assert restored == constraint
@@ -373,7 +394,7 @@ class TestZodiacalRatio:
     def test_example_with_constant_reference(
         self, night: rust_ephem.GroundEphemeris, ratio: float, passes: bool
     ) -> None:
-        constraint = SkyBackgroundConstraint(
+        constraint = _limits(
             band="V",
             max_zodi_ratio=2.0,
             zodi_reference="constant",
@@ -474,7 +495,7 @@ class TestCannotBeEvaluated:
         np.testing.assert_array_equal(_value(result, "zodi_brightness"), 0.0)
 
     def test_zero_constant_reference(self, night: rust_ephem.GroundEphemeris) -> None:
-        constraint = SkyBackgroundConstraint(
+        constraint = _limits(
             band="V",
             max_zodi_ratio=2.0,
             zodi_reference="constant",
@@ -502,7 +523,7 @@ class TestCannotBeEvaluated:
         self, night: rust_ephem.GroundEphemeris
     ) -> None:
         """Each limit needs its own input; nothing is converted between them."""
-        constraint = SkyBackgroundConstraint(
+        constraint = _limits(
             band="V",
             min_sky_mag_arcsec2=21.0,
             max_zodi_ratio=2.0,
@@ -551,7 +572,7 @@ class TestEvaluationPaths:
             _sample(2.0, 3.0, sky_mag_arcsec2=19.5),
         )
 
-    def test_with_samples_keeps_the_limits(
+    def test_new_sky_brightness_keeps_the_limits(
         self, night: rust_ephem.GroundEphemeris
     ) -> None:
         limits = SkyBackgroundConstraint(
@@ -561,15 +582,15 @@ class TestEvaluationPaths:
             zodi_reference_brightness=0.5,
             brightness_unit=UNIT,
         )
-        dark = limits.with_samples([_sample(sky_brightness=0.75)])
-        bright = limits.with_samples([_sample(sky_brightness=1.25)])
-        assert limits.samples == []
+        dark = limits.with_sky_brightness([_sample(sky_brightness=0.75)])
+        bright = limits.with_sky_brightness([_sample(sky_brightness=1.25)])
+        assert limits.samples == ()
         assert dark.brightness_unit == UNIT and dark.zodi_reference == "constant"
         assert _evaluate(dark, night).all_satisfied
         assert not _evaluate(bright, night).all_satisfied
 
-    def test_with_samples_keeps_every_other_field(self) -> None:
-        """Fields are carried over by the model, not from a fixed list."""
+    def test_attaching_sky_brightness_keeps_every_field(self) -> None:
+        """The copy is the same model with the same fields, a subclass's too."""
 
         class Annotated(SkyBackgroundConstraint):
             note: str = ""
@@ -584,31 +605,30 @@ class TestEvaluationPaths:
             note="programme A",
         )
         samples = [_sample(sky_mag_arcsec2=21.5, sky_brightness=0.75)]
-        refreshed = limits.with_samples(samples)
+        refreshed = limits.with_sky_brightness(samples)
         assert isinstance(refreshed, Annotated)
         assert refreshed.note == "programme A"
-        assert refreshed.model_dump(exclude={"samples"}) == limits.model_dump(
-            exclude={"samples"}
-        )
-        assert refreshed.samples == samples
+        assert refreshed.model_dump() == limits.model_dump()
+        assert refreshed.samples == tuple(samples)
+        assert limits.samples == ()
 
-    def test_with_samples_after_evaluation_uses_fresh_native_state(
+    def test_new_sky_brightness_after_evaluation_uses_fresh_native_state(
         self, night: rust_ephem.GroundEphemeris
     ) -> None:
         bright = _mag_limit(_sample(sky_mag_arcsec2=19.5))
         assert not _evaluate(bright, night).all_satisfied
         assert bright.in_constraint_batch(night, [10.0], [20.0]).all()
 
-        dark = bright.with_samples([_sample(sky_mag_arcsec2=21.8)])
+        dark = bright.with_sky_brightness([_sample(sky_mag_arcsec2=21.8)])
         assert _evaluate(dark, night).all_satisfied
         assert not dark.in_constraint_batch(night, [10.0], [20.0]).any()
         # The original is unchanged.
         assert not _evaluate(bright, night).all_satisfied
 
-    def test_with_samples_keeps_a_preferred_status(
+    def test_attaching_sky_brightness_keeps_a_preferred_status(
         self, night: rust_ephem.GroundEphemeris
     ) -> None:
-        """A preferred limit stays preferred when its samples are refreshed."""
+        """A preferred limit stays preferred when its sky brightness is replaced."""
         as_preferred = getattr(SkyBackgroundConstraint, "as_preferred", None)
         if as_preferred is None:
             pytest.skip("constraints carry no status in this build")
@@ -617,7 +637,7 @@ class TestEvaluationPaths:
         preferred = as_preferred(bright)
         assert not _evaluate(preferred, night).all_satisfied
 
-        dark = preferred.with_samples([_sample(sky_mag_arcsec2=21.8)])
+        dark = preferred.with_sky_brightness([_sample(sky_mag_arcsec2=21.8)])
         assert dark.model_dump()["status"] == "preferred"
         assert json.loads(dark.model_dump_json())["status"] == "preferred"
         assert _evaluate(dark, night).all_satisfied
@@ -697,16 +717,18 @@ class TestEvaluationPaths:
         np.testing.assert_array_equal(batch[0], batch[1])
         assert batch[0].any() and batch[2].any() and not batch[3].any()
         assert not np.array_equal(batch[0], batch[2])
-        native = Constraint.from_json(constraint.model_dump_json())
         np.testing.assert_array_equal(
-            native.in_constraint_batch(night, ras, decs), batch
+            _native(constraint).in_constraint_batch(night, ras, decs), batch
         )
 
     def test_native_matches_model(self, night: rust_ephem.GroundEphemeris) -> None:
         constraint = self._constraint()
-        native = Constraint.from_json(constraint.model_dump_json())
+        bare = Constraint.from_json(constraint.model_dump_json())
+        # Without sky brightness the limit cannot be evaluated, natively as in
+        # the model.
+        assert bare.in_constraint_batch(night, [10.0], [20.0]).all()
         np.testing.assert_array_equal(
-            native.in_constraint_batch(night, [10.0], [20.0]),
+            _native(constraint).in_constraint_batch(night, [10.0], [20.0]),
             constraint.in_constraint_batch(night, [10.0], [20.0]),
         )
 
@@ -734,3 +756,254 @@ class TestEvaluationPaths:
             night, ras, decs
         )
         np.testing.assert_array_equal(combined, expected)
+
+
+class TestSkyBrightnessAtEvaluationTime:
+    """Limits are stored on their own; the sky arrives when evaluating."""
+
+    RAS, DECS = [0.0, 180.0], [0.0, 30.0]
+
+    def _samples(self) -> list[SkyBrightnessSample]:
+        return [
+            _sample(0.0, 2.0, sky_mag_arcsec2=21.8),
+            _sample(2.0, 5.0, sky_mag_arcsec2=19.5),
+        ]
+
+    def _sky_mask(self, night: rust_ephem.GroundEphemeris) -> npt.NDArray[np.bool_]:
+        """The sky is dark enough for the first two hours only."""
+        hours = np.arange(25) / 6.0
+        mask: npt.NDArray[np.bool_] = hours >= 2.0
+        np.testing.assert_array_equal(
+            np.asarray(
+                _evaluate(_mag_limit(*self._samples()), night).constraint_array,
+                dtype=bool,
+            ),
+            mask,
+        )
+        return mask
+
+    def test_samples_are_not_a_field(self) -> None:
+        assert "samples" not in SkyBackgroundConstraint.model_fields
+        sample = _sample(sky_mag_arcsec2=21.6)
+        with pytest.raises(ValidationError, match="with_sky_brightness"):
+            SkyBackgroundConstraint(
+                band="V",
+                min_sky_mag_arcsec2=21.0,
+                samples=[sample],  # type: ignore[call-arg]
+            )
+        payload = {
+            "type": "sky_background",
+            "band": "V",
+            "min_sky_mag_arcsec2": 21.0,
+            "samples": [sample.model_dump(mode="json", exclude_none=True)],
+        }
+        with pytest.raises(ValidationError, match="with_sky_brightness"):
+            CombinedConstraintConfig.validate_json(json.dumps(payload))
+        with pytest.raises(ValueError, match="with_sky_brightness"):
+            Constraint.from_json(json.dumps(payload))
+        nested = {
+            "type": "or",
+            "constraints": [payload, {"type": "sun", "min_angle": 45.0}],
+        }
+        with pytest.raises(ValueError, match="with_sky_brightness"):
+            Constraint.from_json(json.dumps(nested))
+
+    def test_attached_samples_are_never_serialized(self) -> None:
+        from rust_ephem.constraint_toml import parse_constraint_toml
+
+        limits = _mag_limit()
+        attached = limits.with_sky_brightness(self._samples())
+        assert attached.samples == tuple(self._samples())
+        assert attached != limits
+
+        assert attached.model_dump() == limits.model_dump()
+        assert attached.model_dump_json() == limits.model_dump_json()
+        assert "samples" not in attached.model_dump_json()
+        assert attached.to_toml() == limits.to_toml()
+        assert parse_constraint_toml(attached.to_toml()) == limits
+        assert CombinedConstraintConfig.validate_json(attached.model_dump_json()) == (
+            limits
+        )
+
+        combined = attached | SunConstraint(min_angle=45.0)
+        assert "samples" not in combined.model_dump_json()
+        assert parse_constraint_toml(combined.to_toml()) == (
+            limits | SunConstraint(min_angle=45.0)
+        )
+
+    @pytest.mark.parametrize("through", ["json", "toml"])
+    def test_stored_combination_takes_sky_brightness_when_evaluated(
+        self, night: rust_ephem.GroundEphemeris, through: str
+    ) -> None:
+        """The use case: store limits | sun, load it, then supply the night."""
+        from rust_ephem.constraint_toml import parse_constraint_toml
+
+        sun = SunConstraint(min_angle=45.0)
+        written = _mag_limit() | sun
+        loaded = (
+            CombinedConstraintConfig.validate_json(written.model_dump_json())
+            if through == "json"
+            else parse_constraint_toml(written.to_toml())
+        )
+        assert loaded == written
+
+        sun_mask = sun.in_constraint_batch(night, self.RAS, self.DECS)
+        assert not sun_mask.all()
+        # No sky brightness yet: the limit cannot be evaluated anywhere.
+        assert loaded.in_constraint_batch(night, self.RAS, self.DECS).all()
+
+        tonight = loaded.with_sky_brightness(self._samples())
+        np.testing.assert_array_equal(
+            tonight.in_constraint_batch(night, self.RAS, self.DECS),
+            sun_mask | self._sky_mask(night),
+        )
+        single = tonight.evaluate(night, self.RAS[1], self.DECS[1])
+        np.testing.assert_array_equal(
+            np.asarray(single.constraint_array, dtype=bool),
+            sun_mask[1] | self._sky_mask(night),
+        )
+        # The stored constraint is untouched and can take another night.
+        assert loaded == written
+        assert loaded.in_constraint_batch(night, self.RAS, self.DECS).all()
+        dark = loaded.with_sky_brightness([_sample(sky_mag_arcsec2=22.0)])
+        np.testing.assert_array_equal(
+            dark.in_constraint_batch(night, self.RAS, self.DECS), sun_mask
+        )
+
+    def test_sky_brightness_reaches_every_sky_limit_in_a_tree(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        from rust_ephem import AtLeastConstraint, BoresightOffsetConstraint
+
+        mag = _mag_limit()
+        ratio = _ratio_limit()
+        sun = SunConstraint(min_angle=45.0)
+        tree = AtLeastConstraint(
+            min_violated=1,
+            constraints=[
+                ~(~mag),
+                BoresightOffsetConstraint(constraint=ratio & sun, yaw_deg=0.0),
+                sun | (mag & ratio),
+            ],
+        )
+        samples = [
+            _sample(sky_mag_arcsec2=22.0, sky_brightness=0.15, zodi_brightness=ZODI)
+        ]
+        attached = tree.with_sky_brightness(samples)
+
+        def sky_limits(node: object) -> list[SkyBackgroundConstraint]:
+            if isinstance(node, SkyBackgroundConstraint):
+                return [node]
+            children: list[object] = list(getattr(node, "constraints", []))
+            child = getattr(node, "constraint", None)
+            if child is not None:
+                children.append(child)
+            return [found for item in children for found in sky_limits(item)]
+
+        found = sky_limits(attached)
+        assert len(found) == 4
+        assert all(limit.samples == tuple(samples) for limit in found)
+        # The tree it was made from is unchanged.
+        assert all(limit.samples == () for limit in sky_limits(tree))
+        assert attached.model_dump() == tree.model_dump()
+
+        # With every limit met, only the Sun term is left.
+        np.testing.assert_array_equal(
+            (mag | ratio | sun)
+            .with_sky_brightness(samples)
+            .in_constraint_batch(night, self.RAS, self.DECS),
+            sun.in_constraint_batch(night, self.RAS, self.DECS),
+        )
+
+    def test_new_sky_brightness_replaces_the_old(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        tree = _mag_limit() | SunConstraint(min_angle=0.0)
+        bright = tree.with_sky_brightness([_sample(sky_mag_arcsec2=19.0)])
+        assert bright.in_constraint_batch(night, [0.0], [0.0]).all()
+        dark = bright.with_sky_brightness([_sample(sky_mag_arcsec2=22.0)])
+        assert not dark.in_constraint_batch(night, [0.0], [0.0]).any()
+        assert bright.in_constraint_batch(night, [0.0], [0.0]).all()
+        cleared = dark.with_sky_brightness([])
+        assert cleared == tree
+        assert cleared.in_constraint_batch(night, [0.0], [0.0]).all()
+
+    def test_sky_brightness_attached_before_combining_is_kept(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        attached = _mag_limit(*self._samples())
+        sun = SunConstraint(min_angle=45.0)
+        np.testing.assert_array_equal(
+            (attached | sun).in_constraint_batch(night, self.RAS, self.DECS),
+            sun.in_constraint_batch(night, self.RAS, self.DECS) | self._sky_mask(night),
+        )
+
+    def test_a_constraint_without_sky_limits_is_unchanged(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        sun = SunConstraint(min_angle=45.0) & SunConstraint(min_angle=30.0)
+        attached = sun.with_sky_brightness(self._samples())
+        assert attached == sun and attached is not sun
+        np.testing.assert_array_equal(
+            attached.in_constraint_batch(night, self.RAS, self.DECS),
+            sun.in_constraint_batch(night, self.RAS, self.DECS),
+        )
+        native = Constraint.from_json(sun.model_dump_json())
+        assert json.loads(
+            native.with_sky_brightness(_samples_json(self._samples())).to_json()
+        ) == json.loads(native.to_json())
+
+    def test_native_constraint_takes_sky_brightness_when_evaluated(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        sun = SunConstraint(min_angle=45.0)
+        stored = (_mag_limit() | sun).model_dump_json()
+        native = Constraint.from_json(stored)
+        assert native.in_constraint_batch(night, self.RAS, self.DECS).all()
+
+        tonight = native.with_sky_brightness(_samples_json(self._samples()))
+        expected = sun.in_constraint_batch(night, self.RAS, self.DECS) | self._sky_mask(
+            night
+        )
+        np.testing.assert_array_equal(
+            tonight.in_constraint_batch(night, self.RAS, self.DECS), expected
+        )
+        # Its JSON is still the stored constraint, with no samples.
+        assert json.loads(tonight.to_json()) == json.loads(stored)
+        assert tonight.to_dict() == json.loads(stored)
+        assert "samples" not in tonight.to_json()
+        # The sky brightness survives a native combination made afterwards.
+        both = Constraint.and_(tonight, tonight)
+        np.testing.assert_array_equal(
+            both.in_constraint_batch(night, self.RAS, self.DECS), expected
+        )
+        assert "samples" not in both.to_json()
+        # The original is untouched.
+        assert native.in_constraint_batch(night, self.RAS, self.DECS).all()
+
+    def test_native_rejects_bad_samples(self) -> None:
+        native = Constraint.from_json(_mag_limit().model_dump_json())
+        reversed_period = {
+            "valid_from": "2024-03-20T04:00:00Z",
+            "valid_until": "2024-03-20T03:00:00Z",
+            "band": "V",
+            "sky_mag_arcsec2": 21.5,
+        }
+        with pytest.raises(ValueError, match="valid_until"):
+            native.with_sky_brightness(json.dumps([reversed_period]))
+        with pytest.raises(ValueError, match="array"):
+            native.with_sky_brightness(json.dumps(reversed_period))
+        with pytest.raises(ValueError, match="Invalid JSON"):
+            native.with_sky_brightness("not json")
+
+    def test_thresholds_survive_attaching_sky_brightness_exactly(self) -> None:
+        limit = 21.130000000000099
+        native = Constraint.from_json(
+            json.dumps(
+                {"type": "sky_background", "band": "V", "min_sky_mag_arcsec2": limit}
+            )
+        )
+        attached = native.with_sky_brightness(
+            _samples_json([_sample(sky_mag_arcsec2=limit)])
+        )
+        assert json.loads(attached.to_json())["min_sky_mag_arcsec2"] == limit

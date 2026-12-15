@@ -529,6 +529,67 @@ impl ConstraintSpec {
     }
 }
 
+/// Constraint types whose limits are judged against samples that are not part
+/// of the serialized constraint: the caller attaches them when evaluating.
+pub(super) const SAMPLED_TYPES: [&str; 1] = ["sky_background"];
+
+fn is_sampled_node(object: &serde_json::Map<String, serde_json::Value>, types: &[&str]) -> bool {
+    object
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|name| types.contains(&name))
+}
+
+/// Whether any sampled constraint in the tree carries samples.
+pub(super) fn carries_samples(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(object) => {
+            (is_sampled_node(object, &SAMPLED_TYPES) && object.contains_key("samples"))
+                || object.values().any(carries_samples)
+        }
+        serde_json::Value::Array(items) => items.iter().any(carries_samples),
+        _ => false,
+    }
+}
+
+/// Remove the samples of every sampled constraint in the tree, leaving the
+/// constraint as it is serialized.
+pub(super) fn strip_samples(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(object) => {
+            if is_sampled_node(object, &SAMPLED_TYPES) {
+                object.remove("samples");
+            }
+            object.values_mut().for_each(strip_samples);
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(strip_samples),
+        _ => {}
+    }
+}
+
+/// Give `samples` to every constraint of type `type_name` in the tree,
+/// replacing any it held.
+pub(super) fn attach_samples(
+    value: &mut serde_json::Value,
+    type_name: &str,
+    samples: &serde_json::Value,
+) {
+    match value {
+        serde_json::Value::Object(object) => {
+            if is_sampled_node(object, &[type_name]) {
+                object.insert("samples".to_string(), samples.clone());
+            }
+            object
+                .values_mut()
+                .for_each(|child| attach_samples(child, type_name, samples));
+        }
+        serde_json::Value::Array(items) => items
+            .iter_mut()
+            .for_each(|child| attach_samples(child, type_name, samples)),
+        _ => {}
+    }
+}
+
 // Helper function to parse constraint JSON into evaluator
 pub(super) fn parse_constraint_json(
     value: &serde_json::Value,

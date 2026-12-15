@@ -1274,7 +1274,7 @@ Sky-background constraint giving the maximum tolerable sky surface brightness in
 one band, as a surface brightness in mag/arcsec², as a multiple of a zodiacal-light
 reference, or both.
 
-.. py:class:: SkyBackgroundConstraint(band, min_sky_mag_arcsec2=None, max_zodi_ratio=None, zodi_reference="sample", zodi_reference_brightness=None, brightness_unit=None, samples=[])
+.. py:class:: SkyBackgroundConstraint(band, min_sky_mag_arcsec2=None, max_zodi_ratio=None, zodi_reference="sample", zodi_reference_brightness=None, brightness_unit=None)
 
    :param str band: Observing band the limits are stated in
    :param float min_sky_mag_arcsec2: Sky no brighter than this many mag/arcsec², optional
@@ -1282,7 +1282,6 @@ reference, or both.
    :param str zodi_reference: ``"sample"`` (default) or ``"constant"``: how the reference is obtained
    :param float zodi_reference_brightness: The constant reference, in ``brightness_unit``
    :param str brightness_unit: Linear surface-brightness unit of the ratio's inputs, for example ``"MJy/sr"``. Required with ``max_zodi_ratio``.
-   :param list samples: Measured or modelled sky brightness, as :py:class:`SkyBrightnessSample`
 
    At least one limit is required.
 
@@ -1335,9 +1334,9 @@ reference, or both.
       * - Band, limits, reference definition, unit
         - Caller, on the constraint
       * - Sky brightness, in mag/arcsec² and in the linear unit
-        - Caller, in samples
+        - Caller, in samples supplied when evaluating
       * - Zodiacal reference brightness
-        - Caller, in samples or as the constant
+        - Caller, in those samples or as the constant
       * - Which sample applies to a target and time
         - Library
       * - The ratio and both comparisons
@@ -1371,9 +1370,31 @@ reference, or both.
 
    Among the samples that qualify and provide a quantity, the one whose validity
    began most recently wins, and a tie goes to the later one in the list. Each
-   quantity is resolved independently. ``constraint.with_samples(samples)``
-   returns a copy with the samples replaced and every other field kept. The constraint depends on
-   the target only when some sample carries a direction.
+   quantity is resolved independently. The constraint depends on the target only
+   when some sample carries a direction.
+
+   **Supplying sky brightness at evaluation time.** The constraint holds limits
+   only. ``with_sky_brightness(samples)`` is a method of every constraint model,
+   combinations included. It returns a copy in which every
+   ``SkyBackgroundConstraint``, at any depth, is judged against the samples; they
+   replace any attached before, and a constraint with no sky-background limits
+   comes back as an unchanged copy. The samples are not fields: they are never
+   written to JSON or TOML, and a constraint whose JSON carries ``samples`` is
+   rejected. Limits can therefore be stored as part of a larger constraint and
+   given each night's sky after loading:
+
+   .. code-block:: python
+
+      stored = (limits | SunConstraint(min_angle=45.0)).model_dump_json()
+
+      constraints = CombinedConstraintConfig.validate_json(stored)
+      tonight = constraints.with_sky_brightness(samples)
+      tonight.in_constraint_batch(ephem, ras, decs)
+
+   ``constraint.samples`` on a ``SkyBackgroundConstraint`` reads what is attached.
+   Evaluated without samples, no limit can be evaluated (see below). The native
+   ``Constraint.with_sky_brightness(samples_json)`` does the same from a JSON
+   array of samples.
 
    **When the comparison cannot be evaluated.** A limit can only be established
    from valid values. Where a limit is set and its inputs are unavailable, the
@@ -1403,7 +1424,8 @@ reference, or both.
    constraint with ``~`` would turn missing data into a pass.
 
    There is no ``Constraint.sky_background`` factory; build the native constraint
-   with ``Constraint.from_json``.
+   with ``Constraint.from_json`` and attach samples with
+   ``Constraint.with_sky_brightness``.
 
    **Example:**
 
@@ -1416,16 +1438,13 @@ reference, or both.
       start, end = datetime(2024, 3, 20, 3, tzinfo=utc), datetime(2024, 3, 20, 7, tzinfo=utc)
 
       # Sky no brighter than 21 mag/arcsec² in V
-      dark = SkyBackgroundConstraint(
-          band="V",
-          min_sky_mag_arcsec2=21.0,
-          samples=[
-              SkyBrightnessSample(
-                  valid_from=start, valid_until=end, band="V",
-                  sky_mag_arcsec2=21.6, source="measured",
-              ),
-          ],
-      )
+      dark = SkyBackgroundConstraint(band="V", min_sky_mag_arcsec2=21.0)
+      dark_tonight = dark.with_sky_brightness([
+          SkyBrightnessSample(
+              valid_from=start, valid_until=end, band="V",
+              sky_mag_arcsec2=21.6, source="measured",
+          ),
+      ])
 
       # Sky at most twice the zodiacal light in the same band, with the
       # reference supplied per field
@@ -1434,23 +1453,24 @@ reference, or both.
           max_zodi_ratio=2.0,
           zodi_reference="sample",
           brightness_unit="MJy/sr",
-          samples=[
-              SkyBrightnessSample(
-                  valid_from=start, valid_until=end, band="F184",
-                  sky_brightness=0.18, zodi_brightness=0.12,
-                  ra_deg=150.1, dec_deg=2.2, radius_deg=1.0, source="model",
-              ),
-          ],
       )
+      field = low_background.with_sky_brightness([
+          SkyBrightnessSample(
+              valid_from=start, valid_until=end, band="F184",
+              sky_brightness=0.18, zodi_brightness=0.12,
+              ra_deg=150.1, dec_deg=2.2, radius_deg=1.0, source="model",
+          ),
+      ])
 
-      result = low_background.evaluate(ephem, 150.1, 2.2)
+      result = field.evaluate(ephem, 150.1, 2.2)
       result.constraint_values["sky_zodi_ratio"]              # 1.5
       result.constraint_values["sky_background_unevaluable"]  # 0 while the sample is valid
 
-      # JSON form
-      # {"type": "sky_background", "band": "F184", "max_zodi_ratio": 2.0,
-      #  "zodi_reference": "sample", "brightness_unit": "MJy/sr", "samples": [...]}
-      json_str = low_background.model_dump_json()
+      # JSON form: the limits only, with or without samples attached
+      # {"type": "sky_background", "band": "F184", "min_sky_mag_arcsec2": null,
+      #  "max_zodi_ratio": 2.0, "zodi_reference": "sample",
+      #  "zodi_reference_brightness": null, "brightness_unit": "MJy/sr"}
+      json_str = field.model_dump_json()
 
 OrbitRamConstraint
 ^^^^^^^^^^^^^^^^^^
