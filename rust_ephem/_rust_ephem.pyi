@@ -1246,10 +1246,10 @@ class Constraint:
         and ``to_dict``.
 
         Args:
-            samples_json: JSON array of samples, each with ``valid_from``,
-                ``valid_until``, ``band`` and any of ``sky_mag_arcsec2``,
-                ``sky_brightness``, ``zodi_brightness``, ``ra_deg``,
-                ``dec_deg``, ``radius_deg`` and ``source``
+            samples_json: JSON array of sky brightness values, each with
+                ``band`` and any of ``sky_mag_arcsec2``, ``sky_brightness``,
+                ``zodi_brightness``, ``ra_deg``, ``dec_deg``, ``radius_deg``,
+                ``source``, ``valid_from`` and ``valid_until``
 
         Returns:
             A new Constraint

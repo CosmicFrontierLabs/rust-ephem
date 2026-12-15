@@ -860,7 +860,7 @@ Import all constraint models:
        SAAConstraint,
        OrbitRamConstraint,
        SkyBackgroundConstraint,
-       SkyBrightnessSample,
+       SkyBrightness,
        OrbitPoleConstraint,
        AndConstraint,
        OrConstraint,
@@ -1272,7 +1272,20 @@ SkyBackgroundConstraint
 
 Sky-background constraint giving the maximum tolerable sky surface brightness in
 one band, as a surface brightness in mag/arcsec², as a multiple of a zodiacal-light
-reference, or both.
+reference, or both. The constraint holds the limits; the sky brightness to judge
+them against is supplied when evaluating, as a ``SkyBrightness``:
+
+.. code-block:: python
+
+   from rust_ephem import SkyBackgroundConstraint, SkyBrightness
+
+   # Sky no brighter than 21 mag/arcsec² in V
+   limits = SkyBackgroundConstraint(band="V", min_sky_mag_arcsec2=21.0)
+
+   now = SkyBrightness(band="V", sky_mag_arcsec2=21.6)
+   result = limits.with_sky_brightness(now).evaluate(ephem, target_ra, target_dec)
+   result.all_satisfied                         # True: 21.6 is fainter than 21
+   result.constraint_values["sky_mag_arcsec2"]  # 21.6 at every time
 
 .. py:class:: SkyBackgroundConstraint(band, min_sky_mag_arcsec2=None, max_zodi_ratio=None, zodi_reference="sample", zodi_reference_brightness=None, brightness_unit=None, without_samples="raise")
 
@@ -1282,7 +1295,7 @@ reference, or both.
    :param str zodi_reference: ``"sample"`` (default) or ``"constant"``: how the reference is obtained
    :param float zodi_reference_brightness: The constant reference, in ``brightness_unit``
    :param str brightness_unit: Linear surface-brightness unit of the ratio's inputs, for example ``"MJy/sr"``. Required with ``max_zodi_ratio``.
-   :param str without_samples: What evaluating does when no samples at all were supplied: ``"raise"`` (default) an error, or ``"pass"`` to bypass the limits
+   :param str without_samples: What evaluating does when no sky brightness at all was supplied: ``"raise"`` (default) an error, or ``"pass"`` to skip the limits
 
    At least one limit is required.
 
@@ -1306,214 +1319,202 @@ reference, or both.
    The inequalities run in opposite directions because larger magnitudes denote
    fainter skies.
 
-   **The ratio** is ``sky_brightness / zodiacal reference``, a ratio of linear
-   surface brightnesses in the same band and the same unit.
+.. py:class:: SkyBrightness(band, sky_mag_arcsec2=None, sky_brightness=None, zodi_brightness=None, ra_deg=None, dec_deg=None, radius_deg=None, source=None, valid_from=None, valid_until=None)
 
-   * **Numerator.** ``sky_brightness`` from the sample in force: the total sky
-     surface brightness in the band from every contribution the caller measured
-     or modelled, the zodiacal light included. A purely zodiacal sky has a ratio
-     of 1.
-   * **Denominator.** With ``zodi_reference="sample"`` it is ``zodi_brightness``
-     from the sample in force, so the reference follows direction and time. With
-     ``zodi_reference="constant"`` it is ``zodi_reference_brightness`` for every
-     direction and time.
-   * **Unit.** ``brightness_unit`` names the linear unit shared by
-     ``sky_brightness``, ``zodi_brightness`` and ``zodi_reference_brightness``.
-     It is carried through serialization and never converted.
-
-   Nothing is converted between the two limits either: the magnitude limit reads
-   ``sky_mag_arcsec2`` and the ratio reads the linear values.
-
-   **Supplied by the caller or calculated by the library.**
-
-   .. list-table::
-      :header-rows: 1
-      :widths: 50 50
-
-      * - Input
-        - Source
-      * - Band, limits, reference definition, unit
-        - Caller, on the constraint
-      * - Sky brightness, in mag/arcsec² and in the linear unit
-        - Caller, in samples supplied when evaluating
-      * - Zodiacal reference brightness
-        - Caller, in those samples or as the constant
-      * - Which sample applies to a target and time
-        - Library
-      * - The ratio and both comparisons
-        - Library
-
-   The library does not model sky brightness here. For a library-calculated
-   scattered-light to zodiacal ratio, see :py:class:`StrayLightConstraint`.
-
-.. py:class:: SkyBrightnessSample(band, valid_from=None, valid_until=None, sky_mag_arcsec2=None, sky_brightness=None, zodi_brightness=None, ra_deg=None, dec_deg=None, radius_deg=None, source=None)
-
-   :param datetime valid_from: Start of validity, inclusive, optional. Must be timezone-aware. Left out, the sample has always been valid.
-   :param datetime valid_until: End of validity, exclusive, optional. Must be timezone-aware and later than ``valid_from``. Left out, the sample never expires.
    :param str band: Observing band the values are in
    :param float sky_mag_arcsec2: Total sky surface brightness in mag/arcsec², optional
    :param float sky_brightness: Total sky surface brightness in the constraint's ``brightness_unit``, optional
    :param float zodi_brightness: Zodiacal-light surface brightness in the constraint's ``brightness_unit``, optional
-   :param float ra_deg: Right ascension of the sampled direction (ICRS degrees), optional
-   :param float dec_deg: Declination of the sampled direction (ICRS degrees), optional
-   :param float radius_deg: Angular radius within which the sample applies, optional
+   :param float ra_deg: Right ascension of the direction the value describes (ICRS degrees), optional. See `A sky that differs between fields or changes over time`_.
+   :param float dec_deg: Declination of that direction (ICRS degrees), optional
+   :param float radius_deg: Angular radius within which the value applies, optional
    :param str source: ``"measured"``, ``"forecast"`` or ``"model"``, optional. Does not affect evaluation.
+   :param datetime valid_from: Start of validity, optional. See `A sky that differs between fields or changes over time`_.
+   :param datetime valid_until: End of validity, optional
 
-   A sample carries at least one brightness value. ``ra_deg``, ``dec_deg`` and
-   ``radius_deg`` are given together or not at all.
+   The sky brightness in one band. At least one brightness value is required. As
+   written above, with no direction and no validity period, it holds for every
+   evaluated target and time.
 
-   **Dependence on band, time and direction.** A sample is used only if
+**Supplying the sky brightness**
 
-   * its ``band`` equals the constraint's exactly,
-   * the evaluated time lies in ``valid_from <= t < valid_until``, where a bound
-     left out does not limit it, and
-   * when it carries a direction, the target lies within ``radius_deg`` of it. A
-     sample without a direction applies to every target.
+The library does not model sky brightness here. The caller supplies every
+brightness value and the zodiacal reference; the library selects which value
+applies to each target and time and calculates the ratio and the comparisons.
+Pass the sky brightness to ``with_sky_brightness``, which returns a copy of the
+constraint that is judged against it. The method exists on every constraint, so the limits can be one part
+of a combination:
 
-   Among the samples that qualify and provide a quantity, the one whose validity
-   began most recently wins, and a tie goes to the later one in the list. A
-   sample with no ``valid_from`` began before any that has one, so a dated sample
-   always overrides a baseline. Each quantity is resolved independently. The constraint depends on the target only
-   when some sample carries a direction.
+.. code-block:: python
 
-   **Supplying sky brightness at evaluation time.** The constraint holds limits
-   only. ``with_sky_brightness(samples)`` is a method of every constraint model,
-   combinations included. It returns a copy in which every
-   ``SkyBackgroundConstraint``, at any depth, is judged against the samples; they
-   replace any attached before, and a constraint with no sky-background limits
-   comes back as an unchanged copy. The samples are not fields: they are never
-   written to JSON or TOML, and a constraint whose JSON carries ``samples`` is
-   rejected. Limits can therefore be stored as part of a larger constraint and
-   given each night's sky after loading:
+   constraints = limits | SunConstraint(min_angle=45.0)
+   constraints.with_sky_brightness(now).in_constraint_batch(ephem, ras, decs)
 
-   .. code-block:: python
+The sky brightness is not part of the constraint. It is never written to JSON or
+TOML, so a constraint can be stored, loaded, and given the sky afterwards:
 
-      stored = (limits | SunConstraint(min_angle=45.0)).model_dump_json()
+.. code-block:: python
 
-      constraints = CombinedConstraintConfig.validate_json(stored)
-      tonight = constraints.with_sky_brightness(samples)
-      tonight.in_constraint_batch(ephem, ras, decs)
+   stored = constraints.model_dump_json()
 
-   ``constraint.samples`` on a ``SkyBackgroundConstraint`` reads what is attached.
-   Evaluated without samples, the constraint raises unless it is set to be
-   bypassed then (see below). The native
-   ``Constraint.with_sky_brightness(samples_json)`` does the same from a JSON
-   array of samples.
+   loaded = CombinedConstraintConfig.validate_json(stored)
+   loaded.with_sky_brightness(now).in_constraint_batch(ephem, ras, decs)
 
-   **When the comparison cannot be evaluated.** A limit can only be judged from
-   valid values. Evaluating raises ``ValueError`` if, for any evaluated target
-   and time, a limit is set and
+Calling ``with_sky_brightness`` again replaces what was given before.
+``constraint.samples`` on a ``SkyBackgroundConstraint`` reads what is attached.
+For a library-calculated scattered-light to zodiacal ratio, see
+:py:class:`StrayLightConstraint`.
 
-   * no valid sample in the band provides the value it needs: ``sky_mag_arcsec2``
-     for the magnitude limit, ``sky_brightness`` and (with a sample reference)
-     ``zodi_brightness`` for the ratio limit. None was supplied, it is in another
-     band, the time falls outside every validity period, or the target lies
-     outside every directional sample; or
-   * the zodiacal reference is zero, which leaves no ratio to compare.
+**The zodiacal ratio**
 
-   Nothing is reported as blocked for want of data, so a violation always means
-   the sky brightness was supplied and was too bright. The error names the
-   constraint, what is missing, how many of the evaluated times (or target and
-   time pairs, with directional samples) lack it, and the first and last of
-   those times. It is raised by every evaluation method, and from inside a
-   combination, so ``limits | sun`` cannot be evaluated without samples either.
-   A value that no limit needs takes no sample.
+``max_zodi_ratio`` limits ``sky_brightness / zodiacal reference``, a ratio of
+linear surface brightnesses in the same band and the same unit.
 
-   To evaluate part of a period, pass ``times`` or ``indices`` that the samples
-   cover. To evaluate where no measurement exists yet, supply the sky to assume
-   as a baseline: a sample with no ``valid_from``, ``valid_until`` or direction.
-   It never expires, so it cannot lapse without being replaced, and any sample
-   with a ``valid_from`` takes precedence while it is valid and covers the
-   target, so measurements override the assumption as they arrive:
+.. code-block:: python
 
-   .. code-block:: python
+   # Sky at most twice the zodiacal light in the band
+   low_background = SkyBackgroundConstraint(
+       band="F184", max_zodi_ratio=2.0, brightness_unit="MJy/sr"
+   )
+   now = SkyBrightness(band="F184", sky_brightness=0.18, zodi_brightness=0.12)
 
-      baseline = SkyBrightnessSample(band="V", sky_mag_arcsec2=21.5, source="model")
-      tonight = constraints.with_sky_brightness([baseline, *measurements])
+   result = low_background.with_sky_brightness(now).evaluate(ephem, 150.1, 2.2)
+   result.constraint_values["sky_zodi_ratio"]   # 1.5
 
-   A baseline is a sample like any other, so with one attached the constraint is
-   never bypassed, and it raises only for a value the baseline leaves out.
+* **Numerator.** ``sky_brightness``: the total sky surface brightness in the band
+  from every contribution the caller measured or modelled, the zodiacal light
+  included. A purely zodiacal sky has a ratio of 1.
+* **Denominator.** With ``zodi_reference="sample"`` it is ``zodi_brightness`` from
+  the supplied ``SkyBrightness``. With ``zodi_reference="constant"`` it is
+  ``zodi_reference_brightness`` on the constraint, for every direction and time.
+* **Unit.** ``brightness_unit`` names the linear unit shared by
+  ``sky_brightness``, ``zodi_brightness`` and ``zodi_reference_brightness``. It
+  is carried through serialization and never converted.
 
-   ``constraint_values`` on a result reports the values that were used:
-   ``sky_mag_arcsec2``, ``sky_brightness``, ``zodi_brightness`` and
-   ``sky_zodi_ratio``. A value that no limit needs is NaN where no valid sample
-   provides it. ``sky_background_bypassed`` is 1 where the limits were bypassed
-   for want of any samples, else 0.
+Nothing is converted between the two limits either: the magnitude limit reads
+``sky_mag_arcsec2`` and the ratio reads the linear values.
 
-   **Bypassing the limits.** ``without_samples="pass"`` makes the constraint pass
-   for every target and time when it is evaluated with no samples at all, so a
-   stored constraint can be evaluated before any sky brightness exists. In a
-   combination the other terms then decide. The option is stored with the limits,
-   so each ``SkyBackgroundConstraint`` in a tree chooses for itself.
+**A limit with no value**
 
-   The bypass applies only when nothing was supplied. Once any sample is attached,
-   a target and time that no usable sample covers raises as above, so samples
-   that stop part-way through a night are not mistaken for a dark sky. A bypassed
-   evaluation says so: ``sky_background_bypassed`` is 1 in ``constraint_values``,
-   every value is NaN, and the constraint's name carries ``without_samples=pass``.
+A limit can only be judged from supplied values. Evaluating raises ``ValueError``,
+naming what is missing, if a limit is set and
 
-   .. code-block:: python
+* nothing in the band provides the value it needs: ``sky_mag_arcsec2`` for the
+  magnitude limit, ``sky_brightness`` and (with a sample reference)
+  ``zodi_brightness`` for the ratio limit; or
+* the zodiacal reference is zero, which leaves no ratio to compare.
 
-      limits = SkyBackgroundConstraint(
-          band="V", min_sky_mag_arcsec2=21.0, without_samples="pass"
-      )
-      constraints = limits | SunConstraint(min_angle=45.0)
+A violation therefore always means the sky brightness was supplied and was too
+bright. A value that no limit needs does not have to be supplied.
 
-      constraints.in_constraint_batch(ephem, ras, decs)   # the Sun term alone
-      constraints.with_sky_brightness(samples)            # judged against the samples
+To let a constraint be evaluated before any sky brightness exists, set
+``without_samples="pass"``. With no sky brightness at all supplied, the
+constraint then passes for every target and time, and in a combination the other
+terms decide:
 
-   There is no ``Constraint.sky_background`` factory; build the native constraint
-   with ``Constraint.from_json`` and attach samples with
-   ``Constraint.with_sky_brightness``.
+.. code-block:: python
 
-   **Example:**
+   limits = SkyBackgroundConstraint(
+       band="V", min_sky_mag_arcsec2=21.0, without_samples="pass"
+   )
+   constraints = limits | SunConstraint(min_angle=45.0)
 
-   .. code-block:: python
+   constraints.in_constraint_batch(ephem, ras, decs)   # the Sun term alone
+   constraints.with_sky_brightness(now)                # judged against now
 
-      from datetime import datetime, timezone
-      from rust_ephem import SkyBackgroundConstraint, SkyBrightnessSample
+The option is stored with the limits. A skipped evaluation says so:
+``sky_background_bypassed`` is 1 in ``constraint_values`` and the constraint's
+name carries ``without_samples=pass``.
 
-      utc = timezone.utc
-      start, end = datetime(2024, 3, 20, 3, tzinfo=utc), datetime(2024, 3, 20, 7, tzinfo=utc)
+**Reported values**
 
-      # Sky no brighter than 21 mag/arcsec² in V
-      dark = SkyBackgroundConstraint(band="V", min_sky_mag_arcsec2=21.0)
-      dark_tonight = dark.with_sky_brightness([
-          SkyBrightnessSample(
-              valid_from=start, valid_until=end, band="V",
-              sky_mag_arcsec2=21.6, source="measured",
-          ),
-      ])
+``constraint_values`` on a result reports the values that were used:
+``sky_mag_arcsec2``, ``sky_brightness``, ``zodi_brightness`` and
+``sky_zodi_ratio``, NaN for a value that no limit needs and nothing supplies.
+``sky_background_bypassed`` is 1 where the limits were skipped for want of any
+sky brightness, else 0.
 
-      # Sky at most twice the zodiacal light in the same band, with the
-      # reference supplied per field
-      low_background = SkyBackgroundConstraint(
-          band="F184",
-          max_zodi_ratio=2.0,
-          zodi_reference="sample",
-          brightness_unit="MJy/sr",
-      )
-      field = low_background.with_sky_brightness([
-          SkyBrightnessSample(
-              valid_from=start, valid_until=end, band="F184",
-              sky_brightness=0.18, zodi_brightness=0.12,
-              ra_deg=150.1, dec_deg=2.2, radius_deg=1.0, source="model",
-          ),
-      ])
+A sky that differs between fields or changes over time
+""""""""""""""""""""""""""""""""""""""""""""""""""""""
 
-      result = field.evaluate(ephem, 150.1, 2.2)
-      result.constraint_values["sky_zodi_ratio"]   # 1.5
+Everything above evaluates against one sky. To describe a sky that differs from
+field to field, or changes through a night, or to mix assumed and measured
+values, give each ``SkyBrightness`` a direction, a period of validity, or both,
+and pass a list.
 
-      # A target outside the sample's radius, or a time outside its validity,
-      # has no sky brightness to judge the limit against
-      field.evaluate(ephem, 10.0, 60.0)             # raises ValueError
+**Direction.** ``ra_deg``, ``dec_deg`` and ``radius_deg`` are given together. The
+value then applies only to targets within ``radius_deg`` of that direction, so
+the zodiacal reference can follow the field. Without them it applies to every
+target. The constraint depends on the target only when some value carries a
+direction.
 
-      # JSON form: the limits only, with or without samples attached
-      # {"type": "sky_background", "band": "F184", "min_sky_mag_arcsec2": null,
-      #  "max_zodi_ratio": 2.0, "zodi_reference": "sample",
-      #  "zodi_reference_brightness": null, "brightness_unit": "MJy/sr",
-      #  "without_samples": "raise"}
-      json_str = field.model_dump_json()
+**Validity.** ``valid_from`` and ``valid_until`` are timezone-aware datetimes. A
+value is valid over the half-open interval ``valid_from <= t < valid_until``, so
+consecutive values can share an endpoint. Either may be given alone.
+
+.. code-block:: python
+
+   from datetime import datetime, timezone
+
+   utc = timezone.utc
+   start, end = datetime(2024, 3, 20, 3, tzinfo=utc), datetime(2024, 3, 20, 8, tzinfo=utc)
+
+   field = low_background.with_sky_brightness([
+       SkyBrightness(
+           band="F184", sky_brightness=0.18, zodi_brightness=0.12,
+           ra_deg=150.1, dec_deg=2.2, radius_deg=1.0,
+           valid_from=start, valid_until=end, source="model",
+       ),
+   ])
+   field.evaluate(ephem, 150.1, 2.2).constraint_values["sky_zodi_ratio"]   # 1.5
+
+**Which value is used.** A value is used only if its ``band`` equals the
+constraint's exactly, it is valid at the evaluated time, and it covers the
+target. Among those that qualify and provide a quantity, the one whose
+``valid_from`` is latest wins, and a tie goes to the later one in the list. Each
+quantity is resolved independently.
+
+**Baselines.** A value with no ``valid_from`` yields to any that has one. An
+undated value with no direction is therefore a baseline: it never expires, it
+covers every target, and dated measurements override it while they are valid and
+cover the target.
+
+.. code-block:: python
+
+   baseline = SkyBrightness(band="V", sky_mag_arcsec2=21.5, source="model")
+   tonight = constraints.with_sky_brightness([baseline, *measurements])
+
+**Targets and times that nothing covers.** Once directions or validity periods
+are in use, a target or a time can fall outside all of them. Evaluating one
+raises, as for any limit with no value; the error gives how many of the
+evaluated times (or target and time pairs) are uncovered and the first and last
+of those times. One uncovered target makes a whole batch raise. Validity is
+half-open, so an ephemeris ending exactly at the last ``valid_until`` is
+uncovered at its final step. To evaluate part of a period, pass ``times`` or
+``indices`` that the values cover. A baseline avoids the question.
+
+.. code-block:: python
+
+   field.evaluate(ephem, 10.0, 60.0)   # outside the field's radius: raises ValueError
+
+``without_samples="pass"`` does not excuse this. It applies only when no sky
+brightness at all was supplied.
+
+**Native constraint.** There is no ``Constraint.sky_background`` factory. Build
+the native constraint with ``Constraint.from_json`` and attach sky brightness
+with ``Constraint.with_sky_brightness(samples_json)``, which takes a JSON array.
+``to_json`` and ``to_dict`` leave it out, and JSON that carries ``samples`` on a
+``sky_background`` constraint is rejected.
+
+**JSON form**, the limits only, with or without sky brightness attached:
+
+.. code-block:: python
+
+   # {"type": "sky_background", "band": "F184", "min_sky_mag_arcsec2": null,
+   #  "max_zodi_ratio": 2.0, "zodi_reference": "sample",
+   #  "zodi_reference_brightness": null, "brightness_unit": "MJy/sr",
+   #  "without_samples": "raise"}
+   json_str = low_background.model_dump_json()
 
 OrbitRamConstraint
 ^^^^^^^^^^^^^^^^^^

@@ -48,7 +48,7 @@ pub enum WithoutSamples {
 /// `ra_deg`, `dec_deg` and `radius_deg` are given, it applies only to targets
 /// within `radius_deg` of that direction; otherwise it applies to any target.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SkyBrightnessSample {
+pub struct SkyBrightness {
     /// Start of validity (inclusive).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub valid_from: Option<DateTime<Utc>>,
@@ -110,7 +110,7 @@ pub struct SkyBackgroundConfig {
     pub without_samples: WithoutSamples,
     /// Measured or modelled sky brightness to evaluate the limits against.
     #[serde(default)]
-    pub samples: Vec<SkyBrightnessSample>,
+    pub samples: Vec<SkyBrightness>,
 }
 
 impl SkyBackgroundConfig {
@@ -311,7 +311,7 @@ impl SkyBackgroundEvaluator {
         time: &DateTime<Utc>,
         ra: f64,
         dec: f64,
-        quantity: impl Fn(&SkyBrightnessSample) -> Option<f64>,
+        quantity: impl Fn(&SkyBrightness) -> Option<f64>,
     ) -> Option<f64> {
         // A sample with no `valid_from` began before any that has one, so a
         // dated sample always overrides it: `None < Some(_)`.
@@ -720,8 +720,8 @@ mod tests {
         Utc.with_ymd_and_hms(2024, 3, 20, hour, 0, 0).unwrap()
     }
 
-    fn sample(band: &str) -> SkyBrightnessSample {
-        SkyBrightnessSample {
+    fn sample(band: &str) -> SkyBrightness {
+        SkyBrightness {
             valid_from: Some(at(3)),
             valid_until: Some(at(5)),
             band: band.to_string(),
@@ -773,7 +773,7 @@ mod tests {
     fn fainter_skies_have_larger_magnitudes() {
         for (magnitude, expected) in [(22.0, 0), (21.0, 0), (20.0, TOO_BRIGHT)] {
             let mut config = mag_limit(21.0);
-            config.samples.push(SkyBrightnessSample {
+            config.samples.push(SkyBrightness {
                 sky_mag_arcsec2: Some(magnitude),
                 ..sample("V")
             });
@@ -789,7 +789,7 @@ mod tests {
     fn ratio_limit_is_inclusive() {
         for (brightness, expected) in [(0.15, 0), (0.2, 0), (0.25, RATIO_EXCEEDED)] {
             let mut config = ratio_limit(2.0);
-            config.samples.push(SkyBrightnessSample {
+            config.samples.push(SkyBrightness {
                 sky_brightness: Some(brightness),
                 zodi_brightness: Some(0.1),
                 ..sample("V")
@@ -805,7 +805,7 @@ mod tests {
         let mut config = ratio_limit(2.0);
         config.zodi_reference = ZodiReference::Constant;
         config.zodi_reference_brightness = Some(0.1);
-        config.samples.push(SkyBrightnessSample {
+        config.samples.push(SkyBrightness {
             sky_brightness: Some(0.25),
             // Ignored: the reference is the constant.
             zodi_brightness: Some(10.0),
@@ -819,7 +819,7 @@ mod tests {
     #[test]
     fn zero_reference_cannot_be_evaluated() {
         let mut config = ratio_limit(2.0);
-        config.samples.push(SkyBrightnessSample {
+        config.samples.push(SkyBrightness {
             sky_brightness: Some(0.2),
             zodi_brightness: Some(0.0),
             ..sample("V")
@@ -831,7 +831,7 @@ mod tests {
         let mut constant = ratio_limit(2.0);
         constant.zodi_reference = ZodiReference::Constant;
         constant.zodi_reference_brightness = Some(0.0);
-        constant.samples.push(SkyBrightnessSample {
+        constant.samples.push(SkyBrightness {
             sky_brightness: Some(0.2),
             ..sample("V")
         });
@@ -852,7 +852,7 @@ mod tests {
 
         // A measurement in another band does not count.
         let mut other_band = mag_limit(21.0);
-        other_band.samples.push(SkyBrightnessSample {
+        other_band.samples.push(SkyBrightness {
             sky_mag_arcsec2: Some(22.0),
             ..sample("R")
         });
@@ -860,7 +860,7 @@ mod tests {
 
         // Outside the validity period: the end is exclusive.
         let mut expired = mag_limit(21.0);
-        expired.samples.push(SkyBrightnessSample {
+        expired.samples.push(SkyBrightness {
             sky_mag_arcsec2: Some(22.0),
             ..sample("V")
         });
@@ -870,7 +870,7 @@ mod tests {
 
         // A sky value without a reference.
         let mut no_reference = ratio_limit(2.0);
-        no_reference.samples.push(SkyBrightnessSample {
+        no_reference.samples.push(SkyBrightness {
             sky_brightness: Some(0.2),
             ..sample("V")
         });
@@ -883,7 +883,7 @@ mod tests {
     #[test]
     fn directional_samples_apply_within_their_radius() {
         let mut config = mag_limit(21.0);
-        config.samples.push(SkyBrightnessSample {
+        config.samples.push(SkyBrightness {
             sky_mag_arcsec2: Some(22.0),
             ra_deg: Some(10.0),
             dec_deg: Some(20.0),
@@ -939,7 +939,7 @@ mod tests {
     fn evaluating_a_time_no_sample_covers_is_an_error() {
         let mut config = mag_limit(21.0);
         // Valid from 3:00 (inclusive) to 5:00 (exclusive); too bright.
-        config.samples.push(SkyBrightnessSample {
+        config.samples.push(SkyBrightness {
             sky_mag_arcsec2: Some(20.0),
             ..sample("V")
         });
@@ -959,7 +959,7 @@ mod tests {
     #[test]
     fn evaluating_a_target_no_sample_covers_is_an_error() {
         let mut config = mag_limit(21.0);
-        config.samples.push(SkyBrightnessSample {
+        config.samples.push(SkyBrightness {
             sky_mag_arcsec2: Some(22.0),
             ra_deg: Some(10.0),
             dec_deg: Some(20.0),
@@ -980,7 +980,7 @@ mod tests {
     #[test]
     fn a_zero_reference_is_an_error() {
         let mut config = ratio_limit(2.0);
-        config.samples.push(SkyBrightnessSample {
+        config.samples.push(SkyBrightness {
             sky_brightness: Some(0.2),
             zodi_brightness: Some(0.0),
             ..sample("V")
@@ -996,7 +996,7 @@ mod tests {
     #[test]
     fn a_quantity_no_limit_needs_takes_no_sample() {
         let mut config = mag_limit(21.0);
-        config.samples.push(SkyBrightnessSample {
+        config.samples.push(SkyBrightness {
             sky_mag_arcsec2: Some(22.0),
             ..sample("V")
         });
@@ -1030,7 +1030,7 @@ mod tests {
         let mut config = mag_limit(21.0);
         config.without_samples = WithoutSamples::Pass;
         // Valid from 3:00 (inclusive) to 5:00 (exclusive).
-        config.samples.push(SkyBrightnessSample {
+        config.samples.push(SkyBrightness {
             sky_mag_arcsec2: Some(22.0),
             ..sample("V")
         });
@@ -1052,14 +1052,14 @@ mod tests {
         let mut config = mag_limit(21.0);
         // A measurement for 3:00 to 5:00 near one field, then a baseline with
         // no validity period and no direction, listed after it.
-        config.samples.push(SkyBrightnessSample {
+        config.samples.push(SkyBrightness {
             sky_mag_arcsec2: Some(19.5),
             ra_deg: Some(10.0),
             dec_deg: Some(20.0),
             radius_deg: Some(5.0),
             ..sample("V")
         });
-        config.samples.push(SkyBrightnessSample {
+        config.samples.push(SkyBrightness {
             valid_from: None,
             valid_until: None,
             sky_mag_arcsec2: Some(21.5),
@@ -1081,7 +1081,7 @@ mod tests {
     #[test]
     fn a_sample_can_be_open_at_one_end() {
         let mut config = mag_limit(21.0);
-        config.samples.push(SkyBrightnessSample {
+        config.samples.push(SkyBrightness {
             valid_until: None,
             sky_mag_arcsec2: Some(22.0),
             ..sample("V")
@@ -1118,7 +1118,7 @@ mod tests {
         assert!(bad_ratio.validate().is_err());
 
         let mut partial_direction = mag_limit(21.0);
-        partial_direction.samples.push(SkyBrightnessSample {
+        partial_direction.samples.push(SkyBrightness {
             sky_mag_arcsec2: Some(22.0),
             ra_deg: Some(10.0),
             ..sample("V")
@@ -1126,7 +1126,7 @@ mod tests {
         assert!(partial_direction.validate().is_err());
 
         let mut negative = ratio_limit(2.0);
-        negative.samples.push(SkyBrightnessSample {
+        negative.samples.push(SkyBrightness {
             sky_brightness: Some(-0.1),
             ..sample("V")
         });

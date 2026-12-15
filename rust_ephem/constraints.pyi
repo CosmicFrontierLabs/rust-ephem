@@ -82,7 +82,9 @@ class MovingVisibilityResult(BaseModel):
 class RustConstraintMixin(BaseModel):
     """Base class for Rust constraint configurations"""
 
-    def with_sky_brightness(self, samples: Sequence[SkyBrightnessSample]) -> Self: ...
+    def with_sky_brightness(
+        self, sky: SkyBrightness | Sequence[SkyBrightness]
+    ) -> Self: ...
     def route_around(
         self,
         ephemeris: Ephemeris,
@@ -394,7 +396,7 @@ class SolarRollConstraint(RustConstraintMixin):
     panel_normal: tuple[float, float, float] = (0.0, 1.0, 0.0)
     roll_deg: float | None = None
 
-class SkyBrightnessSample(BaseModel):
+class SkyBrightness(BaseModel):
     valid_from: datetime | None = None
     valid_until: datetime | None = None
     band: str
@@ -416,7 +418,7 @@ class SkyBackgroundConstraint(RustConstraintMixin):
     brightness_unit: str | None = None
     without_samples: Literal["raise", "pass"] = "raise"
     @property
-    def samples(self) -> tuple[SkyBrightnessSample, ...]: ...
+    def samples(self) -> tuple[SkyBrightness, ...]: ...
 
 class OrbitRamConstraint(RustConstraintMixin):
     type: Literal["orbit_ram"] = "orbit_ram"
