@@ -1372,7 +1372,7 @@ reference, or both.
    Among the samples that qualify and provide a quantity, the one whose validity
    began most recently wins, and a tie goes to the later one in the list. Each
    quantity is resolved independently. ``constraint.with_samples(samples)``
-   returns the same limits with the samples replaced. The constraint depends on
+   returns a copy with the samples replaced and every other field kept. The constraint depends on
    the target only when some sample carries a direction.
 
    **When the comparison cannot be evaluated.** A limit can only be established

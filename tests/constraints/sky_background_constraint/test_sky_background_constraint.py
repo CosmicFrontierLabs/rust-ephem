@@ -5,6 +5,7 @@ and relative to zodiacal light.
 
 import json
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import numpy.typing as npt
@@ -130,6 +131,66 @@ class TestModel:
     def test_sample_needs_positive_validity(self) -> None:
         with pytest.raises(ValidationError, match="valid_until"):
             _sample(2.0, 1.0, sky_mag_arcsec2=21.5)
+
+    def test_sample_validity_is_compared_as_instants_across_a_clock_change(
+        self,
+    ) -> None:
+        """01:45 EDT comes before 01:15 EST on the night the clocks go back."""
+        zone = ZoneInfo("America/New_York")
+        before = datetime(2026, 11, 1, 1, 45, tzinfo=zone, fold=0)
+        after = datetime(2026, 11, 1, 1, 15, tzinfo=zone, fold=1)
+        assert before.astimezone(timezone.utc) == datetime(
+            2026, 11, 1, 5, 45, tzinfo=timezone.utc
+        )
+        assert after.astimezone(timezone.utc) == datetime(
+            2026, 11, 1, 6, 15, tzinfo=timezone.utc
+        )
+
+        sample = SkyBrightnessSample(
+            valid_from=before, valid_until=after, band="V", sky_mag_arcsec2=21.5
+        )
+        with pytest.raises(ValidationError, match="valid_until"):
+            SkyBrightnessSample(
+                valid_from=after, valid_until=before, band="V", sky_mag_arcsec2=21.5
+            )
+
+        # The native validator agrees in both orders.
+        payload = json.loads(_mag_limit(sample).model_dump_json())
+        Constraint.from_json(json.dumps(payload))
+        stored = payload["samples"][0]
+        stored["valid_from"], stored["valid_until"] = (
+            stored["valid_until"],
+            stored["valid_from"],
+        )
+        with pytest.raises(ValueError, match="valid_until"):
+            Constraint.from_json(json.dumps(payload))
+
+    def test_sample_across_a_clock_change_covers_its_utc_period(
+        self, ensure_planetary_data: None
+    ) -> None:
+        zone = ZoneInfo("America/New_York")
+        sample = SkyBrightnessSample(
+            valid_from=datetime(2026, 11, 1, 1, 45, tzinfo=zone, fold=0),
+            valid_until=datetime(2026, 11, 1, 1, 15, tzinfo=zone, fold=1),
+            band="V",
+            sky_mag_arcsec2=21.5,
+        )
+        ephemeris = rust_ephem.GroundEphemeris(
+            latitude=34.0,
+            longitude=-118.0,
+            height=100.0,
+            begin=datetime(2026, 11, 1, 5, 30, tzinfo=timezone.utc),
+            end=datetime(2026, 11, 1, 6, 30, tzinfo=timezone.utc),
+            step_size=900,
+        )
+        # Samples at 05:30, 05:45, 06:00, 06:15 and 06:30 UTC; the period is
+        # 05:45 (inclusive) to 06:15 (exclusive).
+        np.testing.assert_array_equal(
+            np.asarray(
+                _evaluate(_mag_limit(sample), ephemeris).constraint_array, dtype=bool
+            ),
+            [True, False, False, True, True],
+        )
 
     def test_sample_needs_timezone(self) -> None:
         with pytest.raises(ValidationError):
@@ -507,6 +568,62 @@ class TestEvaluationPaths:
         assert _evaluate(dark, night).all_satisfied
         assert not _evaluate(bright, night).all_satisfied
 
+    def test_with_samples_keeps_every_other_field(self) -> None:
+        """Fields are carried over by the model, not from a fixed list."""
+
+        class Annotated(SkyBackgroundConstraint):
+            note: str = ""
+
+        limits = Annotated(
+            band="V",
+            min_sky_mag_arcsec2=21.0,
+            max_zodi_ratio=2.0,
+            zodi_reference="constant",
+            zodi_reference_brightness=0.5,
+            brightness_unit=UNIT,
+            note="programme A",
+        )
+        samples = [_sample(sky_mag_arcsec2=21.5, sky_brightness=0.75)]
+        refreshed = limits.with_samples(samples)
+        assert isinstance(refreshed, Annotated)
+        assert refreshed.note == "programme A"
+        assert refreshed.model_dump(exclude={"samples"}) == limits.model_dump(
+            exclude={"samples"}
+        )
+        assert refreshed.samples == samples
+
+    def test_with_samples_after_evaluation_uses_fresh_native_state(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        bright = _mag_limit(_sample(sky_mag_arcsec2=19.5))
+        assert not _evaluate(bright, night).all_satisfied
+        assert bright.in_constraint_batch(night, [10.0], [20.0]).all()
+
+        dark = bright.with_samples([_sample(sky_mag_arcsec2=21.8)])
+        assert _evaluate(dark, night).all_satisfied
+        assert not dark.in_constraint_batch(night, [10.0], [20.0]).any()
+        # The original is unchanged.
+        assert not _evaluate(bright, night).all_satisfied
+
+    def test_with_samples_keeps_a_preferred_status(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        """A preferred limit stays preferred when its samples are refreshed."""
+        as_preferred = getattr(SkyBackgroundConstraint, "as_preferred", None)
+        if as_preferred is None:
+            pytest.skip("constraints carry no status in this build")
+        bright = _mag_limit(_sample(sky_mag_arcsec2=19.5))
+        assert not _evaluate(bright, night).all_satisfied
+        preferred = as_preferred(bright)
+        assert not _evaluate(preferred, night).all_satisfied
+
+        dark = preferred.with_samples([_sample(sky_mag_arcsec2=21.8)])
+        assert dark.model_dump()["status"] == "preferred"
+        assert json.loads(dark.model_dump_json())["status"] == "preferred"
+        assert _evaluate(dark, night).all_satisfied
+        assert not dark.in_constraint_batch(night, [10.0], [20.0]).any()
+        assert not _evaluate(preferred, night).all_satisfied
+
     def test_most_recent_valid_sample_wins(
         self, night: rust_ephem.GroundEphemeris
     ) -> None:
@@ -527,6 +644,63 @@ class TestEvaluationPaths:
         batch = constraint.in_constraint_batch(night, [10.0, 123.0], [20.0, -45.0])
         np.testing.assert_array_equal(batch[0], single)
         np.testing.assert_array_equal(batch[1], single)
+
+    def test_batch_repeats_one_row_for_many_targets(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        """Without directional samples every target gets the same row."""
+        constraint = self._constraint()
+        single = np.asarray(_evaluate(constraint, night).constraint_array, dtype=bool)
+        assert single.any() and not single.all()
+        ras = [float(ra) for ra in np.linspace(0.0, 359.0, 500)]
+        decs = [float(dec) for dec in np.linspace(-89.0, 89.0, 500)]
+        batch = constraint.in_constraint_batch(night, ras, decs)
+        assert batch.shape == (500, single.size)
+        np.testing.assert_array_equal(batch, np.tile(single, (500, 1)))
+        assert constraint.in_constraint_batch(night, [], []).shape == (0, single.size)
+
+    def test_batch_matches_single_with_directional_samples(
+        self, night: rust_ephem.GroundEphemeris
+    ) -> None:
+        """Each target's row follows the samples that cover its direction."""
+        constraint = _mag_limit(
+            _sample(0.0, 5.0, sky_mag_arcsec2=21.8),
+            _sample(
+                1.0,
+                2.0,
+                sky_mag_arcsec2=19.5,
+                ra_deg=10.0,
+                dec_deg=20.0,
+                radius_deg=5.0,
+            ),
+            _sample(
+                2.0,
+                3.0,
+                sky_mag_arcsec2=19.0,
+                ra_deg=200.0,
+                dec_deg=-30.0,
+                radius_deg=5.0,
+            ),
+        )
+        ras = [10.0, 12.0, 200.0, 90.0]
+        decs = [20.0, 21.0, -30.0, 0.0]
+        batch = constraint.in_constraint_batch(night, ras, decs)
+        rows = [
+            np.asarray(
+                _evaluate(constraint, night, ra, dec).constraint_array, dtype=bool
+            )
+            for ra, dec in zip(ras, decs)
+        ]
+        np.testing.assert_array_equal(batch, np.array(rows))
+        # The rows differ: two targets in the first patch, one in the second,
+        # one in neither.
+        np.testing.assert_array_equal(batch[0], batch[1])
+        assert batch[0].any() and batch[2].any() and not batch[3].any()
+        assert not np.array_equal(batch[0], batch[2])
+        native = Constraint.from_json(constraint.model_dump_json())
+        np.testing.assert_array_equal(
+            native.in_constraint_batch(night, ras, decs), batch
+        )
 
     def test_native_matches_model(self, night: rust_ephem.GroundEphemeris) -> None:
         constraint = self._constraint()

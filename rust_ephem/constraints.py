@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, SupportsFloat, cast
@@ -2351,7 +2351,13 @@ class SkyBrightnessSample(BaseModel):
     def validate_sample(self) -> SkyBrightnessSample:
         if not self.band.strip():
             raise ValueError("band must not be empty")
-        if self.valid_until <= self.valid_from:
+        # Compared as instants. Two datetimes that share a tzinfo object are
+        # compared by Python on their wall-clock fields, ignoring ``fold``, so
+        # a period across the end of daylight saving time would otherwise look
+        # reversed (and a reversed one valid).
+        if self.valid_until.astimezone(timezone.utc) <= self.valid_from.astimezone(
+            timezone.utc
+        ):
             raise ValueError("valid_until must be later than valid_from")
         if (
             self.sky_mag_arcsec2 is None
@@ -2511,18 +2517,18 @@ class SkyBackgroundConstraint(RustConstraintMixin):
     ) -> SkyBackgroundConstraint:
         """Return a copy of these limits evaluated against ``samples``.
 
-        The band, limits, reference definition and unit are kept and the
-        samples are replaced.
+        Every other field is kept and the samples are replaced.
         """
-        return SkyBackgroundConstraint(
-            band=self.band,
-            min_sky_mag_arcsec2=self.min_sky_mag_arcsec2,
-            max_zodi_ratio=self.max_zodi_ratio,
-            zodi_reference=self.zodi_reference,
-            zodi_reference_brightness=self.zodi_reference_brightness,
-            brightness_unit=self.brightness_unit,
-            samples=list(samples),
-        )
+        # Built from every declared field rather than a fixed list, so a field
+        # added to the model or to a base class is carried over too. Validating
+        # afresh gives the copy native state of its own.
+        fields: dict[str, object] = {
+            name: getattr(self, name)
+            for name in type(self).model_fields
+            if name != "samples"
+        }
+        fields["samples"] = list(samples)
+        return type(self).model_validate(fields)
 
 
 class OrbitRamConstraint(RustConstraintMixin):

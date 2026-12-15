@@ -321,24 +321,11 @@ impl SkyBackgroundEvaluator {
         }
     }
 
-    /// The sky for every target at every time, as rows of targets.
-    fn grid(&self, times: &[DateTime<Utc>], ras: &[f64], decs: &[f64]) -> Vec<Vec<Sky>> {
-        if !self.has_directional_samples() {
-            // Every target sees the same samples: evaluate one row and repeat it.
-            let row: Vec<Sky> = times
-                .iter()
-                .map(|time| self.sky_at(time, 0.0, 0.0))
-                .collect();
-            return vec![row; ras.len()];
-        }
-        ras.iter()
-            .zip(decs)
-            .map(|(&ra, &dec)| {
-                times
-                    .iter()
-                    .map(|time| self.sky_at(time, ra, dec))
-                    .collect()
-            })
+    /// The sky for one target at every time.
+    fn row(&self, times: &[DateTime<Utc>], ra: f64, dec: f64) -> Vec<Sky> {
+        times
+            .iter()
+            .map(|time| self.sky_at(time, ra, dec))
             .collect()
     }
 
@@ -437,12 +424,6 @@ impl SkyBackgroundEvaluator {
             ("sky_background_unevaluable", flag(UNEVALUABLE)),
         ]
     }
-
-    fn mask(grid: &[Vec<Sky>], n_times: usize) -> Array2<bool> {
-        Array2::from_shape_fn((grid.len(), n_times), |(target, time)| {
-            grid[target][time].reasons != 0
-        })
-    }
 }
 
 impl ConstraintEvaluator for SkyBackgroundEvaluator {
@@ -458,10 +439,7 @@ impl ConstraintEvaluator for SkyBackgroundEvaluator {
         time_indices: Option<&[usize]>,
     ) -> PyResult<ConstraintResult> {
         let times = ephemeris.get_times_at_indices(time_indices)?;
-        let row: Vec<Sky> = times
-            .iter()
-            .map(|time| self.sky_at(time, target_ra, target_dec))
-            .collect();
+        let row = self.row(&times, target_ra, target_dec);
         let violations = self.violations(&times, &row);
         let all_satisfied = violations.is_empty();
         Ok(ConstraintResult::new(
@@ -480,8 +458,23 @@ impl ConstraintEvaluator for SkyBackgroundEvaluator {
         time_indices: Option<&[usize]>,
     ) -> PyResult<Array2<bool>> {
         let times = ephemeris.get_times_at_indices(time_indices)?;
-        let grid = self.grid(&times, target_ras, target_decs);
-        Ok(Self::mask(&grid, times.len()))
+        let shape = (target_ras.len(), times.len());
+        // Only the mask is wanted, so no sky record is kept: each cell is
+        // reduced to its boolean as it is computed.
+        if !self.has_directional_samples() {
+            // Every target sees the same samples: evaluate the times once
+            // and repeat the booleans for each target.
+            let violated: Vec<bool> = times
+                .iter()
+                .map(|time| self.sky_at(time, 0.0, 0.0).reasons != 0)
+                .collect();
+            return Ok(Array2::from_shape_fn(shape, |(_, time)| violated[time]));
+        }
+        Ok(Array2::from_shape_fn(shape, |(target, time)| {
+            self.sky_at(&times[time], target_ras[target], target_decs[target])
+                .reasons
+                != 0
+        }))
     }
 
     fn compute_named_values(
@@ -492,13 +485,28 @@ impl ConstraintEvaluator for SkyBackgroundEvaluator {
         time_indices: Option<&[usize]>,
     ) -> PyResult<HashMap<String, Array2<f64>>> {
         let times = ephemeris.get_times_at_indices(time_indices)?;
-        let grid = self.grid(&times, target_ras, target_decs);
+        let shape = (target_ras.len(), times.len());
+        if !self.has_directional_samples() {
+            // Every target sees the same samples: evaluate one row and
+            // repeat it.
+            return Ok(Self::named_rows(&self.row(&times, 0.0, 0.0))
+                .into_iter()
+                .map(|(name, cells)| {
+                    (
+                        name.to_string(),
+                        Array2::from_shape_fn(shape, |(_, time)| cells[time]),
+                    )
+                })
+                .collect());
+        }
+        // One target's sky records at a time, so only the output arrays grow
+        // with the number of targets.
         let mut values: HashMap<String, Array2<f64>> = HashMap::new();
-        for (target, row) in grid.iter().enumerate() {
-            for (name, cells) in Self::named_rows(row) {
+        for (target, (&ra, &dec)) in target_ras.iter().zip(target_decs).enumerate() {
+            for (name, cells) in Self::named_rows(&self.row(&times, ra, dec)) {
                 let array = values
                     .entry(name.to_string())
-                    .or_insert_with(|| Array2::from_elem((grid.len(), times.len()), f64::NAN));
+                    .or_insert_with(|| Array2::from_elem(shape, f64::NAN));
                 for (time, cell) in cells.into_iter().enumerate() {
                     array[[target, time]] = cell;
                 }
