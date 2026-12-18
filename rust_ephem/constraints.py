@@ -2156,17 +2156,36 @@ class BoresightOffsetConstraint(RustConstraintMixin):
 class DaytimeConstraint(RustConstraintMixin):
     """Daytime visibility constraint
 
-    Prevents observations during daytime hours,
-    with configurable twilight definitions.
+    Prevents observations during daytime hours. The boundary between day and
+    night is a solar altitude, given either as a twilight preset or as a
+    numeric threshold.
+
+    The constraint is violated while the Sun's altitude is strictly greater
+    than the threshold, so a Sun exactly at the threshold is allowed. The same
+    comparison applies at dawn and at dusk.
 
     Attributes:
         type: Always "daytime"
-        twilight: Twilight definition ("civil", "nautical", "astronomical", "none")
+        twilight: Twilight preset: "civil" (-6°), "nautical" (-12°),
+            "astronomical" (-18°) or "none" (-0.8333°, the Sun's upper limb on
+            the horizon). Ignored when ``max_sun_altitude`` is set.
+        max_sun_altitude: Largest solar altitude at which observing is allowed,
+            in degrees from -90 to 90. Positive is above the horizon and
+            negative below it. Optional; when given it takes precedence over
+            ``twilight``, whose value is then kept in the serialized form but
+            does not affect evaluation.
     """
 
     type: Literal["daytime"] = "daytime"
     twilight: Literal["civil", "nautical", "astronomical", "none"] = Field(
         default="civil", description="Twilight definition for daytime boundary"
+    )
+    max_sun_altitude: float | None = Field(
+        default=None,
+        ge=-90.0,
+        le=90.0,
+        description="Largest solar altitude in degrees at which observing is "
+        "allowed (negative is below the horizon); overrides twilight when set",
     )
 
 

@@ -366,6 +366,7 @@ class EclipseConstraint(RustConstraintMixin):
 class DaytimeConstraint(RustConstraintMixin):
     type: Literal["daytime"] = "daytime"
     twilight: Literal["civil", "nautical", "astronomical", "none"] = "civil"
+    max_sun_altitude: float | None = None
 
 class AirmassConstraint(RustConstraintMixin):
     type: Literal["airmass"] = "airmass"
