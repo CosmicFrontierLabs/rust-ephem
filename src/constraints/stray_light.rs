@@ -82,9 +82,18 @@
 //!
 //! A body yields no prediction, and the constraint counts as violated, when
 //! its nearest limb is inside the field, when that limb is inside the first
-//! cell of the table, or when the quadrature did not converge. A body showing
-//! no sunlit surface, or wholly hidden by the Earth, is valid and contributes
-//! nothing; neither needs the integral.
+//! cell of the table, or when the quadrature yields neither a prediction
+//! nor an upper bound. A body showing no sunlit surface, or wholly hidden
+//! by the Earth, is valid and contributes zero without an integral.
+//!
+//! When an upper bound is used, the status stays valid and
+//! `<body>_flux_is_upper_bound` is 1. The lit fraction and quadrature
+//! error describe the original integral over the visible disk.
+//! The bound is all of the body's light, with nothing in front of it, at
+//! the largest tabulated PST over the disk's off-axis angles. It does not
+//! rest on a quadrature: sample points that did not settle the integral over
+//! the visible part can as well miss a narrow peak of the table on the whole
+//! disk, and agree with each other on a level far too low.
 
 use super::core::{
     track_violations, ConstraintConfig, ConstraintEvaluator, ConstraintResult, EvaluationRoll,
@@ -534,6 +543,23 @@ impl PstTable {
             + u * ((1.0 - v) * at(i + 1, j) + v * at(i + 1, j + 1)))
         .exp()
     }
+
+    /// The largest PST the table gives anywhere from off-axis angle `low_deg`
+    /// to `high_deg`, at any azimuth. The lookup interpolates between the
+    /// rows that bracket an angle, so the largest entry of those rows bounds
+    /// it.
+    fn max_between(&self, low_deg: f64, high_deg: f64) -> f64 {
+        if low_deg > self.off_axis.last() {
+            return self.floor;
+        }
+        let clamp = |deg: f64| deg.clamp(self.off_axis.first(), self.off_axis.last());
+        let first = self.off_axis.bracket(clamp(low_deg)).0;
+        let last = self.off_axis.bracket(clamp(high_deg.max(low_deg))).0 + 1;
+        self.ln_pst[first * self.columns..(last + 1) * self.columns]
+            .iter()
+            .fold(f64::NEG_INFINITY, |max, &ln| max.max(ln))
+            .exp()
+    }
 }
 
 // ─── Zodiacal light ───────────────────────────────────────────────────────────
@@ -721,7 +747,8 @@ enum Occultation {
 /// are what `<body>_status` reports.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Status {
-    /// A converged prediction.
+    /// A converged prediction, or an upper bound where the quadrature did
+    /// not converge.
     Ok = 0,
     /// No sunlit surface is visible: no contribution. Valid.
     Dark = 1,
@@ -729,7 +756,7 @@ enum Status {
     InField = 2,
     /// The nearest limb is inside the first off-axis cell of the table.
     FirstCell = 3,
-    /// The quadrature did not converge.
+    /// The quadrature did not converge and the body has no upper bound.
     Unconverged = 4,
     /// The Earth hides the whole body: no contribution. Valid.
     Occulted = 5,
@@ -769,6 +796,8 @@ struct BodyReport {
     /// Relative change of the flux between the last two quadrature levels;
     /// `NaN` when no quadrature was needed.
     quadrature_error: f64,
+    /// Whether the reported flux and mean PST come from a conservative bound.
+    flux_is_upper_bound: bool,
 }
 
 /// A body whose report waits on its disk integral.
@@ -830,7 +859,7 @@ enum BodySetup {
 
 /// Names of the per-body values, in the order `BodyReport::values`
 /// yields them.
-const BODY_VALUES: [&str; 12] = [
+const BODY_VALUES: [&str; 13] = [
     "v_mag",
     "phase_deg",
     "distance_km",
@@ -843,6 +872,7 @@ const BODY_VALUES: [&str; 12] = [
     "lit_fraction",
     "quadrature_error",
     "status",
+    "flux_is_upper_bound",
 ];
 const BODY_NAMES: [&str; 3] = ["sun", "earth", "moon"];
 /// Values describing the pointing itself, ahead of the per-body ones.
@@ -854,7 +884,7 @@ const POINTING_VALUES: [&str; 4] = [
 ];
 
 impl BodyReport {
-    fn values(&self) -> [f64; 12] {
+    fn values(&self) -> [f64; BODY_VALUES.len()] {
         [
             self.v_mag,
             self.phase_deg,
@@ -868,6 +898,7 @@ impl BodyReport {
             self.lit_fraction,
             self.quadrature_error,
             self.status as u8 as f64,
+            f64::from(self.flux_is_upper_bound),
         ]
     }
 }
@@ -1510,6 +1541,7 @@ impl StrayLightEvaluator {
             pst_mean: f64::NAN,
             lit_fraction: f64::NAN,
             quadrature_error: f64::NAN,
+            flux_is_upper_bound: false,
         };
         // The observer is inside the body, or its position is not a number.
         if distance.is_nan() || distance <= radius {
@@ -1645,9 +1677,24 @@ impl StrayLightEvaluator {
             }
         } else if report.limb_deg < self.pst.first_cell_deg {
             Status::FirstCell
-        } else if !converged {
-            Status::Unconverged
         } else {
+            if !converged {
+                // The levels did not agree, as where the disk lies across
+                // the table's last row, or the Earth's limb across a thin
+                // crescent. All of the body's light at the largest PST the
+                // table holds over the disk is an upper bound, and the
+                // body's level. A part of the body behind the Earth only
+                // lowers what arrives, so the bound holds for a partly
+                // hidden body too. A second quadrature, over the whole
+                // disk, would not do in its place: levels that agree can
+                // all have missed a peak between their sample points.
+                report.pst_mean = self.pst.max_between(
+                    report.limb_deg,
+                    report.separation_deg + report.angular_radius_deg,
+                );
+                report.flux = 10f64.powf(-0.4 * report.v_mag) * report.pst_mean;
+                report.flux_is_upper_bound = true;
+            }
             Status::Ok
         };
         report
@@ -1829,11 +1876,11 @@ impl StrayLightEvaluator {
         if !change.is_finite() {
             return Verdict::Doubt;
         }
-        // Plainly not converged: refine, or at the last level report the
-        // quadrature as unconverged, which is a violation.
+        // Plainly not converged: refine, or at the last level leave it to
+        // the integral here, which bounds a body that does not converge.
         if change > QUADRATURE_RTOL + DEVICE_CHANGE_MARGIN {
             return if level == MAX_REFINEMENTS {
-                Verdict::Decided(true)
+                Verdict::Doubt
             } else {
                 Verdict::Deeper
             };
@@ -2835,6 +2882,92 @@ mod tests {
         let gone =
             evaluator.body_report(&frame, Body::Sun, sun_behind, sun_behind, earth, true, None);
         assert!(gone.status == Status::Occulted && gone.flux == 0.0);
+    }
+
+    #[test]
+    fn lunar_ingress_bounds_flux_and_preserves_visible_disk_diagnostics() {
+        let evaluator = evaluator(&config());
+        let earth = [7000.0, 0.0, 0.0];
+        let limb = (EARTH_MEAN_RADIUS_KM / norm(earth)).asin();
+        let radius = (MOON_RADIUS_KM / MOON_MEAN_DISTANCE_KM).asin();
+        // At a 60-degree phase angle, only a sliver of sunlit surface is visible.
+        let angle = limb - 0.49 * radius;
+        let moon = scaled([angle.cos(), angle.sin(), 0.0], MOON_MEAN_DISTANCE_KM);
+        let sun_angle = angle + std::f64::consts::PI + 60.0_f64.to_radians();
+        let sun = add_scaled(moon, [sun_angle.cos(), sun_angle.sin(), 0.0], AU_TO_KM);
+        let (frame, _) = evaluator.frame([0.0, 0.0, 1.0], sun, None);
+        let report =
+            |earth| evaluator.body_report(&frame, Body::Moon, moon, sun, earth, true, None);
+        let partial = report(earth);
+        let whole = report(scaled(earth, -1.0));
+
+        assert!(partial.status == Status::Ok && whole.status == Status::Ok);
+        assert!(partial.flux_is_upper_bound && !whole.flux_is_upper_bound);
+        // The bound is the whole Moon's light at the largest PST the table
+        // holds over its disk, which is no less than the whole disk's mean.
+        let largest = evaluator.pst.max_between(
+            partial.limb_deg,
+            partial.separation_deg + partial.angular_radius_deg,
+        );
+        assert_eq!(partial.pst_mean, largest);
+        assert_eq!(partial.flux, 10f64.powf(-0.4 * partial.v_mag) * largest);
+        assert_eq!(partial.v_mag, whole.v_mag);
+        assert!(partial.pst_mean >= whole.pst_mean && partial.flux >= whole.flux);
+        assert!((0.001..0.002).contains(&partial.lit_fraction));
+        assert!(whole.lit_fraction > 0.7);
+        assert!(partial.quadrature_error > QUADRATURE_RTOL);
+        assert!(whole.quadrature_error <= QUADRATURE_RTOL);
+    }
+
+    #[test]
+    fn a_peak_between_the_sample_points_stays_under_the_bound() {
+        // A table with one narrow ridge, at 89.8 degrees off axis, ten
+        // orders of magnitude above everything else.
+        let off_axis_deg = vec![0.0, 1.0, 89.785, 89.8, 89.815, 100.0];
+        let azimuth_deg: Vec<f64> = (0..13).map(|j| 15.0 * j as f64).collect();
+        let log10_pst = [-14.0, -14.0, -14.0, -4.0, -14.0, -14.0]
+            .iter()
+            .map(|&log10| vec![Some(log10); azimuth_deg.len()])
+            .collect();
+        let config = StrayLightConfig {
+            pst: PstTableConfig {
+                off_axis_deg,
+                azimuth_deg,
+                log10_pst,
+                azimuth_symmetric: true,
+            },
+            ..config()
+        };
+        let evaluator = evaluator(&config);
+        // The Sun's centre on the Earth's limb, 90 degrees from the
+        // boresight: the Earth hides half of it, and the ridge crosses the
+        // half in view.
+        let earth = [7000.0, 0.0, 0.0];
+        let limb = (EARTH_MEAN_RADIUS_KM / norm(earth)).asin();
+        let sun = scaled([limb.cos(), limb.sin(), 0.0], AU_TO_KM);
+        assert!(StrayLightEvaluator::hidden(Body::Sun, sun, earth) == Hidden::Partly);
+        let (frame, _) = evaluator.frame([0.0, 0.0, 1.0], sun, None);
+        let report = evaluator.body_report(&frame, Body::Sun, sun, sun, earth, true, None);
+
+        // The integral over the visible part does not settle.
+        assert!(report.quadrature_error > QUADRATURE_RTOL);
+        assert!(report.status == Status::Ok && report.flux_is_upper_bound);
+        // A 1024 x 2048 quadrature of the visible part gives a mean PST of
+        // 1.03e-7. The quadrature of the whole disk settles on 1e-14, its
+        // sample points all off the ridge, which is no bound at all.
+        assert!(report.pst_mean > 1.03e-7);
+        assert!((report.pst_mean / 1e-4 - 1.0).abs() < 1e-9);
+        assert_eq!(
+            report.flux,
+            10f64.powf(-0.4 * report.v_mag) * report.pst_mean
+        );
+
+        // The whole disk, with the Earth out of the way, is the case that
+        // misled: its levels agree, on a value the visible part exceeds.
+        let whole =
+            evaluator.body_report(&frame, Body::Sun, sun, sun, scaled(earth, -1.0), true, None);
+        assert!(whole.status == Status::Ok && !whole.flux_is_upper_bound);
+        assert!(whole.pst_mean < 1.03e-7 && report.pst_mean > whole.pst_mean);
     }
 
     #[test]

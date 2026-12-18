@@ -9,6 +9,8 @@ use pyo3::prelude::*;
 
 type Vec3 = [f64; 3];
 const NO_ROTATION: f64 = 1e-6;
+/// Detour lengths closer than this, in degrees, are the same length.
+const EQUAL_LENGTH_DEG: f64 = 1e-9;
 
 pub(super) fn sample_index(
     ephemeris: &dyn EphemerisBase,
@@ -204,7 +206,10 @@ where
         let length = angle(arc.a, w).to_degrees() + angle(w, arc.b).to_degrees();
         (w, length)
     });
-    if candidates[1].1 < candidates[0].1 {
+    // The pair either side of the arc's plane is the same length: only a
+    // candidate shorter by more than rounding goes first, so that the choice
+    // between equals does not turn on the last bits of the endpoints.
+    if candidates[1].1 < candidates[0].1 - EQUAL_LENGTH_DEG {
         candidates.swap(0, 1);
     }
     for (w, length) in candidates {
