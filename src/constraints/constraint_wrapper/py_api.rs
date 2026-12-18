@@ -11,6 +11,7 @@ use crate::constraints::daytime::{DaytimeConfig, TwilightType};
 use crate::constraints::earth_limb::EarthLimbConfig;
 use crate::constraints::eclipse::EclipseConfig;
 use crate::constraints::lst::LstConfig;
+use crate::constraints::moon_altitude::MoonAltitudeConfig;
 use crate::constraints::moon_phase::MoonPhaseConfig;
 use crate::constraints::moon_proximity::MoonProximityConfig;
 use crate::constraints::orbit_pole::OrbitPoleConfig;
@@ -451,6 +452,40 @@ impl PyConstraint {
         })
         .to_string();
 
+        Ok(PyConstraint {
+            evaluator: config.to_evaluator(),
+            config_json,
+        })
+    }
+
+    /// Create a Moon altitude constraint
+    ///
+    /// The constraint is violated while the Moon's center is below
+    /// `min_altitude` or above `max_altitude`, as seen by the observer. It
+    /// does not depend on the target.
+    ///
+    /// Args:
+    ///     min_altitude (float, optional): Minimum allowed Moon altitude in degrees (-90 to 90)
+    ///     max_altitude (float, optional): Maximum allowed Moon altitude in degrees (-90 to 90)
+    ///
+    /// Returns:
+    ///     Constraint: A new constraint object
+    #[pyo3(signature=(min_altitude=None, max_altitude=None))]
+    #[staticmethod]
+    fn moon_altitude(min_altitude: Option<f64>, max_altitude: Option<f64>) -> PyResult<Self> {
+        let config = MoonAltitudeConfig {
+            min_altitude,
+            max_altitude,
+        };
+        config
+            .validate()
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        let config_json = serde_json::json!({
+            "type": "moon_altitude",
+            "min_altitude": min_altitude,
+            "max_altitude": max_altitude
+        })
+        .to_string();
         Ok(PyConstraint {
             evaluator: config.to_evaluator(),
             config_json,

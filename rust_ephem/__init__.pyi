@@ -143,6 +143,9 @@ from rust_ephem.constraints import (
     LSTConstraint as LSTConstraint,
 )
 from rust_ephem.constraints import (
+    MoonAltitudeConstraint as MoonAltitudeConstraint,
+)
+from rust_ephem.constraints import (
     MoonConstraint as MoonConstraint,
 )
 from rust_ephem.constraints import (
@@ -251,6 +254,7 @@ __all__ = [
     "GridResult",
     "GroundEphemeris",
     "LSTConstraint",
+    "MoonAltitudeConstraint",
     "MoonConstraint",
     "MoonLimbConstraint",
     "MoonPhaseConstraint",

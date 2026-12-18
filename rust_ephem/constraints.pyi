@@ -373,6 +373,11 @@ class LSTConstraint(RustConstraintMixin):
     start_hours: float
     end_hours: float
 
+class MoonAltitudeConstraint(RustConstraintMixin):
+    type: Literal["moon_altitude"] = "moon_altitude"
+    min_altitude: float | None = None
+    max_altitude: float | None = None
+
 class AirmassConstraint(RustConstraintMixin):
     type: Literal["airmass"] = "airmass"
     min_airmass: float | None = None
@@ -549,6 +554,7 @@ ConstraintConfig: TypeAlias = (
     | BodyConstraint
     | DaytimeConstraint
     | LSTConstraint
+    | MoonAltitudeConstraint
     | AirmassConstraint
     | MoonPhaseConstraint
     | SolarRollConstraint

@@ -590,6 +590,24 @@ class Constraint:
         """
 
     @staticmethod
+    def moon_altitude(
+        min_altitude: float | None = None, max_altitude: float | None = None
+    ) -> Constraint:
+        """
+        Create a Moon altitude constraint.
+
+        Violated while the Moon's center is below ``min_altitude`` or above
+        ``max_altitude``, as seen by the observer.
+
+        Args:
+            min_altitude: Minimum allowed Moon altitude in degrees (-90 to 90), optional
+            max_altitude: Maximum allowed Moon altitude in degrees (-90 to 90), optional
+
+        Returns:
+            A new Constraint instance
+        """
+
+    @staticmethod
     def airmass(
         min_airmass: float | None = None, max_airmass: float | None = None
     ) -> Constraint:

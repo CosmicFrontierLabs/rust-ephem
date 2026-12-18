@@ -7,6 +7,7 @@ use crate::constraints::daytime::{DaytimeConfig, TwilightType};
 use crate::constraints::earth_limb::EarthLimbConfig;
 use crate::constraints::eclipse::EclipseConfig;
 use crate::constraints::lst::LstConfig;
+use crate::constraints::moon_altitude::MoonAltitudeConfig;
 use crate::constraints::moon_phase::MoonPhaseConfig;
 use crate::constraints::moon_proximity::MoonProximityConfig;
 use crate::constraints::orbit_pole::OrbitPoleConfig;
@@ -127,6 +128,13 @@ enum ConstraintSpec {
     /// Local sidereal time window at the observing site.
     #[serde(rename = "lst")]
     Lst { start_hours: f64, end_hours: f64 },
+    #[serde(rename = "moon_altitude")]
+    MoonAltitude {
+        #[serde(default)]
+        min_altitude: Option<f64>,
+        #[serde(default)]
+        max_altitude: Option<f64>,
+    },
     #[serde(rename = "airmass")]
     Airmass {
         min_airmass: Option<f64>,
@@ -358,6 +366,19 @@ impl ConstraintSpec {
                         "Invalid lst constraint: {message}"
                     ))
                 })?;
+                Ok(config.to_evaluator())
+            }
+            ConstraintSpec::MoonAltitude {
+                min_altitude,
+                max_altitude,
+            } => {
+                let config = MoonAltitudeConfig {
+                    min_altitude,
+                    max_altitude,
+                };
+                config
+                    .validate()
+                    .map_err(pyo3::exceptions::PyValueError::new_err)?;
                 Ok(config.to_evaluator())
             }
             ConstraintSpec::Airmass {

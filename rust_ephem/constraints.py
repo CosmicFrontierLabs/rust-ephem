@@ -2259,6 +2259,49 @@ class LSTConstraint(RustConstraintMixin):
         return self
 
 
+class MoonAltitudeConstraint(RustConstraintMixin):
+    """Moon altitude constraint
+
+    Violated while the Moon's center is below ``min_altitude`` or above
+    ``max_altitude``, as seen by the observer. The altitude is measured from
+    the observer's horizon without atmospheric refraction. The result does
+    not depend on the target.
+
+    Attributes:
+        type: Always "moon_altitude"
+        min_altitude: Minimum allowed Moon altitude in degrees (-90 to 90), optional
+        max_altitude: Maximum allowed Moon altitude in degrees (-90 to 90), optional
+    """
+
+    type: Literal["moon_altitude"] = "moon_altitude"
+    min_altitude: float | None = Field(
+        default=None,
+        ge=-90.0,
+        le=90.0,
+        description="Minimum allowed Moon altitude in degrees",
+    )
+    max_altitude: float | None = Field(
+        default=None,
+        ge=-90.0,
+        le=90.0,
+        description="Maximum allowed Moon altitude in degrees",
+    )
+
+    @model_validator(mode="after")
+    def validate_moon_altitude_bounds(self) -> MoonAltitudeConstraint:
+        if self.min_altitude is None and self.max_altitude is None:
+            raise ValueError(
+                "at least one of min_altitude and max_altitude is required"
+            )
+        if (
+            self.min_altitude is not None
+            and self.max_altitude is not None
+            and self.max_altitude < self.min_altitude
+        ):
+            raise ValueError("max_altitude must be >= min_altitude")
+        return self
+
+
 class AirmassConstraint(RustConstraintMixin):
     """Airmass constraint
 
@@ -3553,6 +3596,7 @@ ConstraintConfig = (
     | BodyConstraint
     | DaytimeConstraint
     | LSTConstraint
+    | MoonAltitudeConstraint
     | AirmassConstraint
     | MoonPhaseConstraint
     | SolarRollConstraint

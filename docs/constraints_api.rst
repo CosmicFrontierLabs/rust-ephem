@@ -299,6 +299,24 @@ Factory Methods
    same result. The LST of each sample is reported in sidereal hours, in
    [0, 24), as ``lst_hours``.
 
+.. py:staticmethod:: Constraint.moon_altitude(min_altitude=None, max_altitude=None)
+
+   Create a Moon altitude constraint, violated while the Moon's center is
+   below ``min_altitude`` or above ``max_altitude`` as seen by the observer.
+
+   :param float min_altitude: Minimum allowed Moon altitude in degrees (-90 to 90, optional)
+   :param float max_altitude: Maximum allowed Moon altitude in degrees (-90 to 90, optional)
+   :returns: A new Constraint instance
+   :rtype: Constraint
+   :raises ValueError: If neither bound is given, a bound is outside -90 to 90, or ``max_altitude`` is below ``min_altitude``
+
+   **Example:**
+
+   .. code-block:: python
+
+      # Violated while the Moon is above the horizon
+      constraint = Constraint.moon_altitude(max_altitude=0.0)
+
    **Example:**
 
    .. code-block:: python
@@ -954,6 +972,7 @@ Import all constraint models:
        AirmassConstraint,
        DaytimeConstraint,
        LSTConstraint,
+       MoonAltitudeConstraint,
        MoonPhaseConstraint,
        SAAConstraint,
        SiteConditionsConstraint,
@@ -1292,6 +1311,41 @@ Local sidereal time interval constraint for the observing site.
    The constraint depends only on longitude and time, so every target gets the
    same result. The LST of each sample is reported in sidereal hours, in
    [0, 24), as ``lst_hours``.
+
+MoonAltitudeConstraint
+^^^^^^^^^^^^^^^^^^^^^^
+
+Moon altitude constraint, violated while the Moon's center is below
+``min_altitude`` or above ``max_altitude`` as seen by the observer. The
+altitude is measured from the observer's horizon without atmospheric
+refraction, and the result does not depend on the target.
+
+.. py:class:: MoonAltitudeConstraint(min_altitude=None, max_altitude=None)
+
+   :param float min_altitude: Minimum allowed Moon altitude in degrees (-90 to 90, optional)
+   :param float max_altitude: Maximum allowed Moon altitude in degrees (-90 to 90, optional)
+
+   At least one of the two bounds is required.
+
+   **Attributes:**
+
+   - ``type``: Always ``"moon_altitude"`` (Literal)
+   - ``min_altitude``: Minimum allowed Moon altitude in degrees (or None)
+   - ``max_altitude``: Maximum allowed Moon altitude in degrees (or None)
+
+   The constraint reports the Moon's altitude as ``moon_altitude_deg``.
+
+   **Example:**
+
+   .. code-block:: python
+
+      from rust_ephem.constraints import MoonAltitudeConstraint
+
+      # Violated while the Moon is above the horizon
+      moon_down = MoonAltitudeConstraint(max_altitude=0.0)
+
+      # Violated while the Moon is lower than 10 degrees
+      moon_up = MoonAltitudeConstraint(min_altitude=10.0)
 
    **Example:**
 
@@ -3155,6 +3209,9 @@ by :py:meth:`evaluate`, :py:meth:`evaluate_batch`, and
    * - ``LSTConstraint``
      - ``lst_hours``
      - Local apparent sidereal time in hours, in [0, 24)
+   * - ``MoonAltitudeConstraint``
+     - ``moon_altitude_deg``
+     -
    * - ``MoonPhaseConstraint``
      - ``moon_illumination_frac``, ``moon_distance_deg``
      -
