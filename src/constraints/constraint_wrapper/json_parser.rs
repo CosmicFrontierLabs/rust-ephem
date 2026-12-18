@@ -11,6 +11,7 @@ use crate::constraints::moon_proximity::MoonProximityConfig;
 use crate::constraints::orbit_pole::OrbitPoleConfig;
 use crate::constraints::orbit_ram::OrbitRamConfig;
 use crate::constraints::saa::SAAConfig;
+use crate::constraints::site_conditions::SiteConditionsConfig;
 use crate::constraints::solar_roll::{default_panel_normal, SolarRollConfig};
 use crate::constraints::stray_light::StrayLightConfig;
 use crate::constraints::sun_proximity::SunProximityConfig;
@@ -210,6 +211,9 @@ enum ConstraintSpec {
     },
     #[serde(rename = "stray_light")]
     StrayLight(Box<StrayLightConfig>),
+    /// Seeing, transparency and PWV limits against supplied samples.
+    #[serde(rename = "site_conditions")]
+    SiteConditions(Box<SiteConditionsConfig>),
 }
 
 impl ConstraintSpec {
@@ -505,6 +509,14 @@ impl ConstraintSpec {
                 panel_normal,
             }
             .to_evaluator()),
+            ConstraintSpec::SiteConditions(config) => {
+                config.validate().map_err(|message| {
+                    pyo3::exceptions::PyValueError::new_err(format!(
+                        "Invalid site_conditions constraint: {message}"
+                    ))
+                })?;
+                Ok(config.to_evaluator())
+            }
             ConstraintSpec::StrayLight(config) => {
                 config.validate().map_err(|message| {
                     pyo3::exceptions::PyValueError::new_err(format!(
@@ -514,6 +526,67 @@ impl ConstraintSpec {
                 Ok(config.to_evaluator())
             }
         }
+    }
+}
+
+/// Constraint types whose limits are judged against samples that are not part
+/// of the serialized constraint: the caller attaches them when evaluating.
+pub(super) const SAMPLED_TYPES: [&str; 1] = ["site_conditions"];
+
+fn is_sampled_node(object: &serde_json::Map<String, serde_json::Value>, types: &[&str]) -> bool {
+    object
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|name| types.contains(&name))
+}
+
+/// Whether any sampled constraint in the tree carries samples.
+pub(super) fn carries_samples(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(object) => {
+            (is_sampled_node(object, &SAMPLED_TYPES) && object.contains_key("samples"))
+                || object.values().any(carries_samples)
+        }
+        serde_json::Value::Array(items) => items.iter().any(carries_samples),
+        _ => false,
+    }
+}
+
+/// Remove the samples of every sampled constraint in the tree, leaving the
+/// constraint as it is serialized.
+pub(super) fn strip_samples(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(object) => {
+            if is_sampled_node(object, &SAMPLED_TYPES) {
+                object.remove("samples");
+            }
+            object.values_mut().for_each(strip_samples);
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(strip_samples),
+        _ => {}
+    }
+}
+
+/// Give `samples` to every constraint of type `type_name` in the tree,
+/// replacing any it held.
+pub(super) fn attach_samples(
+    value: &mut serde_json::Value,
+    type_name: &str,
+    samples: &serde_json::Value,
+) {
+    match value {
+        serde_json::Value::Object(object) => {
+            if is_sampled_node(object, &[type_name]) {
+                object.insert("samples".to_string(), samples.clone());
+            }
+            object
+                .values_mut()
+                .for_each(|child| attach_samples(child, type_name, samples));
+        }
+        serde_json::Value::Array(items) => items
+            .iter_mut()
+            .for_each(|child| attach_samples(child, type_name, samples)),
+        _ => {}
     }
 }
 

@@ -16,6 +16,7 @@ import numpy as np
 import numpy.typing as npt
 from astropy.time import Time  # type: ignore[import-untyped]
 from pydantic import BaseModel, TypeAdapter
+from typing_extensions import Self
 
 from ._rust_ephem import ElementwiseResult as ElementwiseResult
 from ._rust_ephem import GridResult as GridResult
@@ -81,6 +82,9 @@ class MovingVisibilityResult(BaseModel):
 class RustConstraintMixin(BaseModel):
     """Base class for Rust constraint configurations"""
 
+    def with_site_conditions(
+        self, conditions: SiteCondition | Sequence[SiteCondition]
+    ) -> Self: ...
     def route_around(
         self,
         ephemeris: Ephemeris,
@@ -378,6 +382,27 @@ class SAAConstraint(RustConstraintMixin):
     type: Literal["saa"] = "saa"
     polygon: list[tuple[float, float]]
 
+TransparencyLevel: TypeAlias = Literal["thin_cloud", "clear", "photometric"]
+
+class SiteCondition(BaseModel):
+    valid_from: datetime | None = None
+    valid_until: datetime | None = None
+    seeing_arcsec: float | None = None
+    transparency: TransparencyLevel | None = None
+    pwv_mm: float | None = None
+    site: str | None = None
+    source: Literal["measured", "forecast"] | None = None
+
+class SiteConditionsConstraint(RustConstraintMixin):
+    type: Literal["site_conditions"] = "site_conditions"
+    max_seeing_arcsec: float | None = None
+    min_transparency: TransparencyLevel | None = None
+    max_pwv_mm: float | None = None
+    site: str | None = None
+    without_samples: Literal["raise", "pass"] = "raise"
+    @property
+    def samples(self) -> tuple[SiteCondition, ...]: ...
+
 class AltAzConstraint(RustConstraintMixin):
     type: Literal["alt_az"] = "alt_az"
     min_altitude: float | None = None
@@ -495,6 +520,7 @@ ConstraintConfig: TypeAlias = (
     | SolarRollConstraint
     | StrayLightConstraint
     | SAAConstraint
+    | SiteConditionsConstraint
     | AltAzConstraint
     | OrbitRamConstraint
     | OrbitPoleConstraint
