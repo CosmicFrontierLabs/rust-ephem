@@ -234,6 +234,24 @@ Factory Methods
       # Use nautical twilight definition
       constraint = Constraint.daytime(twilight="nautical")
 
+.. py:staticmethod:: Constraint.moon_altitude(min_altitude=None, max_altitude=None)
+
+   Create a Moon altitude constraint, violated while the Moon's center is
+   below ``min_altitude`` or above ``max_altitude`` as seen by the observer.
+
+   :param float min_altitude: Minimum allowed Moon altitude in degrees (-90 to 90, optional)
+   :param float max_altitude: Maximum allowed Moon altitude in degrees (-90 to 90, optional)
+   :returns: A new Constraint instance
+   :rtype: Constraint
+   :raises ValueError: If neither bound is given, a bound is outside -90 to 90, or ``max_altitude`` is below ``min_altitude``
+
+   **Example:**
+
+   .. code-block:: python
+
+      # Violated while the Moon is above the horizon
+      constraint = Constraint.moon_altitude(max_altitude=0.0)
+
 .. py:staticmethod:: Constraint.moon_phase(max_illumination, min_illumination=None, min_distance=None, max_distance=None, enforce_when_below_horizon=False, moon_visibility="full")
 
    Create a Moon phase constraint with optional distance filtering.
@@ -856,6 +874,7 @@ Import all constraint models:
        EclipseConstraint,
        AirmassConstraint,
        DaytimeConstraint,
+       MoonAltitudeConstraint,
        MoonPhaseConstraint,
        SAAConstraint,
        OrbitRamConstraint,
@@ -1121,6 +1140,41 @@ Daytime constraint preventing observations during daylight hours.
 
       # Use nautical twilight definition
       daytime = DaytimeConstraint(twilight="nautical")
+
+MoonAltitudeConstraint
+^^^^^^^^^^^^^^^^^^^^^^
+
+Moon altitude constraint, violated while the Moon's center is below
+``min_altitude`` or above ``max_altitude`` as seen by the observer. The
+altitude is measured from the observer's horizon without atmospheric
+refraction, and the result does not depend on the target.
+
+.. py:class:: MoonAltitudeConstraint(min_altitude=None, max_altitude=None)
+
+   :param float min_altitude: Minimum allowed Moon altitude in degrees (-90 to 90, optional)
+   :param float max_altitude: Maximum allowed Moon altitude in degrees (-90 to 90, optional)
+
+   At least one of the two bounds is required.
+
+   **Attributes:**
+
+   - ``type``: Always ``"moon_altitude"`` (Literal)
+   - ``min_altitude``: Minimum allowed Moon altitude in degrees (or None)
+   - ``max_altitude``: Maximum allowed Moon altitude in degrees (or None)
+
+   The constraint reports the Moon's altitude as ``moon_altitude_deg``.
+
+   **Example:**
+
+   .. code-block:: python
+
+      from rust_ephem.constraints import MoonAltitudeConstraint
+
+      # Violated while the Moon is above the horizon
+      moon_down = MoonAltitudeConstraint(max_altitude=0.0)
+
+      # Violated while the Moon is lower than 10 degrees
+      moon_up = MoonAltitudeConstraint(min_altitude=10.0)
 
 MoonPhaseConstraint
 ^^^^^^^^^^^^^^^^^^^
@@ -2456,6 +2510,9 @@ by :py:meth:`evaluate`, :py:meth:`evaluate_batch`, and
      -
    * - ``DaytimeConstraint``
      - ``sun_altitude_deg``
+     -
+   * - ``MoonAltitudeConstraint``
+     - ``moon_altitude_deg``
      -
    * - ``MoonPhaseConstraint``
      - ``moon_illumination_frac``, ``moon_distance_deg``

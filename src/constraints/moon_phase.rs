@@ -102,6 +102,29 @@ impl ConstraintConfig for MoonPhaseConfig {
     }
 }
 
+/// Observed altitude of the Moon's center in degrees at each selected time,
+/// without atmospheric refraction.
+pub(super) fn moon_altitudes(
+    ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
+    time_indices: Option<&[usize]>,
+) -> PyResult<Vec<f64>> {
+    let times = ephemeris.get_times_at_indices(time_indices)?;
+    let moon_positions = ephemeris.get_moon_positions()?;
+    let gcrs = ephemeris
+        .data()
+        .gcrs
+        .as_ref()
+        .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("No GCRS data available."))?;
+    match time_indices {
+        Some(indices) => MoonPhaseEvaluator::compute_moon_altitudes(
+            &times,
+            &moon_positions.select(ndarray::Axis(0), indices),
+            &gcrs.select(ndarray::Axis(0), indices),
+        ),
+        None => MoonPhaseEvaluator::compute_moon_altitudes(&times, &moon_positions, gcrs),
+    }
+}
+
 /// Evaluator for Moon phase constraint
 struct MoonPhaseEvaluator {
     max_illumination: f64,
@@ -176,7 +199,6 @@ impl MoonPhaseEvaluator {
     }
 
     fn compute_moon_altitudes(
-        &self,
         times: &[DateTime<Utc>],
         moon_positions: &Array2<f64>,
         gcrs_full: &Array2<f64>,
@@ -347,7 +369,7 @@ impl ConstraintEvaluator for MoonPhaseEvaluator {
         };
 
         let moon_altitudes =
-            self.compute_moon_altitudes(&times_filtered, &moon_positions, &gcrs_full)?;
+            Self::compute_moon_altitudes(&times_filtered, &moon_positions, &gcrs_full)?;
         let moon_units = self.compute_moon_unit_vectors(&moon_positions, &observer_positions)?;
         let target_vec = radec_to_unit_vector(target_ra, target_dec);
 
@@ -511,7 +533,7 @@ impl ConstraintEvaluator for MoonPhaseEvaluator {
         };
 
         let moon_altitudes =
-            self.compute_moon_altitudes(&times_filtered, &moon_positions, &gcrs_full)?;
+            Self::compute_moon_altitudes(&times_filtered, &moon_positions, &gcrs_full)?;
         let moon_units = self.compute_moon_unit_vectors(&moon_positions, &observer_positions)?;
         let target_vectors = radec_to_unit_vectors_batch(target_ras, target_decs);
 
