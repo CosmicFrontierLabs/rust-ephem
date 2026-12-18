@@ -140,6 +140,9 @@ from rust_ephem.constraints import (
     EclipseConstraint as EclipseConstraint,
 )
 from rust_ephem.constraints import (
+    LSTConstraint as LSTConstraint,
+)
+from rust_ephem.constraints import (
     MoonConstraint as MoonConstraint,
 )
 from rust_ephem.constraints import (
@@ -247,6 +250,7 @@ __all__ = [
     "FileEphemeris",
     "GridResult",
     "GroundEphemeris",
+    "LSTConstraint",
     "MoonConstraint",
     "MoonLimbConstraint",
     "MoonPhaseConstraint",

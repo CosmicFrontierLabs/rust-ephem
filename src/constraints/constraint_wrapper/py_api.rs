@@ -10,6 +10,7 @@ use crate::constraints::core::*;
 use crate::constraints::daytime::{DaytimeConfig, TwilightType};
 use crate::constraints::earth_limb::EarthLimbConfig;
 use crate::constraints::eclipse::EclipseConfig;
+use crate::constraints::lst::LstConfig;
 use crate::constraints::moon_phase::MoonPhaseConfig;
 use crate::constraints::moon_proximity::MoonProximityConfig;
 use crate::constraints::orbit_pole::OrbitPoleConfig;
@@ -405,6 +406,50 @@ impl PyConstraint {
             json_obj["max_sun_altitude"] = serde_json::json!(threshold);
         }
         let config_json = json_obj.to_string();
+
+        Ok(PyConstraint {
+            evaluator: config.to_evaluator(),
+            config_json,
+        })
+    }
+
+    /// Create a local sidereal time (LST) interval constraint
+    ///
+    /// The constraint is satisfied while the local apparent sidereal time at the
+    /// observing site lies in the closed window from `start_hours` forward to
+    /// `end_hours`, and violated otherwise. It does not depend on the target.
+    ///
+    /// Args:
+    ///     start_hours (float): Start of the window in sidereal hours, 0 to 24
+    ///     end_hours (float): End of the window in sidereal hours, 0 to 24
+    ///
+    /// Returns:
+    ///     Constraint: A new constraint object
+    ///
+    /// Conventions:
+    ///     - Both endpoints belong to the window.
+    ///     - If `end_hours` is less than `start_hours` the window wraps through 0 h.
+    ///     - 24 h is the same instant as 0 h. `start_hours=0, end_hours=24` is the
+    ///       whole sidereal day; any other pair naming one instant is rejected.
+    ///     - LST is apparent: Greenwich apparent sidereal time (IAU 2006/2000A)
+    ///       plus the observer's geodetic longitude, positive east.
+    #[pyo3(signature=(start_hours, end_hours))]
+    #[staticmethod]
+    fn lst(start_hours: f64, end_hours: f64) -> PyResult<Self> {
+        let config = LstConfig {
+            start_hours,
+            end_hours,
+        };
+        config
+            .validate()
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+
+        let config_json = serde_json::json!({
+            "type": "lst",
+            "start_hours": start_hours,
+            "end_hours": end_hours
+        })
+        .to_string();
 
         Ok(PyConstraint {
             evaluator: config.to_evaluator(),
