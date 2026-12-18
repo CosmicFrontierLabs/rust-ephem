@@ -35,6 +35,7 @@ pub(crate) fn value_key_prefix(name: &str) -> String {
         "SAAConstraint" => "saa",
         "DaytimeConstraint" => "daytime",
         "MoonPhaseConstraint" => "moon_phase",
+        "MoonAltitudeConstraint" => "moon_altitude",
         "OrbitPoleConstraint" => "orbit_pole",
         "OrbitRamConstraint" => "orbit_ram",
         "EarthLimb" => "earth_limb",

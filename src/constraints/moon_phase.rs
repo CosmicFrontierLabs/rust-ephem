@@ -83,6 +83,9 @@ pub struct MoonPhaseConfig {
     /// Moon visibility requirement: "full" (only when fully above horizon) or "partial" (when any part visible)
     #[serde(default = "default_moon_visibility")]
     pub moon_visibility: String,
+    /// Altitude in degrees treated as the horizon for the Moon (default: 0.0)
+    #[serde(default)]
+    pub horizon_altitude: f64,
 }
 
 fn default_moon_visibility() -> String {
@@ -98,7 +101,31 @@ impl ConstraintConfig for MoonPhaseConfig {
             max_distance: self.max_distance,
             enforce_when_below_horizon: self.enforce_when_below_horizon,
             moon_visibility: self.moon_visibility.clone(),
+            horizon_altitude: self.horizon_altitude,
         })
+    }
+}
+
+/// Observed altitude of the Moon's center in degrees at each selected time,
+/// without atmospheric refraction.
+pub(super) fn moon_altitudes(
+    ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
+    time_indices: Option<&[usize]>,
+) -> PyResult<Vec<f64>> {
+    let times = ephemeris.get_times_at_indices(time_indices)?;
+    let moon_positions = ephemeris.get_moon_positions()?;
+    let gcrs = ephemeris
+        .data()
+        .gcrs
+        .as_ref()
+        .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("No GCRS data available."))?;
+    match time_indices {
+        Some(indices) => MoonPhaseEvaluator::compute_moon_altitudes(
+            &times,
+            &moon_positions.select(ndarray::Axis(0), indices),
+            &gcrs.select(ndarray::Axis(0), indices),
+        ),
+        None => MoonPhaseEvaluator::compute_moon_altitudes(&times, &moon_positions, gcrs),
     }
 }
 
@@ -110,6 +137,7 @@ struct MoonPhaseEvaluator {
     max_distance: Option<f64>,
     enforce_when_below_horizon: bool,
     moon_visibility: String,
+    horizon_altitude: f64,
 }
 
 impl MoonPhaseEvaluator {
@@ -137,6 +165,10 @@ impl MoonPhaseEvaluator {
 
         if self.moon_visibility != "full" {
             parts.push(format!("visibility={}", self.moon_visibility));
+        }
+
+        if self.horizon_altitude != 0.0 {
+            parts.push(format!("horizon={:.1}°", self.horizon_altitude));
         }
 
         format!("MoonPhaseConstraint({})", parts.join(", "))
@@ -176,7 +208,6 @@ impl MoonPhaseEvaluator {
     }
 
     fn compute_moon_altitudes(
-        &self,
         times: &[DateTime<Utc>],
         moon_positions: &Array2<f64>,
         gcrs_full: &Array2<f64>,
@@ -294,9 +325,10 @@ impl MoonPhaseEvaluator {
     /// Check if Moon is sufficiently above horizon based on visibility setting
     fn is_moon_visible(&self, altitude: f64) -> bool {
         match self.moon_visibility.as_str() {
-            "full" => altitude >= 0.0,     // Moon center above horizon
-            "partial" => altitude >= -0.5, // Allow some portion of Moon to be visible
-            _ => altitude >= 0.0,
+            // Allow some portion of Moon to be visible
+            "partial" => altitude >= self.horizon_altitude - 0.5,
+            // Moon center above horizon
+            _ => altitude >= self.horizon_altitude,
         }
     }
 }
@@ -347,7 +379,7 @@ impl ConstraintEvaluator for MoonPhaseEvaluator {
         };
 
         let moon_altitudes =
-            self.compute_moon_altitudes(&times_filtered, &moon_positions, &gcrs_full)?;
+            Self::compute_moon_altitudes(&times_filtered, &moon_positions, &gcrs_full)?;
         let moon_units = self.compute_moon_unit_vectors(&moon_positions, &observer_positions)?;
         let target_vec = radec_to_unit_vector(target_ra, target_dec);
 
@@ -511,7 +543,7 @@ impl ConstraintEvaluator for MoonPhaseEvaluator {
         };
 
         let moon_altitudes =
-            self.compute_moon_altitudes(&times_filtered, &moon_positions, &gcrs_full)?;
+            Self::compute_moon_altitudes(&times_filtered, &moon_positions, &gcrs_full)?;
         let moon_units = self.compute_moon_unit_vectors(&moon_positions, &observer_positions)?;
         let target_vectors = radec_to_unit_vectors_batch(target_ras, target_decs);
 

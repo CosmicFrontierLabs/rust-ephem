@@ -6,6 +6,7 @@ use crate::constraints::core::{ConstraintConfig, ConstraintEvaluator};
 use crate::constraints::daytime::{DaytimeConfig, TwilightType};
 use crate::constraints::earth_limb::EarthLimbConfig;
 use crate::constraints::eclipse::EclipseConfig;
+use crate::constraints::moon_altitude::MoonAltitudeConfig;
 use crate::constraints::moon_phase::MoonPhaseConfig;
 use crate::constraints::moon_proximity::MoonProximityConfig;
 use crate::constraints::orbit_pole::OrbitPoleConfig;
@@ -118,6 +119,13 @@ enum ConstraintSpec {
         #[serde(default)]
         twilight: TwilightSpec,
     },
+    #[serde(rename = "moon_altitude")]
+    MoonAltitude {
+        #[serde(default)]
+        min_altitude: Option<f64>,
+        #[serde(default)]
+        max_altitude: Option<f64>,
+    },
     #[serde(rename = "airmass")]
     Airmass {
         min_airmass: Option<f64>,
@@ -133,6 +141,8 @@ enum ConstraintSpec {
         enforce_when_below_horizon: bool,
         #[serde(default = "default_full")]
         moon_visibility: String,
+        #[serde(default)]
+        horizon_altitude: f64,
     },
     #[serde(rename = "saa")]
     #[allow(clippy::upper_case_acronyms)]
@@ -319,6 +329,19 @@ impl ConstraintSpec {
                 twilight: twilight.into(),
             }
             .to_evaluator()),
+            ConstraintSpec::MoonAltitude {
+                min_altitude,
+                max_altitude,
+            } => {
+                let config = MoonAltitudeConfig {
+                    min_altitude,
+                    max_altitude,
+                };
+                config
+                    .validate()
+                    .map_err(pyo3::exceptions::PyValueError::new_err)?;
+                Ok(config.to_evaluator())
+            }
             ConstraintSpec::Airmass {
                 min_airmass,
                 max_airmass,
@@ -334,6 +357,7 @@ impl ConstraintSpec {
                 max_distance,
                 enforce_when_below_horizon,
                 moon_visibility,
+                horizon_altitude,
             } => Ok(MoonPhaseConfig {
                 min_illumination,
                 max_illumination,
@@ -341,6 +365,7 @@ impl ConstraintSpec {
                 max_distance,
                 enforce_when_below_horizon,
                 moon_visibility,
+                horizon_altitude,
             }
             .to_evaluator()),
             ConstraintSpec::SAA { polygon } => Ok(SAAConfig { polygon }.to_evaluator()),

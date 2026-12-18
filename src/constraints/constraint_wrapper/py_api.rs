@@ -10,6 +10,7 @@ use crate::constraints::core::*;
 use crate::constraints::daytime::{DaytimeConfig, TwilightType};
 use crate::constraints::earth_limb::EarthLimbConfig;
 use crate::constraints::eclipse::EclipseConfig;
+use crate::constraints::moon_altitude::MoonAltitudeConfig;
 use crate::constraints::moon_phase::MoonPhaseConfig;
 use crate::constraints::moon_proximity::MoonProximityConfig;
 use crate::constraints::orbit_pole::OrbitPoleConfig;
@@ -369,6 +370,40 @@ impl PyConstraint {
         })
     }
 
+    /// Create a Moon altitude constraint
+    ///
+    /// The constraint is violated while the Moon's center is below
+    /// `min_altitude` or above `max_altitude`, as seen by the observer. It
+    /// does not depend on the target.
+    ///
+    /// Args:
+    ///     min_altitude (float, optional): Minimum allowed Moon altitude in degrees (-90 to 90)
+    ///     max_altitude (float, optional): Maximum allowed Moon altitude in degrees (-90 to 90)
+    ///
+    /// Returns:
+    ///     Constraint: A new constraint object
+    #[pyo3(signature=(min_altitude=None, max_altitude=None))]
+    #[staticmethod]
+    fn moon_altitude(min_altitude: Option<f64>, max_altitude: Option<f64>) -> PyResult<Self> {
+        let config = MoonAltitudeConfig {
+            min_altitude,
+            max_altitude,
+        };
+        config
+            .validate()
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        let config_json = serde_json::json!({
+            "type": "moon_altitude",
+            "min_altitude": min_altitude,
+            "max_altitude": max_altitude
+        })
+        .to_string();
+        Ok(PyConstraint {
+            evaluator: config.to_evaluator(),
+            config_json,
+        })
+    }
+
     /// Create an Airmass constraint
     ///
     /// Args:
@@ -434,6 +469,7 @@ impl PyConstraint {
     ///     max_distance (float, optional): Maximum allowed Moon distance in degrees from target
     ///     enforce_when_below_horizon (bool, optional): Whether to enforce constraint when Moon is below horizon (default: false)
     ///     moon_visibility (str, optional): Moon visibility requirement - "full" or "partial" (default: "full")
+    ///     horizon_altitude (float, optional): Altitude in degrees treated as the horizon for the Moon (default: 0.0)
     ///
     /// Returns:
     ///     Constraint: A new constraint object
@@ -446,7 +482,7 @@ impl PyConstraint {
     /// Moon visibility options:
     /// - "full": Only enforce when Moon is fully above horizon
     /// - "partial": Enforce when any part of Moon is visible above horizon
-    #[pyo3(signature=(max_illumination, min_illumination=None, min_distance=None, max_distance=None, enforce_when_below_horizon=false, moon_visibility="full"))]
+    #[pyo3(signature=(max_illumination, min_illumination=None, min_distance=None, max_distance=None, enforce_when_below_horizon=false, moon_visibility="full", horizon_altitude=0.0))]
     #[staticmethod]
     fn moon_phase(
         max_illumination: f64,
@@ -455,6 +491,7 @@ impl PyConstraint {
         max_distance: Option<f64>,
         enforce_when_below_horizon: bool,
         moon_visibility: &str,
+        horizon_altitude: f64,
     ) -> PyResult<Self> {
         if !(0.0..=1.0).contains(&max_illumination) {
             return Err(pyo3::exceptions::PyValueError::new_err(
@@ -504,6 +541,12 @@ impl PyConstraint {
             ));
         }
 
+        if !(-90.0..=90.0).contains(&horizon_altitude) {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "horizon_altitude must be between -90 and 90 degrees",
+            ));
+        }
+
         let config = MoonPhaseConfig {
             max_illumination,
             min_illumination,
@@ -511,13 +554,15 @@ impl PyConstraint {
             max_distance,
             enforce_when_below_horizon,
             moon_visibility: moon_visibility.to_string(),
+            horizon_altitude,
         };
 
         let mut json_obj = serde_json::json!({
             "type": "moon_phase",
             "max_illumination": max_illumination,
             "enforce_when_below_horizon": enforce_when_below_horizon,
-            "moon_visibility": moon_visibility
+            "moon_visibility": moon_visibility,
+            "horizon_altitude": horizon_altitude
         });
         if let Some(min) = min_illumination {
             json_obj["min_illumination"] = serde_json::json!(min);

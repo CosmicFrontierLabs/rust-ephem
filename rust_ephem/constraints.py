@@ -2065,6 +2065,49 @@ class DaytimeConstraint(RustConstraintMixin):
     )
 
 
+class MoonAltitudeConstraint(RustConstraintMixin):
+    """Moon altitude constraint
+
+    Violated while the Moon's center is below ``min_altitude`` or above
+    ``max_altitude``, as seen by the observer. The altitude is measured from
+    the observer's horizon without atmospheric refraction. The result does
+    not depend on the target.
+
+    Attributes:
+        type: Always "moon_altitude"
+        min_altitude: Minimum allowed Moon altitude in degrees (-90 to 90), optional
+        max_altitude: Maximum allowed Moon altitude in degrees (-90 to 90), optional
+    """
+
+    type: Literal["moon_altitude"] = "moon_altitude"
+    min_altitude: float | None = Field(
+        default=None,
+        ge=-90.0,
+        le=90.0,
+        description="Minimum allowed Moon altitude in degrees",
+    )
+    max_altitude: float | None = Field(
+        default=None,
+        ge=-90.0,
+        le=90.0,
+        description="Maximum allowed Moon altitude in degrees",
+    )
+
+    @model_validator(mode="after")
+    def validate_moon_altitude_bounds(self) -> MoonAltitudeConstraint:
+        if self.min_altitude is None and self.max_altitude is None:
+            raise ValueError(
+                "at least one of min_altitude and max_altitude is required"
+            )
+        if (
+            self.min_altitude is not None
+            and self.max_altitude is not None
+            and self.max_altitude < self.min_altitude
+        ):
+            raise ValueError("max_altitude must be >= min_altitude")
+        return self
+
+
 class AirmassConstraint(RustConstraintMixin):
     """Airmass constraint
 
@@ -2103,6 +2146,7 @@ class MoonPhaseConstraint(RustConstraintMixin):
         max_distance: Maximum allowed Moon distance in degrees from target, optional
         enforce_when_below_horizon: Whether to enforce constraint when Moon is below horizon
         moon_visibility: Moon visibility requirement ("full" or "partial")
+        horizon_altitude: Altitude in degrees (-90 to 90) treated as the horizon for the Moon
     """
 
     type: Literal["moon_phase"] = "moon_phase"
@@ -2132,6 +2176,12 @@ class MoonPhaseConstraint(RustConstraintMixin):
     moon_visibility: Literal["full", "partial"] = Field(
         default="full",
         description="Moon visibility requirement: 'full' (only when fully above horizon) or 'partial' (when any part visible)",
+    )
+    horizon_altitude: float = Field(
+        default=0.0,
+        ge=-90.0,
+        le=90.0,
+        description="Altitude in degrees treated as the horizon for the Moon",
     )
 
     @model_validator(mode="after")
@@ -2774,6 +2824,7 @@ ConstraintConfig = (
     | EarthLimbConstraint
     | BodyConstraint
     | DaytimeConstraint
+    | MoonAltitudeConstraint
     | AirmassConstraint
     | MoonPhaseConstraint
     | SolarRollConstraint

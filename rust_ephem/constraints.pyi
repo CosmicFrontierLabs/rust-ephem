@@ -360,6 +360,11 @@ class DaytimeConstraint(RustConstraintMixin):
     type: Literal["daytime"] = "daytime"
     twilight: Literal["civil", "nautical", "astronomical", "none"] = "civil"
 
+class MoonAltitudeConstraint(RustConstraintMixin):
+    type: Literal["moon_altitude"] = "moon_altitude"
+    min_altitude: float | None = None
+    max_altitude: float | None = None
+
 class AirmassConstraint(RustConstraintMixin):
     type: Literal["airmass"] = "airmass"
     min_airmass: float | None = None
@@ -373,6 +378,7 @@ class MoonPhaseConstraint(RustConstraintMixin):
     max_distance: float | None = None
     enforce_when_below_horizon: bool = False
     moon_visibility: Literal["full", "partial"] = "full"
+    horizon_altitude: float = 0.0
 
 class SAAConstraint(RustConstraintMixin):
     type: Literal["saa"] = "saa"
@@ -490,6 +496,7 @@ ConstraintConfig: TypeAlias = (
     | EarthLimbConstraint
     | BodyConstraint
     | DaytimeConstraint
+    | MoonAltitudeConstraint
     | AirmassConstraint
     | MoonPhaseConstraint
     | SolarRollConstraint
