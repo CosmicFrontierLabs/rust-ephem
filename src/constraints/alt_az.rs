@@ -9,7 +9,9 @@ use std::collections::HashMap;
 /// Configuration for Altitude/Azimuth constraint
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AltAzConfig {
-    /// Minimum allowed altitude in degrees (0 = horizon, 90 = zenith, optional)
+    /// Minimum allowed altitude in degrees (0 = local horizontal, 90 = zenith,
+    /// optional). Negative values admit directions below the horizontal plane,
+    /// as seen from an elevated site whose visible horizon is depressed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub min_altitude: Option<f64>,
     /// Maximum allowed altitude in degrees (optional)
@@ -25,6 +27,49 @@ pub struct AltAzConfig {
     /// If provided, the target must be inside this polygon (optional)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub polygon: Option<Vec<(f64, f64)>>,
+}
+
+impl AltAzConfig {
+    /// Check the bounds shared by every way of building the constraint.
+    ///
+    /// The lower altitude bound is signed and spans the physical range
+    /// [-90°, +90°]; the upper bound keeps its [0°, 90°] range. An upper bound
+    /// at or below the lower one leaves no admissible altitude and is rejected.
+    pub fn validate(&self) -> Result<(), String> {
+        if self
+            .min_altitude
+            .is_some_and(|v| !(-90.0..=90.0).contains(&v))
+        {
+            return Err("min_altitude must be between -90 and 90 degrees".to_string());
+        }
+        if self
+            .max_altitude
+            .is_some_and(|v| !(0.0..=90.0).contains(&v))
+        {
+            return Err("max_altitude must be between 0 and 90 degrees".to_string());
+        }
+        if let (Some(min_alt), Some(max_alt)) = (self.min_altitude, self.max_altitude) {
+            if max_alt <= min_alt {
+                return Err("max_altitude must be greater than min_altitude".to_string());
+            }
+        }
+        if self
+            .min_azimuth
+            .is_some_and(|v| !(0.0..=360.0).contains(&v))
+        {
+            return Err("min_azimuth must be between 0 and 360 degrees".to_string());
+        }
+        if self
+            .max_azimuth
+            .is_some_and(|v| !(0.0..=360.0).contains(&v))
+        {
+            return Err("max_azimuth must be between 0 and 360 degrees".to_string());
+        }
+        if self.polygon.as_ref().is_some_and(|p| p.len() < 3) {
+            return Err("polygon must have at least 3 vertices".to_string());
+        }
+        Ok(())
+    }
 }
 
 impl ConstraintConfig for AltAzConfig {
@@ -442,5 +487,70 @@ impl AltAzEvaluator {
             "Target position violates constraints: {}",
             reasons.join(", ")
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn altitude_only(min_altitude: Option<f64>, max_altitude: Option<f64>) -> AltAzConfig {
+        AltAzConfig {
+            min_altitude,
+            max_altitude,
+            min_azimuth: None,
+            max_azimuth: None,
+            polygon: None,
+        }
+    }
+
+    fn evaluator(min_altitude: Option<f64>, max_altitude: Option<f64>) -> AltAzEvaluator {
+        AltAzEvaluator {
+            min_altitude,
+            max_altitude,
+            min_azimuth: None,
+            max_azimuth: None,
+            polygon: None,
+        }
+    }
+
+    #[test]
+    fn signed_lower_bound_admits_a_range_through_zero() {
+        let limits = evaluator(Some(-5.0), Some(20.0));
+        for altitude in [-5.0, -4.0, 0.0, 20.0] {
+            assert!(!limits.outside(altitude, 180.0), "{altitude} should pass");
+        }
+        for altitude in [-6.0, 21.0] {
+            assert!(limits.outside(altitude, 180.0), "{altitude} should fail");
+        }
+    }
+
+    #[test]
+    fn signed_lower_bound_without_an_upper_bound() {
+        let limits = evaluator(Some(-5.0), None);
+        assert!(!limits.outside(-5.0, 0.0));
+        assert!(!limits.outside(89.0, 0.0));
+        assert!(limits.outside(-5.5, 0.0));
+    }
+
+    #[test]
+    fn validate_accepts_the_physical_range_of_the_lower_bound() {
+        for min_altitude in [-90.0, -5.0, 0.0, 45.0, 90.0] {
+            assert!(altitude_only(Some(min_altitude), None).validate().is_ok());
+        }
+        assert!(altitude_only(Some(-5.0), Some(20.0)).validate().is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_out_of_range_and_inverted_bounds() {
+        for min_altitude in [-90.5, 90.5, f64::NAN, f64::INFINITY] {
+            assert!(altitude_only(Some(min_altitude), None).validate().is_err());
+        }
+        for max_altitude in [-1.0, 90.5, f64::NAN] {
+            assert!(altitude_only(None, Some(max_altitude)).validate().is_err());
+        }
+        assert!(altitude_only(Some(20.0), Some(-5.0)).validate().is_err());
+        assert!(altitude_only(Some(30.0), Some(10.0)).validate().is_err());
+        assert!(altitude_only(Some(10.0), Some(10.0)).validate().is_err());
     }
 }

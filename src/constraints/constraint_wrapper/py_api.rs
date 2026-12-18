@@ -719,7 +719,8 @@ impl PyConstraint {
     /// Create an Altitude/Azimuth constraint
     ///
     /// Args:
-    ///     min_altitude (float, optional): Minimum allowed altitude in degrees (0 = horizon, 90 = zenith)
+    ///     min_altitude (float, optional): Minimum allowed altitude in degrees, -90 to 90
+    ///         (0 = local horizontal, 90 = zenith; negative is below horizontal)
     ///     max_altitude (float, optional): Maximum allowed altitude in degrees
     ///     min_azimuth (float, optional): Minimum allowed azimuth in degrees (0 = North, 90 = East)
     ///     max_azimuth (float, optional): Maximum allowed azimuth in degrees
@@ -743,55 +744,6 @@ impl PyConstraint {
         max_azimuth: Option<f64>,
         polygon: Option<Vec<(f64, f64)>>,
     ) -> PyResult<Self> {
-        if let Some(min_alt) = min_altitude {
-            if !(0.0..=90.0).contains(&min_alt) {
-                return Err(pyo3::exceptions::PyValueError::new_err(
-                    "min_altitude must be between 0 and 90 degrees",
-                ));
-            }
-        }
-
-        if let Some(max_alt) = max_altitude {
-            if !(0.0..=90.0).contains(&max_alt) {
-                return Err(pyo3::exceptions::PyValueError::new_err(
-                    "max_altitude must be between 0 and 90 degrees",
-                ));
-            }
-        }
-
-        if let (Some(min_alt), Some(max_alt)) = (min_altitude, max_altitude) {
-            if max_alt <= min_alt {
-                return Err(pyo3::exceptions::PyValueError::new_err(
-                    "max_altitude must be greater than min_altitude",
-                ));
-            }
-        }
-
-        if let Some(min_az) = min_azimuth {
-            if !(0.0..=360.0).contains(&min_az) {
-                return Err(pyo3::exceptions::PyValueError::new_err(
-                    "min_azimuth must be between 0 and 360 degrees",
-                ));
-            }
-        }
-
-        if let Some(max_az) = max_azimuth {
-            if !(0.0..=360.0).contains(&max_az) {
-                return Err(pyo3::exceptions::PyValueError::new_err(
-                    "max_azimuth must be between 0 and 360 degrees",
-                ));
-            }
-        }
-
-        // Validate polygon if provided
-        if let Some(ref poly) = polygon {
-            if poly.len() < 3 {
-                return Err(pyo3::exceptions::PyValueError::new_err(
-                    "polygon must have at least 3 vertices",
-                ));
-            }
-        }
-
         let config = AltAzConfig {
             min_altitude,
             max_altitude,
@@ -799,6 +751,10 @@ impl PyConstraint {
             max_azimuth,
             polygon: polygon.clone(),
         };
+
+        config
+            .validate()
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
 
         let mut json_obj = serde_json::json!({
             "type": "alt_az"
