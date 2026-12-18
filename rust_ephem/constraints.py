@@ -2146,6 +2146,7 @@ class MoonPhaseConstraint(RustConstraintMixin):
         max_distance: Maximum allowed Moon distance in degrees from target, optional
         enforce_when_below_horizon: Whether to enforce constraint when Moon is below horizon
         moon_visibility: Moon visibility requirement ("full" or "partial")
+        horizon_altitude: Altitude in degrees (-90 to 90) treated as the horizon for the Moon
     """
 
     type: Literal["moon_phase"] = "moon_phase"
@@ -2175,6 +2176,12 @@ class MoonPhaseConstraint(RustConstraintMixin):
     moon_visibility: Literal["full", "partial"] = Field(
         default="full",
         description="Moon visibility requirement: 'full' (only when fully above horizon) or 'partial' (when any part visible)",
+    )
+    horizon_altitude: float = Field(
+        default=0.0,
+        ge=-90.0,
+        le=90.0,
+        description="Altitude in degrees treated as the horizon for the Moon",
     )
 
     @model_validator(mode="after")

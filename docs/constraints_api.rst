@@ -252,7 +252,7 @@ Factory Methods
       # Violated while the Moon is above the horizon
       constraint = Constraint.moon_altitude(max_altitude=0.0)
 
-.. py:staticmethod:: Constraint.moon_phase(max_illumination, min_illumination=None, min_distance=None, max_distance=None, enforce_when_below_horizon=False, moon_visibility="full")
+.. py:staticmethod:: Constraint.moon_phase(max_illumination, min_illumination=None, min_distance=None, max_distance=None, enforce_when_below_horizon=False, moon_visibility="full", horizon_altitude=0.0)
 
    Create a Moon phase constraint with optional distance filtering.
 
@@ -262,6 +262,7 @@ Factory Methods
    :param float max_distance: Maximum allowed Moon distance in degrees from target (optional)
    :param bool enforce_when_below_horizon: Whether to enforce constraint when Moon is below horizon
    :param str moon_visibility: Moon visibility requirement ("full" or "partial")
+   :param float horizon_altitude: Altitude in degrees treated as the horizon for the Moon (default: 0.0)
    :returns: A new Constraint instance
    :rtype: Constraint
    :raises ValueError: If parameters are out of valid range
@@ -1181,7 +1182,7 @@ MoonPhaseConstraint
 
 Moon phase constraint with optional distance filtering.
 
-.. py:class:: MoonPhaseConstraint(max_illumination, min_illumination=None, min_distance=None, max_distance=None, enforce_when_below_horizon=False, moon_visibility="full")
+.. py:class:: MoonPhaseConstraint(max_illumination, min_illumination=None, min_distance=None, max_distance=None, enforce_when_below_horizon=False, moon_visibility="full", horizon_altitude=0.0)
 
    :param float max_illumination: Maximum allowed Moon illumination fraction (0.0-1.0, required)
    :param float min_illumination: Minimum allowed Moon illumination fraction (0.0-1.0, optional)
@@ -1189,6 +1190,7 @@ Moon phase constraint with optional distance filtering.
    :param float max_distance: Maximum allowed Moon distance in degrees from target (optional)
    :param bool enforce_when_below_horizon: Whether to enforce constraint when Moon is below horizon (default: False)
    :param str moon_visibility: Moon visibility requirement ("full" or "partial", default: "full")
+   :param float horizon_altitude: Altitude in degrees treated as the horizon for the Moon (default: 0.0)
 
    **Attributes:**
 
@@ -1199,6 +1201,7 @@ Moon phase constraint with optional distance filtering.
    - ``max_distance``: Maximum Moon distance from target (or None)
    - ``enforce_when_below_horizon``: Whether to enforce when Moon is below horizon
    - ``moon_visibility``: Moon visibility requirement
+   - ``horizon_altitude``: Altitude treated as the horizon for the Moon
 
    Moon illumination ranges from 0.0 (new moon) to 1.0 (full moon).
 

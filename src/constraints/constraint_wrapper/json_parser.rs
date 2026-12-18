@@ -141,6 +141,8 @@ enum ConstraintSpec {
         enforce_when_below_horizon: bool,
         #[serde(default = "default_full")]
         moon_visibility: String,
+        #[serde(default)]
+        horizon_altitude: f64,
     },
     #[serde(rename = "saa")]
     #[allow(clippy::upper_case_acronyms)]
@@ -355,6 +357,7 @@ impl ConstraintSpec {
                 max_distance,
                 enforce_when_below_horizon,
                 moon_visibility,
+                horizon_altitude,
             } => Ok(MoonPhaseConfig {
                 min_illumination,
                 max_illumination,
@@ -362,6 +365,7 @@ impl ConstraintSpec {
                 max_distance,
                 enforce_when_below_horizon,
                 moon_visibility,
+                horizon_altitude,
             }
             .to_evaluator()),
             ConstraintSpec::SAA { polygon } => Ok(SAAConfig { polygon }.to_evaluator()),

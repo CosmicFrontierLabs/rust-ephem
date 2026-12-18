@@ -378,6 +378,7 @@ class MoonPhaseConstraint(RustConstraintMixin):
     max_distance: float | None = None
     enforce_when_below_horizon: bool = False
     moon_visibility: Literal["full", "partial"] = "full"
+    horizon_altitude: float = 0.0
 
 class SAAConstraint(RustConstraintMixin):
     type: Literal["saa"] = "saa"
