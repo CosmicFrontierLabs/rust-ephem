@@ -93,7 +93,12 @@ class TestLSTConstraintModel:
     def test_model_json_round_trip(self) -> None:
         constraint = LSTConstraint(start_hours=22.0, end_hours=2.0)
         payload = json.loads(constraint.model_dump_json())
-        assert payload == {"type": "lst", "start_hours": 22.0, "end_hours": 2.0}
+        assert payload == {
+            "status": "required",
+            "type": "lst",
+            "start_hours": 22.0,
+            "end_hours": 2.0,
+        }
         restored = CombinedConstraintConfig.validate_json(constraint.model_dump_json())
         assert isinstance(restored, LSTConstraint)
         assert restored == constraint

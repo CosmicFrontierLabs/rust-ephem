@@ -627,6 +627,19 @@ Constraints can be serialized to/from JSON for configuration files:
     rust_constraint = re.Constraint.from_json(json_str)
     result = rust_constraint.evaluate(ephem, target_ra, target_dec)
 
+Each constraint also serializes a ``status`` of ``"required"`` (the default) or
+``"preferred"``, which tells a scheduler whether a violation makes an observation
+ineligible or only leaves a preference unmet. The status does not change
+evaluation, and a payload without it is read as ``"required"``. See
+:ref:`required-and-preferred-constraints`.
+
+.. code-block:: python
+
+    required = SunConstraint(min_angle=45.0)
+    preferred = SunConstraint(min_angle=60.0, status="preferred")
+
+    re.Constraint.from_json(preferred.model_dump_json()).status  # "preferred"
+
 Performance Tips
 ----------------
 

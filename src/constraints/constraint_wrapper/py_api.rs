@@ -1195,6 +1195,45 @@ impl PyConstraint {
         self.with_samples_for("sky_background", samples_json)
     }
 
+    /// Whether a violation makes an observation ineligible or only unmet a preference
+    ///
+    /// Returns:
+    ///     str: "required" or "preferred". A constraint whose JSON omits `status`
+    ///     is "required".
+    ///
+    /// The status is metadata for whoever interprets a result. It never changes
+    /// how the constraint is evaluated. On a combinator it describes the result of
+    /// the whole expression; children keep any status of their own in the JSON.
+    #[getter]
+    fn status(&self) -> PyResult<String> {
+        let value: serde_json::Value = serde_json::from_str(&self.config_json)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("Invalid JSON: {e}")))?;
+        Ok(super::json_parser::constraint_status(&value)?.to_string())
+    }
+
+    /// Return a copy of this constraint with the given status
+    ///
+    /// Args:
+    ///     status (str): "required" or "preferred"
+    ///
+    /// Returns:
+    ///     Constraint: A new constraint that evaluates identically and whose JSON
+    ///     carries the status. Statuses on nested constraints are left unchanged.
+    fn with_status(&self, status: &str) -> PyResult<Self> {
+        let status = super::json_parser::validate_status(status)?;
+        let mut value: serde_json::Value = serde_json::from_str(&self.config_json)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("Invalid JSON: {e}")))?;
+        let object = value.as_object_mut().ok_or_else(|| {
+            pyo3::exceptions::PyValueError::new_err("Constraint JSON must be an object")
+        })?;
+        object.insert("status".to_string(), serde_json::json!(status));
+        let evaluator = parse_constraint_json(&value)?;
+        Ok(PyConstraint {
+            evaluator,
+            config_json: value.to_string(),
+        })
+    }
+
     /// Combine constraints with logical AND
     ///
     /// Args:

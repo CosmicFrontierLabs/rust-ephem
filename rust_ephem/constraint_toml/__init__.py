@@ -22,6 +22,13 @@ combinator. A constraint tree with no combinators at all (a single leaf, or a
 single :class:`~rust_ephem.constraints.BoresightOffsetConstraint`) is written
 with no ``definitions``/``expression`` indirection at all.
 
+Every constraint carries a ``status`` (``"required"`` or ``"preferred"``). A
+definition writes its own ``status`` key. The outermost combinator's status is
+written as a top-level ``status`` key beside ``expression``, and only when it
+is ``"preferred"``. An expression string has nowhere to hold the status of a
+combinator nested deeper in the tree, so writing such a tree raises
+``ValueError`` rather than dropping the preference; use JSON for it.
+
 This package is organized as:
 
 - :mod:`._fields` -- Pydantic field metadata -> TOML comment rendering.

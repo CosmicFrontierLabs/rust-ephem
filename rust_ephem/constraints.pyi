@@ -79,9 +79,18 @@ class MovingVisibilityResult(BaseModel):
     constraint_values: dict[str, list[float]] = ...
     cause_value_keys: dict[str, list[str]] = ...
 
+ConstraintStatus: TypeAlias = Literal["required", "preferred"]
+
 class RustConstraintMixin(BaseModel):
     """Base class for Rust constraint configurations"""
 
+    status: ConstraintStatus = "required"
+    @property
+    def is_required(self) -> bool: ...
+    @property
+    def is_preferred(self) -> bool: ...
+    def as_required(self) -> Self: ...
+    def as_preferred(self) -> Self: ...
     def with_site_conditions(
         self, conditions: SiteCondition | Sequence[SiteCondition]
     ) -> Self: ...
@@ -574,3 +583,4 @@ ConstraintConfig: TypeAlias = (
     | BrightStarConstraint
 )
 CombinedConstraintConfig: TypeAdapter[ConstraintConfig]
+ConstraintListConfig: TypeAdapter[list[ConstraintConfig]]
