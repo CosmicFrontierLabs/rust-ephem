@@ -256,6 +256,7 @@ class TestRoundTrip:
         )
         payload = json.loads(constraint.model_dump_json())
         assert payload == {
+            "status": "required",
             "type": "site_conditions",
             "max_seeing_arcsec": 0.8,
             "min_transparency": "clear",

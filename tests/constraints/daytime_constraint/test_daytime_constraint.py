@@ -184,6 +184,7 @@ class TestDaytimeSolarAltitudeThreshold:
         constraint = DaytimeConstraint(max_sun_altitude=-10.0)
         payload = json.loads(constraint.model_dump_json())
         assert payload == {
+            "status": "required",
             "type": "daytime",
             "twilight": "civil",
             "max_sun_altitude": -10.0,
