@@ -1082,7 +1082,7 @@ impl PyConstraint {
         if super::json_parser::carries_samples(&value) {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "samples are not part of a serialized constraint: attach them when \
-                 evaluating, with with_site_conditions(samples_json)",
+                 evaluating with with_site_conditions(samples_json) or with_sky_brightness(samples_json)",
             ));
         }
         let evaluator = parse_constraint_json(&value)?;
@@ -1124,6 +1124,26 @@ impl PyConstraint {
     /// the constraint without them.
     fn with_site_conditions(&self, samples_json: &str) -> PyResult<Self> {
         self.with_samples_for("site_conditions", samples_json)
+    }
+
+    /// Return a copy of this constraint evaluated against sky-brightness samples
+    ///
+    /// Args:
+    ///     samples_json (str): JSON array of samples, each with `valid_from`,
+    ///         `valid_until`, `band` and any of `sky_mag_arcsec2`,
+    ///         `sky_brightness`, `zodi_brightness`, `ra_deg`, `dec_deg`,
+    ///         `radius_deg`, `source`
+    ///
+    /// Returns:
+    ///     Constraint: A new constraint in which every `sky_background`
+    ///     constraint, at any depth, is judged against these samples. They
+    ///     replace any attached before. A constraint with no `sky_background`
+    ///     part is returned unchanged.
+    ///
+    /// The samples are used for evaluation only: `to_json` and `to_dict` give
+    /// the constraint without them.
+    fn with_sky_brightness(&self, samples_json: &str) -> PyResult<Self> {
+        self.with_samples_for("sky_background", samples_json)
     }
 
     /// Combine constraints with logical AND

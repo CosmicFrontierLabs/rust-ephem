@@ -12,6 +12,7 @@ use crate::constraints::orbit_pole::OrbitPoleConfig;
 use crate::constraints::orbit_ram::OrbitRamConfig;
 use crate::constraints::saa::SAAConfig;
 use crate::constraints::site_conditions::SiteConditionsConfig;
+use crate::constraints::sky_background::SkyBackgroundConfig;
 use crate::constraints::solar_roll::{default_panel_normal, SolarRollConfig};
 use crate::constraints::stray_light::StrayLightConfig;
 use crate::constraints::sun_proximity::SunProximityConfig;
@@ -193,6 +194,9 @@ enum ConstraintSpec {
         min_angle: f64,
         max_angle: Option<f64>,
     },
+    /// Sky surface-brightness limits against supplied samples.
+    #[serde(rename = "sky_background")]
+    SkyBackground(Box<SkyBackgroundConfig>),
     #[serde(rename = "bright_star")]
     BrightStar {
         stars: Vec<[f64; 2]>,
@@ -487,6 +491,14 @@ impl ConstraintSpec {
                 max_angle,
             }
             .to_evaluator()),
+            ConstraintSpec::SkyBackground(config) => {
+                config.validate().map_err(|message| {
+                    pyo3::exceptions::PyValueError::new_err(format!(
+                        "Invalid sky_background constraint: {message}"
+                    ))
+                })?;
+                Ok(config.to_evaluator())
+            }
             ConstraintSpec::BrightStar {
                 stars,
                 fov_radius,
@@ -531,7 +543,7 @@ impl ConstraintSpec {
 
 /// Constraint types whose limits are judged against samples that are not part
 /// of the serialized constraint: the caller attaches them when evaluating.
-pub(super) const SAMPLED_TYPES: [&str; 1] = ["site_conditions"];
+pub(super) const SAMPLED_TYPES: [&str; 2] = ["site_conditions", "sky_background"];
 
 fn is_sampled_node(object: &serde_json::Map<String, serde_json::Value>, types: &[&str]) -> bool {
     object

@@ -810,6 +810,7 @@ class Constraint:
             {"type": "daytime", "twilight": "civil"}
             {"type": "airmass", "max_airmass": 2.0}
             {"type": "moon_phase", "max_illumination": 0.5}
+            {"type": "sky_background", "band": "V", "min_sky_mag_arcsec2": 21.0}
             {"type": "saa", "polygon": [[-60, -20], [-30, -60], [0, -60], [0, -20]]}
             {"type": "site_conditions", "max_seeing_arcsec": 0.8}
             {"type": "alt_az", "min_altitude": 10.0}
@@ -1248,6 +1249,29 @@ class Constraint:
         Args:
             samples_json: JSON array of conditions, each with any of
                 ``seeing_arcsec``, ``transparency``, ``pwv_mm``, ``site``,
+                ``source``, ``valid_from`` and ``valid_until``
+
+        Returns:
+            A new Constraint
+
+        Raises:
+            ValueError: If the JSON is not an array of valid samples
+        """
+
+    def with_sky_brightness(self, samples_json: str) -> Constraint:
+        """
+        Return a copy of this constraint evaluated against sky-brightness samples.
+
+        Every ``sky_background`` constraint, at any depth of a combination, is
+        judged against the samples; they replace any attached before. A
+        constraint with no ``sky_background`` part is returned unchanged. The
+        samples are used for evaluation only and are left out of ``to_json``
+        and ``to_dict``.
+
+        Args:
+            samples_json: JSON array of sky brightness values, each with
+                ``band`` and any of ``sky_mag_arcsec2``, ``sky_brightness``,
+                ``zodi_brightness``, ``ra_deg``, ``dec_deg``, ``radius_deg``,
                 ``source``, ``valid_from`` and ``valid_until``
 
         Returns:

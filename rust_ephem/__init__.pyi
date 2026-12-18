@@ -169,8 +169,10 @@ from rust_ephem.constraints import (
 from rust_ephem.constraints import (
     SiteCondition as SiteCondition,
 )
+from rust_ephem.constraints import SiteConditionsConstraint as SiteConditionsConstraint
+from rust_ephem.constraints import SkyBackgroundConstraint as SkyBackgroundConstraint
 from rust_ephem.constraints import (
-    SiteConditionsConstraint as SiteConditionsConstraint,
+    SkyBrightness as SkyBrightness,
 )
 from rust_ephem.constraints import (
     SolarRollConstraint as SolarRollConstraint,
@@ -262,6 +264,8 @@ __all__ = [
     "SPICEEphemeris",
     "SiteCondition",
     "SiteConditionsConstraint",
+    "SkyBackgroundConstraint",
+    "SkyBrightness",
     "SolarRollConstraint",
     "StrayLightConstraint",
     "StrayLightStatus",

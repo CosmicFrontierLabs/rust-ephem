@@ -324,6 +324,33 @@ class RustConstraintMixin(BaseModel):
             conditions = [conditions]
         return self._attach_samples("site_conditions", tuple(conditions))
 
+    def with_sky_brightness(self, sky: SkyBrightness | Sequence[SkyBrightness]) -> Self:
+        """Return a copy of this constraint evaluated against ``sky``.
+
+        .. code-block:: python
+
+            now = SkyBrightness(band="V", sky_mag_arcsec2=21.6)
+            constraint.with_sky_brightness(now).in_constraint_batch(
+                ephemeris, ras, decs
+            )
+
+        Every :class:`SkyBackgroundConstraint` in the constraint, at any depth
+        of a combination, is judged against the sky brightness; it replaces
+        any attached before. A constraint with no sky-background limits is
+        returned as an unchanged copy.
+
+        The sky brightness is used for evaluation only. It is not a field of
+        the constraint and is never serialized, so limits can be stored and
+        loaded on their own and the sky supplied when evaluating.
+
+        Args:
+            sky: One :class:`SkyBrightness`, or several when the sky differs
+                between fields or changes over the evaluated period.
+        """
+        if isinstance(sky, SkyBrightness):
+            sky = [sky]
+        return self._attach_samples("sky_background", tuple(sky))
+
     def _attach_samples(self, kind: str, samples: tuple[object, ...]) -> Self:
         """A copy of the tree in which constraints of type ``kind`` hold ``samples``."""
         update: dict[str, object] = {}
@@ -2593,6 +2620,317 @@ class SolarRollConstraint(RustConstraintMixin):
         return self
 
 
+class SkyBrightness(BaseModel):
+    """The surface brightness of the sky in one band.
+
+    Give the band and the values a constraint's limits need, and pass the
+    result to :meth:`~RustConstraintMixin.with_sky_brightness` to evaluate a
+    constraint against it:
+
+    .. code-block:: python
+
+        now = SkyBrightness(band="V", sky_mag_arcsec2=21.6)
+
+    With no validity period and no direction it holds for every evaluated
+    time and target, which is what evaluating against the current sky needs.
+
+    **A sky that differs between fields or changes over time.** ``ra_deg``,
+    ``dec_deg`` and ``radius_deg`` limit a value to targets within that
+    radius of the direction. ``valid_from`` and ``valid_until`` limit it to
+    the half-open interval ``valid_from <= t < valid_until``; either may be
+    given alone. Where more than one value applies, the one whose
+    ``valid_from`` is latest is used, and one with no ``valid_from`` yields to
+    any that has one; that makes an undated value a baseline that dated
+    measurements override while they are valid.
+
+    Attributes:
+        band: Observing band the values are in. Compared exactly with the
+            constraint's ``band``; a value in another band is ignored.
+        sky_mag_arcsec2: Total sky surface brightness in mag/arcsec². Used by
+            the ``min_sky_mag_arcsec2`` limit.
+        sky_brightness: Total sky surface brightness in the constraint's
+            ``brightness_unit``. The numerator of the zodiacal ratio.
+        zodi_brightness: Zodiacal-light surface brightness in the constraint's
+            ``brightness_unit``. The denominator of the zodiacal ratio when the
+            constraint's ``zodi_reference`` is ``"sample"``.
+        ra_deg: Right ascension of the direction the value describes (ICRS
+            degrees), optional
+        dec_deg: Declination of that direction (ICRS degrees), optional
+        radius_deg: Angular radius within which the value applies, optional.
+            ``ra_deg``, ``dec_deg`` and ``radius_deg`` are given together;
+            without them the value applies to every direction.
+        source: "measured", "forecast" or "model", optional. Carried for the
+            caller; it does not affect evaluation.
+        valid_from: Start of validity (inclusive), optional. Must be
+            timezone-aware.
+        valid_until: End of validity (exclusive), optional. Must be
+            timezone-aware and later than ``valid_from``.
+    """
+
+    valid_from: AwareDatetime | None = Field(
+        default=None,
+        description="Start of validity (inclusive), timezone-aware; "
+        "omitted, the sample has always been valid",
+    )
+    valid_until: AwareDatetime | None = Field(
+        default=None,
+        description="End of validity (exclusive), timezone-aware; "
+        "omitted, the sample never expires",
+    )
+    band: str = Field(..., min_length=1, description="Observing band of the values")
+    sky_mag_arcsec2: float | None = Field(
+        default=None,
+        allow_inf_nan=False,
+        description="Total sky surface brightness in mag/arcsec^2",
+    )
+    sky_brightness: float | None = Field(
+        default=None,
+        ge=0.0,
+        allow_inf_nan=False,
+        description="Total sky surface brightness in the constraint's brightness_unit",
+    )
+    zodi_brightness: float | None = Field(
+        default=None,
+        ge=0.0,
+        allow_inf_nan=False,
+        description="Zodiacal-light surface brightness in the constraint's "
+        "brightness_unit",
+    )
+    ra_deg: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=360.0,
+        description="Right ascension of the sampled direction in degrees",
+    )
+    dec_deg: float | None = Field(
+        default=None,
+        ge=-90.0,
+        le=90.0,
+        description="Declination of the sampled direction in degrees",
+    )
+    radius_deg: float | None = Field(
+        default=None,
+        gt=0.0,
+        le=180.0,
+        description="Angular radius in degrees within which the sample applies",
+    )
+    source: Literal["measured", "forecast", "model"] | None = Field(
+        default=None,
+        description="Whether the sample was measured, forecast or modelled",
+    )
+
+    @model_validator(mode="after")
+    def validate_sample(self) -> SkyBrightness:
+        if not self.band.strip():
+            raise ValueError("band must not be empty")
+        # Compared as instants. Two datetimes that share a tzinfo object are
+        # compared by Python on their wall-clock fields, ignoring ``fold``, so
+        # a period across the end of daylight saving time would otherwise look
+        # reversed (and a reversed one valid).
+        if (
+            self.valid_from is not None
+            and self.valid_until is not None
+            and self.valid_until.astimezone(timezone.utc)
+            <= self.valid_from.astimezone(timezone.utc)
+        ):
+            raise ValueError("valid_until must be later than valid_from")
+        if (
+            self.sky_mag_arcsec2 is None
+            and self.sky_brightness is None
+            and self.zodi_brightness is None
+        ):
+            raise ValueError(
+                "at least one of sky_mag_arcsec2, sky_brightness or "
+                "zodi_brightness is required"
+            )
+        direction = (self.ra_deg, self.dec_deg, self.radius_deg)
+        if any(v is not None for v in direction) and any(v is None for v in direction):
+            raise ValueError("ra_deg, dec_deg and radius_deg must be given together")
+        return self
+
+
+class SkyBackgroundConstraint(RustConstraintMixin):
+    """Sky-background constraint: a maximum tolerable sky brightness
+
+    Limits an observation by the surface brightness of the sky in one band.
+    Two kinds of limit are supported, alone or together:
+
+    * ``min_sky_mag_arcsec2``: the sky may be no brighter than this many
+      mag/arcsec². Larger magnitudes are fainter, so the limit is met when the
+      sky's magnitude is **greater than or equal to** it: with a limit of 21,
+      skies of 21 and 22 mag/arcsec² pass and 20 fails.
+    * ``max_zodi_ratio``: the sky may be at most this multiple of a zodiacal
+      reference. The limit is met when the ratio is **less than or equal to**
+      it: with a limit of 2, ratios of 1.5 and 2.0 pass and 2.5 fails.
+
+    The two inequalities run in opposite directions because magnitudes
+    decrease as brightness increases.
+
+    **Supplying the sky brightness.** The constraint holds limits only. Give
+    it the sky to judge them against with :meth:`with_sky_brightness`:
+
+    .. code-block:: python
+
+        limits = SkyBackgroundConstraint(band="V", min_sky_mag_arcsec2=21.0)
+        now = SkyBrightness(band="V", sky_mag_arcsec2=21.6)
+        limits.with_sky_brightness(now).evaluate(ephemeris, ra, dec)
+
+    The method is available on every constraint, so the limits can be one
+    part of a combination, stored and loaded as JSON or TOML, and given the
+    sky afterwards: ``(limits | sun).with_sky_brightness(now)``. The sky
+    brightness is never serialized. The library does not model sky brightness
+    here; for a library-calculated scattered-light to zodiacal ratio see
+    :class:`StrayLightConstraint`.
+
+    **The ratio.** ``ratio = sky_brightness / zodiacal reference``, a ratio of
+    linear surface brightnesses in the same band and the same unit.
+
+    * *Numerator*: ``sky_brightness``. It is the total sky surface brightness
+      in the band from every contribution the caller measured or modelled,
+      the zodiacal light itself included, so the ratio is 1 when the sky is
+      purely zodiacal.
+    * *Denominator*: set by ``zodi_reference``. ``"sample"`` (the default)
+      takes ``zodi_brightness`` from the supplied :class:`SkyBrightness`, so
+      the reference can follow direction and time. ``"constant"`` uses
+      ``zodi_reference_brightness`` for every direction and time.
+    * *Unit*: ``brightness_unit`` names the linear unit shared by
+      ``sky_brightness``, ``zodi_brightness`` and ``zodi_reference_brightness``,
+      for example ``"MJy/sr"``. It is required with ``max_zodi_ratio``, is
+      carried through serialization, and is not converted: the caller keeps
+      the three values in that one unit.
+
+    Nothing is converted between the two limits either: the magnitude limit
+    reads ``sky_mag_arcsec2`` and the ratio reads the linear values.
+
+    **A limit with no value.** If a limit is set and, for an evaluated target
+    and time, no supplied value in the band provides what it needs, or the
+    zodiacal reference is zero, evaluating raises ``ValueError`` naming what
+    is missing. A violation therefore always means the sky brightness was
+    supplied and was too bright. Set ``without_samples="pass"`` to have the
+    constraint pass instead when no sky brightness at all was supplied;
+    ``sky_background_bypassed`` in ``constraint_values`` is then 1.
+
+    **Reported values.** ``constraint_values`` on a result holds the values
+    that were used: ``sky_mag_arcsec2``, ``sky_brightness``,
+    ``zodi_brightness`` and ``sky_zodi_ratio``, NaN for a value that no limit
+    needs and nothing supplies.
+
+    A sky that differs between fields or changes over a night, and baselines,
+    are described on :class:`SkyBrightness`. The constraint depends on the
+    target only when a supplied value carries a direction.
+
+    Attributes:
+        type: Always "sky_background"
+        band: Observing band the limits are stated in
+        min_sky_mag_arcsec2: Sky no brighter than this, in mag/arcsec², optional
+        max_zodi_ratio: Largest sky / zodiacal-reference ratio, optional
+        zodi_reference: "sample" or "constant": where the denominator comes from
+        zodi_reference_brightness: The constant reference, in ``brightness_unit``
+        brightness_unit: Linear surface-brightness unit of the ratio's inputs
+        without_samples: ``"raise"`` (default) or ``"pass"``: what evaluating
+            does when no sky brightness at all was supplied
+    """
+
+    type: Literal["sky_background"] = "sky_background"
+    band: str = Field(
+        ..., min_length=1, description="Observing band the limits are stated in"
+    )
+    min_sky_mag_arcsec2: float | None = Field(
+        default=None,
+        allow_inf_nan=False,
+        description="Sky no brighter than this many mag/arcsec^2: met when the "
+        "sky magnitude is greater than or equal to it",
+    )
+    max_zodi_ratio: float | None = Field(
+        default=None,
+        gt=0.0,
+        allow_inf_nan=False,
+        description="Largest allowed ratio of sky brightness to the zodiacal "
+        "reference (inclusive)",
+    )
+    zodi_reference: Literal["sample", "constant"] = Field(
+        default="sample",
+        description="Zodiacal reference: 'sample' takes zodi_brightness from the "
+        "sample in force, 'constant' uses zodi_reference_brightness",
+    )
+    zodi_reference_brightness: float | None = Field(
+        default=None,
+        ge=0.0,
+        allow_inf_nan=False,
+        description="Constant zodiacal reference brightness in brightness_unit",
+    )
+    brightness_unit: str | None = Field(
+        default=None,
+        description="Linear surface-brightness unit of sky_brightness, "
+        "zodi_brightness and zodi_reference_brightness, e.g. 'MJy/sr'",
+    )
+    without_samples: Literal["raise", "pass"] = Field(
+        default="raise",
+        description="What evaluating does when no samples at all were supplied: "
+        "'raise' an error, or 'pass' to bypass the limits",
+    )
+    # Sky brightness attached by with_sky_brightness. Not a field: it is
+    # supplied when evaluating and never serialized.
+    _samples: tuple[SkyBrightness, ...] = PrivateAttr(default=())
+
+    @property
+    def samples(self) -> tuple[SkyBrightness, ...]:
+        """The sky brightness attached for evaluation; empty until
+        :meth:`with_sky_brightness` supplies it. Not serialized."""
+        return self._samples
+
+    def _take_samples(self, kind: str, samples: tuple[object, ...]) -> None:
+        if kind == "sky_background":
+            self._samples = tuple(
+                SkyBrightness.model_validate(sample) for sample in samples
+            )
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_stored_samples(cls, data: object) -> object:
+        if isinstance(data, dict) and "samples" in data:
+            raise ValueError(
+                "samples are not part of the constraint: supply measured or "
+                "modelled sky brightness when evaluating, with "
+                "with_sky_brightness(samples)"
+            )
+        return data
+
+    @model_serializer(mode="wrap")
+    def _serialize(
+        self, handler: SerializerFunctionWrapHandler, info: SerializationInfo
+    ) -> dict[str, object]:
+        data: dict[str, object] = handler(self)
+        # Only the hand-off to the native evaluator carries the samples.
+        if info.context is not None and info.context.get("rust_ephem_with_samples"):
+            data["samples"] = [
+                sample.model_dump(mode="json", exclude_none=True)
+                for sample in self._samples
+            ]
+        return data
+
+    @model_validator(mode="after")
+    def validate_limits(self) -> SkyBackgroundConstraint:
+        if not self.band.strip():
+            raise ValueError("band must not be empty")
+        if self.min_sky_mag_arcsec2 is None and self.max_zodi_ratio is None:
+            raise ValueError(
+                "at least one of min_sky_mag_arcsec2 or max_zodi_ratio is required"
+            )
+        if self.max_zodi_ratio is not None:
+            if self.brightness_unit is None or not self.brightness_unit.strip():
+                raise ValueError("brightness_unit is required with max_zodi_ratio")
+            if (
+                self.zodi_reference == "constant"
+                and self.zodi_reference_brightness is None
+            ):
+                raise ValueError(
+                    "zodi_reference_brightness is required when zodi_reference "
+                    "is 'constant'"
+                )
+        return self
+
+
 class OrbitRamConstraint(RustConstraintMixin):
     """Orbit RAM direction constraint
 
@@ -3104,6 +3442,7 @@ ConstraintConfig = (
     | SolarRollConstraint
     | StrayLightConstraint
     | OrbitRamConstraint
+    | SkyBackgroundConstraint
     | OrbitPoleConstraint
     | SAAConstraint
     | SiteConditionsConstraint

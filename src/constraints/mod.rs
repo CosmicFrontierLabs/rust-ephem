@@ -33,6 +33,7 @@ pub mod orbit_pole;
 pub mod orbit_ram;
 pub mod saa;
 pub mod site_conditions;
+pub mod sky_background;
 pub mod solar_roll;
 pub mod stray_light;
 pub mod sun_proximity;
