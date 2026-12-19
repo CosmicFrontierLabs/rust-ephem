@@ -33,13 +33,14 @@ pub fn gnomonic_project(
 
 /// Transform tangent-plane (east, north) offsets to instrument (u, v) at a given roll.
 ///
-/// Convention: at roll = 0°, u = east and v = north.  Roll is the position angle
-/// of instrument +v from north, measured east of north.
+/// Right-handed roll about the boresight turns +u (body +Y) from east toward
+/// north and +v (body +Z) from north toward west. Project the sky offset onto
+/// these rotated axes, applying the inverse rotation to its coordinates.
 #[inline]
 pub fn to_instrument(east: f64, north: f64, sin_roll: f64, cos_roll: f64) -> (f64, f64) {
     (
-        east * cos_roll - north * sin_roll,
-        east * sin_roll + north * cos_roll,
+        east * cos_roll + north * sin_roll,
+        north * cos_roll - east * sin_roll,
     )
 }
 

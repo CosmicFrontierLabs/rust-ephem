@@ -151,20 +151,14 @@ class TestPolygonFovFixedRoll:
     def test_star_inside_polygon_at_roll_90(
         self, tle_ephem: rust_ephem.TLEEphemeris
     ) -> None:
-        # At roll=90°: u = north, v = -east (per convention).
-        # A star 0.10° east of target maps to u≈0.10° at roll=0 but u≈0° at roll=90°.
-        # At roll=90°, a star 0.10° north maps to u=0° (v), v=0.10° — inside the polygon.
-        # We construct a star slightly north of the target so it's in the box at roll=90.
-        star_dec = 6.0
-        target_dec = 5.9  # star is 0.1° north of target → v≈0.1° < 0.15° → inside
-        star_ra = 60.0
-        target_ra = star_ra  # same RA → delta_ra = 0
+        # At +90° the +v axis points west. The star must be west of the target.
         c = rust_ephem.Constraint.bright_star(
-            stars=[(star_ra, star_dec)],
-            fov_polygon=_POLYGON,
+            stars=[(60.0, 0.0)],
+            fov_polygon=[(-0.05, 0.1), (0.05, 0.1), (0.05, 0.3), (-0.05, 0.3)],
             roll_deg=90.0,
         )
-        assert _is_violated(c, tle_ephem, target_ra, target_dec)
+        assert _is_violated(c, tle_ephem, 60.2, 0.0)
+        assert not _is_violated(c, tle_ephem, 59.8, 0.0)
 
     def test_pydantic_polygon_fixed_roll_evaluates(
         self, tle_ephem: rust_ephem.TLEEphemeris
@@ -194,7 +188,7 @@ class TestPolygonFovTargetRollCompoundTree:
 
     # Star 0.20° east of target (u-only offset at roll=0): inside the
     # ±0.25° u / ±0.15° v box at roll=0 (u≈0.20 < 0.25), but rotates outside
-    # at roll=90 (u≈0 but v≈0.20 > 0.15).
+    # at roll=90 (u≈0 but v≈-0.20 < -0.15).
     _TARGET_RA, _TARGET_DEC = 80.0, 10.0
 
     def _star(self) -> tuple[float, float]:
@@ -315,12 +309,9 @@ class TestRollSweep:
     def test_star_in_only_some_rolls_not_violated(
         self, tle_ephem: rust_ephem.TLEEphemeris
     ) -> None:
-        # Place a star 0.20° east (just outside u-limit of ±0.25°, inside at roll=0 east).
-        # Actually put it *inside* at roll=0 but outside at roll=90. The sweep should
-        # find a clear roll → not violated.
         # Star 0.15° north and 0.30° east of target:
         #   roll=0: u=0.30°, v=0.15° — u > 0.25° → outside
-        #   roll=90: u=-0.15°, v=0.30° — v > 0.15° → outside
+        #   roll=90: u=0.15°, v=-0.30° — v < -0.15° → outside
         # Since neither at roll=0 nor roll=90 is it inside, definitely not violated.
         target_ra, target_dec = 80.0, 10.0
         star_ra = _offset_ra(target_ra, target_dec, 0.30)

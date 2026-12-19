@@ -5,6 +5,7 @@ use super::core::EvaluationRoll;
 /// FoV is defined either as a circle (radius around boresight) or a polygon
 /// in instrument frame coordinates that rotates with spacecraft roll.
 use super::core::{ConstraintConfig, ConstraintEvaluator, ConstraintResult};
+use super::fov_polygon::to_instrument;
 use crate::utils::parallel::should_parallelize;
 use chrono::{DateTime, Utc};
 use ndarray::Array2;
@@ -26,7 +27,7 @@ pub struct BrightStarConfig {
     /// Polygon FoV vertices in instrument frame (u_deg, v_deg), mutually exclusive with fov_radius.
     /// At roll=0, +u points east and +v points north on the sky.
     pub fov_polygon: Option<Vec<[f64; 2]>>,
-    /// Roll angle in degrees (position angle of instrument +v from north, east of north).
+    /// Right-handed spacecraft roll about the boresight in degrees (+u turns east to north).
     /// None means sweep all rolls: violated only if every roll has a star in the FoV.
     pub roll_deg: Option<f64>,
 }
@@ -201,21 +202,6 @@ impl BrightStarEvaluator {
 
     // ── Polygon helpers ───────────────────────────────────────────────────────
 
-    /// Transform tangent-plane (east, north) offsets to instrument (u, v) at the given roll.
-    ///
-    /// Convention: at roll=0, u=east and v=north.  Roll is position angle of instrument
-    /// +v from north, measured east of north.
-    ///
-    ///   u = east * cos(roll) - north * sin(roll)
-    ///   v = east * sin(roll) + north * cos(roll)
-    #[inline]
-    fn to_instrument(east: f64, north: f64, sin_roll: f64, cos_roll: f64) -> (f64, f64) {
-        (
-            east * cos_roll - north * sin_roll,
-            east * sin_roll + north * cos_roll,
-        )
-    }
-
     /// Ray-casting point-in-polygon test for (u, v) against `vertices` (both in degrees).
     fn point_in_polygon(u: f64, v: f64, vertices: &[[f64; 2]]) -> bool {
         let n = vertices.len();
@@ -329,7 +315,7 @@ impl BrightStarEvaluator {
                 if let Some(&roll) = roll_rad.as_ref() {
                     let (sin_roll, cos_roll) = roll.sin_cos();
                     nearby.iter().any(|&(east, north)| {
-                        let (u, v) = Self::to_instrument(east, north, sin_roll, cos_roll);
+                        let (u, v) = to_instrument(east, north, sin_roll, cos_roll);
                         Self::point_in_polygon(u.to_degrees(), v.to_degrees(), vertices)
                     })
                 } else {
@@ -341,7 +327,7 @@ impl BrightStarEvaluator {
                         let roll = step as f64 * roll_step;
                         let (sin_roll, cos_roll) = roll.sin_cos();
                         let any_blocked = nearby.iter().any(|&(east, north)| {
-                            let (u, v) = Self::to_instrument(east, north, sin_roll, cos_roll);
+                            let (u, v) = to_instrument(east, north, sin_roll, cos_roll);
                             Self::point_in_polygon(u.to_degrees(), v.to_degrees(), vertices)
                         });
                         if !any_blocked {
@@ -591,7 +577,7 @@ impl ConstraintEvaluator for BrightStarEvaluator {
                     offsets.len(),
                     |i| {
                         offsets[i - first].iter().any(|&(east, north)| {
-                            let (u, v) = Self::to_instrument(east, north, sr, cr);
+                            let (u, v) = to_instrument(east, north, sr, cr);
                             Self::point_in_polygon(u.to_degrees(), v.to_degrees(), vertices)
                         })
                     },
@@ -728,7 +714,7 @@ impl ConstraintEvaluator for BrightStarEvaluator {
             }
             for &(sin_roll, cos_roll) in &roll_table {
                 let any_blocked = nearby.iter().any(|&(east, north)| {
-                    let (u, v) = Self::to_instrument(east, north, sin_roll, cos_roll);
+                    let (u, v) = to_instrument(east, north, sin_roll, cos_roll);
                     Self::point_in_polygon(u.to_degrees(), v.to_degrees(), vertices)
                 });
                 if !any_blocked {
@@ -791,7 +777,7 @@ impl ConstraintEvaluator for BrightStarEvaluator {
             let nearby =
                 self.nearby_tangent_offsets(target_unit, target_ra_rad, sin_tdec, cos_tdec);
             nearby.iter().any(|&(east, north)| {
-                let (u, v) = Self::to_instrument(east, north, sin_roll, cos_roll);
+                let (u, v) = to_instrument(east, north, sin_roll, cos_roll);
                 Self::point_in_polygon(u.to_degrees(), v.to_degrees(), vertices)
             })
         });
@@ -849,7 +835,7 @@ impl ConstraintEvaluator for BrightStarEvaluator {
             let nearby =
                 self.nearby_tangent_offsets([ux, uy, uz], target_ra_rad, sin_tdec, cos_tdec);
             nearby.iter().any(|&(east, north)| {
-                let (u, v) = Self::to_instrument(east, north, sin_roll, cos_roll);
+                let (u, v) = to_instrument(east, north, sin_roll, cos_roll);
                 Self::point_in_polygon(u.to_degrees(), v.to_degrees(), vertices)
             })
         }))
@@ -896,7 +882,7 @@ impl ConstraintEvaluator for BrightStarEvaluator {
                         cos_tdec,
                     );
                     nearby.iter().any(|&(east, north)| {
-                        let (u, v) = Self::to_instrument(east, north, sin_roll, cos_roll);
+                        let (u, v) = to_instrument(east, north, sin_roll, cos_roll);
                         Self::point_in_polygon(u.to_degrees(), v.to_degrees(), vertices)
                     })
                 }))
@@ -934,7 +920,7 @@ impl ConstraintEvaluator for BrightStarEvaluator {
                     }
                     for &(sin_roll, cos_roll) in &roll_table {
                         let any_blocked = nearby.iter().any(|&(east, north)| {
-                            let (u, v) = Self::to_instrument(east, north, sin_roll, cos_roll);
+                            let (u, v) = to_instrument(east, north, sin_roll, cos_roll);
                             Self::point_in_polygon(u.to_degrees(), v.to_degrees(), vertices)
                         });
                         if !any_blocked {

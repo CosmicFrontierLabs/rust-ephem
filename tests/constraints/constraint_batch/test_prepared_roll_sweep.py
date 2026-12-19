@@ -168,6 +168,35 @@ def test_prepared_geometry_across_chunk_boundary(ensure_planetary_data: None) ->
     )
 
 
+@pytest.mark.parametrize("source", ["star", "body"])
+def test_polygon_and_solar_panel_share_roll(
+    sweep_ephemeris: GroundEphemeris, source: str
+) -> None:
+    # Place the Sun and a synthetic star 0.5° due north of the target.
+    ra = float(sweep_ephemeris.sun_ra_deg[0])
+    dec = float(sweep_ephemeris.sun_dec_deg[0]) - 0.5
+    box = [(0.4, -0.05), (0.6, -0.05), (0.6, 0.05), (0.4, 0.05)]
+    polygon = (
+        BrightStarConstraint(stars=[(ra, dec + 0.5)], fov_polygon=box)
+        if source == "star"
+        else BodyConstraint(body="Sun", fov_polygon=box)
+    )
+    solar = SolarRollConstraint(tolerance_deg=2)
+
+    # At +90° both the panel (+Y) and the off-axis box (+u) point north.
+    for constraint, expected in [(solar, [False, True]), (polygon, [True, False])]:
+        mask = constraint.in_constraint_batch(
+            sweep_ephemeris, [ra, ra], [dec, dec], indices=[0], target_rolls=[90, 270]
+        )
+        np.testing.assert_array_equal(mask[:, 0], expected)
+
+    # The only sampled roll allowed by the panel puts the source in the box.
+    combined = (solar | polygon).in_constraint_batch(
+        sweep_ephemeris, [ra], [dec], indices=[0], n_roll_samples=4
+    )
+    assert combined[0, 0]
+
+
 def test_coupled_constraints_cannot_choose_different_rolls(
     sweep_ephemeris: GroundEphemeris,
 ) -> None:

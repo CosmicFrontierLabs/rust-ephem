@@ -493,7 +493,7 @@ class Constraint:
             max_angle: Maximum allowed angular separation in degrees (circle mode only)
             fov_polygon: Polygon FoV as (u_deg, v_deg) vertices in the instrument frame.
                 At roll=0, +u points east and +v points north. Mutually exclusive with min_angle.
-            roll_deg: Position angle of instrument +v from north (degrees east of north).
+            roll_deg: Right-handed spacecraft roll in degrees (+u turns east to north).
                 Only used with fov_polygon. None sweeps all roll angles: violated only when
                 every roll has the body inside the polygon.
 
@@ -525,7 +525,7 @@ class Constraint:
             fov_polygon: Polygon FoV vertices in instrument frame (u_deg, v_deg).
                 At roll=0, +u points east and +v points north. Mutually exclusive
                 with fov_radius.
-            roll_deg: Position angle (degrees east of north) of the instrument +v axis.
+            roll_deg: Right-handed spacecraft roll in degrees (+u turns east to north).
                 Only valid with fov_polygon. When None (default), all roll angles are
                 swept and the constraint is violated only if every roll has a star inside
                 the FoV.
