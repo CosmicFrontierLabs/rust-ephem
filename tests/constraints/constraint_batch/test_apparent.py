@@ -161,6 +161,93 @@ def test_apparent_batch_equals_elementwise(spacecraft: Any, fixed_roll: bool) ->
         np.testing.assert_array_equal(grid[:, column], paired)
 
 
+def test_apparent_roll_grid_matches_individual_evaluations(spacecraft: Any) -> None:
+    """Keep the roll paired with its target across repeated, off-grid columns."""
+    ras, decs = targets(18)
+    ras[:6], decs[:6] = 201.2, -43.0
+    rolls = [float(i * 47 % 360) for i in range(len(ras))]
+    rolls[-1] = rolls[0]
+    times = [
+        spacecraft.timestamp[i] + timedelta(seconds=73) for i in [210, 3, 210, 100]
+    ]
+    earth = re.BodyConstraint(body="Earth", min_angle=45, max_angle=115)
+    polygon = re.BodyConstraint(
+        body="Earth",
+        fov_polygon=[(-35, -25), (40, -10), (25, 40), (-20, 35)],
+        roll_deg=18,
+    )
+    solar = re.SolarRollConstraint(
+        tolerance_deg=75, roll_deg=37, panel_normal=(0, 0, 1)
+    )
+    offset = re.BoresightOffsetConstraint(
+        constraint=solar, pitch_deg=25, yaw_deg=13, roll_deg=23, roll_clockwise=True
+    )
+    for rule in (earth, polygon, solar, offset, earth | solar, re.EclipseConstraint()):
+        mask = rule.in_constraint_batch(
+            spacecraft,
+            list(ras),
+            list(decs),
+            times=times,
+            target_rolls=rolls,
+            apparent=True,
+        )
+        # evaluate() builds time intervals, so give it chronological
+        # samples and restore the requested order, including duplicates.
+        chronological = sorted(set(times))
+        expected = [
+            rule.evaluate(
+                spacecraft,
+                float(ra),
+                float(dec),
+                times=chronological,
+                target_roll=roll,
+                apparent=True,
+            ).constraint_array
+            for ra, dec, roll in zip(ras, decs, rolls)
+        ]
+        columns = [chronological.index(t) for t in times]
+        np.testing.assert_array_equal(mask, np.asarray(expected)[:, columns])
+        counts = rule.violated_count(
+            spacecraft, ras, decs, times=times, target_rolls=rolls, apparent=True
+        )
+        np.testing.assert_array_equal(counts, mask.sum(axis=1))
+
+
+def test_apparent_free_roll_keeps_the_sweep_coordinated(spacecraft: Any) -> None:
+    """The column fallback must use each selected sample and one shared roll."""
+    rule = re.SolarRollConstraint(tolerance_deg=30) | re.SunConstraint(
+        min_angle=65
+    ).boresight_offset(pitch_deg=40)
+    ras, decs = targets(12)
+    indices = [62, 3, 197, 62]
+    args = (spacecraft, list(ras), list(decs))
+    swept = rule.in_constraint_batch(
+        *args, indices=indices, n_roll_samples=8, apparent=True
+    )
+    fixed = [
+        rule.in_constraint_batch(
+            *args, indices=indices, target_rolls=[45.0 * i] * len(ras), apparent=True
+        )
+        for i in range(8)
+    ]
+    np.testing.assert_array_equal(swept, np.logical_and.reduce(fixed))
+
+    # A missing elementwise roll still needs the same coordinated sweep.
+    rolls = [None, 45.0, None, 90.0]
+    mixed = rule.in_constraint_elementwise(
+        spacecraft,
+        ras[:4],
+        decs[:4],
+        times=[spacecraft.timestamp[i] for i in indices],
+        target_rolls=rolls,
+        n_roll_samples=8,
+        apparent=True,
+    )
+    np.testing.assert_array_equal(
+        mixed, [swept[0, 0], fixed[1][1, 1], swept[2, 2], fixed[2][3, 3]]
+    )
+
+
 def test_apparent_changes_a_boundary_case(spacecraft: Any) -> None:
     """A target a few arcseconds inside the geometric limit flips when the
     apparent angle is used, and only then."""
@@ -317,7 +404,7 @@ def test_apparent_body_constraint_matches_astropy(spacecraft: Any) -> None:
     ).constraint_values[key]
     assert np.abs(geometric - expected).max() > 5 / 3600
 
-    # In a tree, the grid falls back to correcting targets per time and agrees.
+    # The circular body and Sun kernels both correct the catalogue targets.
     tree = constraint | re.SunConstraint(min_angle=60)
     times = list(spacecraft.timestamp[::40])
     grid = tree.in_constraint_batch(

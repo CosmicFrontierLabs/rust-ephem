@@ -267,6 +267,7 @@ impl BoresightOffsetEvaluator {
         target_ras: &[f64],
         target_decs: &[f64],
         time_indices: Option<&[usize]>,
+        rolls: Option<&[Option<f64>]>,
     ) -> PyResult<(Vec<f64>, Vec<f64>)> {
         if target_ras.len() != target_decs.len() {
             return Err(pyo3::exceptions::PyValueError::new_err(
@@ -314,6 +315,9 @@ impl BoresightOffsetEvaluator {
                     sun_positions[[indices[i], 2]] - observer_positions[[indices[i], 2]],
                 ],
             };
+            let params = rolls
+                .and_then(|r| r[i])
+                .map_or(params, |roll| self.rotation_params_at_candidate_roll(roll));
             let rotated =
                 self.rotated_target_for_time_with_params(&target_unit, &sun_rel, params)?;
             let (ra, dec) = Self::unit_vector_to_radec(&rotated);
@@ -456,6 +460,21 @@ impl BoresightOffsetEvaluator {
 }
 
 impl ConstraintEvaluator for BoresightOffsetEvaluator {
+    fn mask_diagonal(
+        &self,
+        ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
+        ras: &[f64],
+        decs: &[f64],
+        indices: Option<&[usize]>,
+        rolls: Option<&[Option<f64>]>,
+    ) -> PyResult<Option<Vec<bool>>> {
+        // Rotate each apparent direction by its mounting and spacecraft roll,
+        // then forward the spacecraft roll unchanged to the inner rule.
+        let (ras, decs) = self.rotated_diagonal_radec(ephemeris, ras, decs, indices, rolls)?;
+        self.constraint
+            .mask_diagonal(ephemeris, &ras, &decs, indices, rolls)
+    }
+
     fn evaluate_diagonal(
         &self,
         ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
@@ -463,7 +482,7 @@ impl ConstraintEvaluator for BoresightOffsetEvaluator {
         decs: &[f64],
         indices: Option<&[usize]>,
     ) -> PyResult<DiagonalEvaluation> {
-        let (ras, decs) = self.rotated_diagonal_radec(ephemeris, ras, decs, indices)?;
+        let (ras, decs) = self.rotated_diagonal_radec(ephemeris, ras, decs, indices, None)?;
         self.constraint
             .evaluate_diagonal(ephemeris, &ras, &decs, indices)
     }

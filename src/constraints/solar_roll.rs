@@ -241,6 +241,12 @@ impl SolarRollEvaluator {
         })
     }
 
+    fn violates_roll(&self, target: &[f64; 3], sun: &[f64; 3], roll: f64) -> bool {
+        !roll_is_unconstrained(target, sun, self.panel_normal)
+            && circular_diff_deg(roll, solar_optimal_roll_deg(target, sun, self.panel_normal))
+                > self.tolerance_deg
+    }
+
     fn fixed_roll_mask(
         &self,
         ephemeris: &dyn EphemerisBase,
@@ -256,13 +262,7 @@ impl SolarRollEvaluator {
             .map(|(&ra, &dec)| radec_to_unit(ra, dec))
             .collect();
         let shape = (targets.len(), suns.len());
-        let exact = |i: usize, t: usize| {
-            !roll_is_unconstrained(&targets[i], &suns[t], self.panel_normal)
-                && circular_diff_deg(
-                    roll,
-                    solar_optimal_roll_deg(&targets[i], &suns[t], self.panel_normal),
-                ) > self.tolerance_deg
-        };
+        let exact = |i: usize, t: usize| self.violates_roll(&targets[i], &suns[t], roll);
         if roll.abs() <= 360.0
             && (0.0..=180.0).contains(&self.tolerance_deg)
             && self.panel_normal.iter().all(|v| v.is_finite())
@@ -308,6 +308,26 @@ impl SolarRollEvaluator {
 }
 
 impl ConstraintEvaluator for SolarRollEvaluator {
+    fn mask_diagonal(
+        &self,
+        ephemeris: &dyn EphemerisBase,
+        ras: &[f64],
+        decs: &[f64],
+        indices: Option<&[usize]>,
+        rolls: Option<&[Option<f64>]>,
+    ) -> PyResult<Option<Vec<bool>>> {
+        let rows = super::diagonal::time_indices(ephemeris, ras, decs, indices)?;
+        let suns = Self::sun_units(ephemeris, None)?;
+        Ok(Some(super::diagonal::each_element(rows.len(), |i| {
+            rolls
+                .and_then(|r| r[i])
+                .or(self.roll_deg)
+                .is_some_and(|roll| {
+                    self.violates_roll(&radec_to_unit(ras[i], decs[i]), &suns[rows[i]], roll)
+                })
+        })))
+    }
+
     fn prepare_attributed_roll_sweep<'a>(
         &'a self,
         ephemeris: &'a dyn crate::ephemeris::ephemeris_common::EphemerisBase,
