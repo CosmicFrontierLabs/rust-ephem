@@ -1592,6 +1592,35 @@ def constraint(table: PointSourceTransmittance) -> StrayLightConstraint:
     )
 
 
+def test_apparent_mixed_roll_grid(
+    constraint: StrayLightConstraint, ephem: Any, sample: tuple[Array, Array, Any]
+) -> None:
+    """An expensive child must receive the right rolls after short-circuiting."""
+    ras, decs = (a[:24].tolist() for a in sample[:2])
+    rolls = np.linspace(0, 360, len(ras), endpoint=False).tolist()
+    rows = [600, 0, 1200, 250, 600]
+    rule = (
+        constraint
+        | re.BodyConstraint(body="Earth", min_angle=20)
+        | re.SolarRollConstraint(tolerance_deg=100)
+        | re.SunConstraint(min_angle=30).boresight_offset(pitch_deg=35)
+    )
+    grid = rule.in_constraint_batch(
+        ephem, ras, decs, indices=rows, target_rolls=rolls, apparent=True
+    )
+    for column, row in enumerate(rows):
+        paired = rule.in_constraint_elementwise(
+            ephem,
+            ras,
+            decs,
+            times=[ephem.timestamp[row]] * len(ras),
+            target_rolls=rolls,
+            apparent=True,
+        )
+        np.testing.assert_array_equal(grid[:, column], paired)
+    assert grid.any() and not grid.all()
+
+
 def test_batch_grid_matches_elementwise(
     constraint: StrayLightConstraint, ephem: Any, sample: tuple[Array, Array, Any]
 ) -> None:

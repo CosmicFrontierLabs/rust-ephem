@@ -104,9 +104,10 @@ pub fn evaluate_elements(
         return evaluator.evaluate_diagonal(ephemeris, ras, decs, Some(indices));
     }
 
-    // The mask alone: a tree may then skip its values, and the elements its
-    // cheaper members have already decided.
-    if !with_values && (no_rolls || rolls.is_some()) {
+    // Paired kernels have no sweep resolution. Even one free element in
+    // a roll-dependent tree needs the coordinated sweep below.
+    let needs_sweep = roll_dependent && !rolls.is_some_and(|r| r.iter().all(Option::is_some));
+    if !with_values && !needs_sweep {
         let rolls = if no_rolls { None } else { rolls };
         if let Some(violated) =
             evaluator.mask_diagonal(ephemeris, ras, decs, Some(indices), rolls)?
@@ -122,7 +123,7 @@ pub fn evaluate_elements(
 
     // A tree with a paired kernel for per-element rolls needs no grouping:
     // one pass, whatever the number of distinct rolls and times.
-    if let Some(rolls) = rolls {
+    if let Some(rolls) = rolls.filter(|_| !needs_sweep) {
         if let Some(result) =
             evaluator.evaluate_diagonal_at_rolls(ephemeris, ras, decs, Some(indices), rolls)?
         {
