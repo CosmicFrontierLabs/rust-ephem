@@ -808,9 +808,10 @@ impl PyConstraint {
     ///     fov_polygon (list[tuple[float, float]], optional): Polygon FoV as (u_deg, v_deg) vertices
     ///         in the instrument frame. At roll=0, +u points east and +v points north.
     ///         Mutually exclusive with min_angle.
-    ///     roll_deg (float, optional): Position angle of instrument +v from north (degrees east of
-    ///         north). Only used with fov_polygon. None (default) sweeps all roll angles: violated
-    ///         only when every roll has the body inside the polygon.
+    ///     roll_deg (float, optional): Right-handed spacecraft roll in degrees about the
+    ///         boresight (+u turns from east toward north). Only used with fov_polygon.
+    ///         None (default) sweeps all rolls and requires the body to be inside at every
+    ///         roll for a violation.
     ///
     /// Returns:
     ///     Constraint: A new constraint object
@@ -934,10 +935,10 @@ impl PyConstraint {
     ///     fov_polygon (list[tuple[float, float]], optional): Polygon FoV as a list of
     ///         (u_deg, v_deg) vertices in the instrument frame. At roll=0, +u points east
     ///         and +v points north. Mutually exclusive with fov_radius.
-    ///     roll_deg (float, optional): Position angle of the instrument +v axis from north
-    ///         (degrees east of north). Only valid with fov_polygon. When None (default),
-    ///         all roll angles are swept: the constraint is violated only if every roll has
-    ///         a star inside the FoV.
+    ///     roll_deg (float, optional): Right-handed spacecraft roll in degrees about the
+    ///         boresight (+u turns from east toward north). Only used with fov_polygon.
+    ///         None (default) sweeps all rolls and requires a star inside the FoV at every
+    ///         roll for a violation.
     ///
     /// Returns:
     ///     Constraint: A new constraint object
