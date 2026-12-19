@@ -279,6 +279,45 @@ class TestMoonPhaseConstraint:
         assert skipped.all_satisfied is True
         assert enforced.all_satisfied is False
 
+    def test_moon_phase_constraint_horizon_altitude(self) -> None:
+        """A Moon below horizon_altitude should be skipped even when it is up."""
+        begin = datetime(2024, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+        ground_ephemeris = rust_ephem.GroundEphemeris(
+            latitude=34.0,
+            longitude=-118.0,
+            height=100.0,
+            begin=begin,
+            end=begin + timedelta(hours=24),
+            step_size=600,
+        )
+        # First sample with the Moon up but lower than 20 degrees
+        low_index = next(
+            idx
+            for idx in range(len(ground_ephemeris.timestamp))
+            if 2.0 < moon_altitude_deg(ground_ephemeris, idx) < 20.0
+        )
+        illumination = ground_ephemeris.moon_illumination(time_indices=[low_index])[0]
+        max_illum = max(illumination - 0.02, 0.0)
+
+        default = MoonPhaseConstraint(max_illumination=max_illum)
+        raised = MoonPhaseConstraint(max_illumination=max_illum, horizon_altitude=20.0)
+        assert raised.horizon_altitude == 20.0
+
+        for constraint, satisfied in ((default, False), (raised, True)):
+            result = constraint.evaluate(
+                ground_ephemeris, target_ra=0.0, target_dec=0.0, indices=low_index
+            )
+            assert result.all_satisfied is satisfied
+        # The batch path must agree with the single-target path
+        assert not raised.in_constraint_batch(
+            ground_ephemeris, [0.0], [0.0], indices=[low_index]
+        ).any()
+
+    def test_moon_phase_constraint_validation_invalid_horizon_altitude(self) -> None:
+        """horizon_altitude outside -90..90 degrees is rejected."""
+        with pytest.raises(ValueError):
+            MoonPhaseConstraint(max_illumination=0.5, horizon_altitude=91.0)
+
     def test_moon_phase_batch_matches_single(
         self, tle_ephemeris: "rust_ephem.TLEEphemeris"
     ) -> None:

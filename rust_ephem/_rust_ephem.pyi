@@ -633,6 +633,7 @@ class Constraint:
         max_distance: float | None = None,
         enforce_when_below_horizon: bool = False,
         moon_visibility: str = "full",
+        horizon_altitude: float = 0.0,
     ) -> Constraint:
         """
         Create a Moon phase constraint.
@@ -644,6 +645,7 @@ class Constraint:
             max_distance: Maximum allowed Moon distance in degrees from target, optional
             enforce_when_below_horizon: Whether to enforce constraint when Moon is below horizon
             moon_visibility: Moon visibility requirement ("full" or "partial")
+            horizon_altitude: Altitude in degrees treated as the horizon for the Moon
 
         Returns:
             A new Constraint instance

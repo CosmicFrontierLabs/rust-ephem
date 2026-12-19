@@ -83,6 +83,9 @@ pub struct MoonPhaseConfig {
     /// Moon visibility requirement: "full" (only when fully above horizon) or "partial" (when any part visible)
     #[serde(default = "default_moon_visibility")]
     pub moon_visibility: String,
+    /// Altitude in degrees treated as the horizon for the Moon (default: 0.0)
+    #[serde(default)]
+    pub horizon_altitude: f64,
 }
 
 fn default_moon_visibility() -> String {
@@ -98,6 +101,7 @@ impl ConstraintConfig for MoonPhaseConfig {
             max_distance: self.max_distance,
             enforce_when_below_horizon: self.enforce_when_below_horizon,
             moon_visibility: self.moon_visibility.clone(),
+            horizon_altitude: self.horizon_altitude,
         })
     }
 }
@@ -133,6 +137,7 @@ struct MoonPhaseEvaluator {
     max_distance: Option<f64>,
     enforce_when_below_horizon: bool,
     moon_visibility: String,
+    horizon_altitude: f64,
 }
 
 impl MoonPhaseEvaluator {
@@ -160,6 +165,10 @@ impl MoonPhaseEvaluator {
 
         if self.moon_visibility != "full" {
             parts.push(format!("visibility={}", self.moon_visibility));
+        }
+
+        if self.horizon_altitude != 0.0 {
+            parts.push(format!("horizon={:.1}°", self.horizon_altitude));
         }
 
         format!("MoonPhaseConstraint({})", parts.join(", "))
@@ -316,9 +325,10 @@ impl MoonPhaseEvaluator {
     /// Check if Moon is sufficiently above horizon based on visibility setting
     fn is_moon_visible(&self, altitude: f64) -> bool {
         match self.moon_visibility.as_str() {
-            "full" => altitude >= 0.0,     // Moon center above horizon
-            "partial" => altitude >= -0.5, // Allow some portion of Moon to be visible
-            _ => altitude >= 0.0,
+            // Allow some portion of Moon to be visible
+            "partial" => altitude >= self.horizon_altitude - 0.5,
+            // Moon center above horizon
+            _ => altitude >= self.horizon_altitude,
         }
     }
 }
