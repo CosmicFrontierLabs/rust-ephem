@@ -35,7 +35,7 @@ pub struct BodyProximityConfig {
     /// At roll=0, +u points east and +v points north on the sky.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fov_polygon: Option<Vec<[f64; 2]>>,
-    /// Roll angle in degrees (position angle of instrument +v from north, east of north).
+    /// Right-handed spacecraft roll about the boresight in degrees (+u turns east to north).
     /// None means sweep all rolls (polygon mode only).
     #[serde(default)]
     pub roll_deg: Option<f64>,

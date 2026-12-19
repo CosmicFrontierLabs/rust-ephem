@@ -301,7 +301,8 @@ Two FoV shapes are supported:
   the constraint.  Roll is irrelevant.
 - **Polygon**: a convex or non-convex polygon defined in *instrument frame*
   coordinates ``(u_deg, v_deg)``.  At roll = 0° the +v axis points north and the
-  +u axis points east.  The polygon rotates rigidly with spacecraft roll.
+  +u axis points east.  Positive spacecraft roll turns +u toward north and
+  +v toward west (see :ref:`spacecraft-roll`).
 
 .. code-block:: python
 
@@ -322,14 +323,13 @@ Two FoV shapes are supported:
     )
     result = c_poly.evaluate(ephem, target_ra, target_dec)
 
-    # Evaluate at a specific spacecraft roll (position angle in degrees, east of north)
+    # At +45° spacecraft roll, +u points northeast and +v points northwest.
     result = c_poly.evaluate(ephem, target_ra, target_dec, target_roll=45.0)
 
-When ``target_roll`` is omitted (or ``None``) for a polygon FoV, the evaluator
-sweeps 72 roll angles (5° resolution) across [0°, 360°).  The constraint is
-violated only when **every** roll has at least one star inside the polygon - i.e.
-it returns ``False`` as soon as a clear roll exists.  This answers the scheduling
-question *"is there any valid roll for this pointing?"*.
+An explicit ``target_roll`` overrides the polygon's fixed ``roll_deg``.
+When both are ``None``, the evaluator sweeps ``n_roll_samples`` angles across
+[0°, 360°). The constraint is violated only when **every** sampled roll has
+at least one star inside the polygon.
 
 For a broader catalog that serves multiple magnitude limits without re-downloading:
 

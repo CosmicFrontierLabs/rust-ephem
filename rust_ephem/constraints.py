@@ -301,7 +301,12 @@ def _native_constraint(config_json: str) -> Any:
 
 
 class RustConstraintMixin(BaseModel):
-    """Base class for Rust constraint configurations
+    """Base class for Rust constraint configurations.
+
+    All constraints use right-handed spacecraft roll in degrees about the
+    boresight for ``target_roll`` and ``target_rolls``. In the north reference
+    frame, positive roll turns +Y (polygon +u) from east toward north and
+    +Z (polygon +v) from north toward west.
 
     Every constraint, leaf or combinator, carries a ``status`` of
     ``"required"`` (the default) or ``"preferred"``. The status is metadata for
@@ -759,8 +764,8 @@ class RustConstraintMixin(BaseModel):
             times: Optional time(s) within the ephemeris range; between stored
                 samples, geometry is interpolated at the requested time.
             indices: Optional specific time index/indices to evaluate
-            target_roll: Spacecraft roll angle (degrees).  When ``None`` (default) and
-                the constraint has a boresight offset with non-zero pitch/yaw, sweeps
+            target_roll: Right-handed spacecraft roll about +X (degrees). When
+                ``None`` (default) and the constraint is roll-dependent, sweeps
                 ``n_roll_samples`` roll angles and returns violations only at
                 timestamps where the target is blocked at **every** possible roll (i.e.
                 no valid spacecraft orientation exists).  Pass an explicit roll value to
@@ -1418,8 +1423,8 @@ class RustConstraintMixin(BaseModel):
             ephemeris: One of TLEEphemeris, SPICEEphemeris, GroundEphemeris, or OEMEphemeris
             target_ra: Target right ascension in degrees (ICRS/J2000)
             target_dec: Target declination in degrees (ICRS/J2000)
-            target_roll: Spacecraft roll angle (degrees).  When ``None`` (default) and
-                the constraint has a boresight offset with non-zero pitch/yaw, sweeps
+            target_roll: Right-handed spacecraft roll about +X (degrees). When
+                ``None`` (default) and the constraint is roll-dependent, sweeps
                 ``n_roll_samples`` roll angles and returns ``True`` (violated)
                 only if violated at **every** possible roll (i.e. no valid roll exists).
             n_roll_samples: Number of roll angles to sweep when ``target_roll`` is ``None``
@@ -1961,7 +1966,7 @@ class BodyConstraint(RustConstraintMixin):
         max_angle: Maximum allowed angular separation in degrees (0-180). Circle mode only.
         fov_polygon: Polygon FoV vertices in instrument frame (u_deg, v_deg). At roll=0,
             +u points east and +v points north on the sky. Mutually exclusive with min_angle.
-        roll_deg: Position angle (degrees east of north) of the instrument +v axis.
+        roll_deg: Right-handed spacecraft roll in degrees (+u turns east to north).
             Only applicable with fov_polygon. None (default) sweeps all roll angles.
     """
 
@@ -1985,7 +1990,7 @@ class BodyConstraint(RustConstraintMixin):
     )
     roll_deg: float | None = Field(
         default=None,
-        description="Roll angle (PA of instrument +v from north). None = sweep all rolls.",
+        description="Spacecraft roll in degrees (+u turns east to north). None sweeps all rolls.",
     )
 
     @model_validator(mode="after")
@@ -3225,7 +3230,7 @@ class BrightStarConstraint(RustConstraintMixin):
         fov_polygon: Polygon FoV as a list of (u_deg, v_deg) vertices in the instrument
             frame. At roll=0, +u points east and +v points north on the sky.
             Mutually exclusive with fov_radius.
-        roll_deg: Position angle (degrees east of north) of the instrument +v axis.
+        roll_deg: Right-handed spacecraft roll in degrees (+u turns east to north).
             Only applicable with fov_polygon. None (default) means sweep all roll
             angles: the constraint is violated only when every roll has a star inside
             the FoV.
@@ -3244,7 +3249,7 @@ class BrightStarConstraint(RustConstraintMixin):
     )
     roll_deg: float | None = Field(
         default=None,
-        description="Roll angle (PA of instrument +v from north). None = sweep all rolls.",
+        description="Spacecraft roll in degrees (+u turns east to north). None sweeps all rolls.",
     )
 
     @model_validator(mode="after")

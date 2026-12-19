@@ -57,6 +57,41 @@ Quick Start
    print(f"Visibility windows: {len(result.visibility)}")
 
 
+.. _spacecraft-roll:
+
+Spacecraft roll
+---------------
+
+Every constraint in a tree uses the same ``target_roll`` (or per-target
+``target_rolls`` entry), measured in degrees right-handed about the boresight
+(+X). In the default north reference frame, body +Y (polygon +u) points
+east and body +Z (polygon +v) points north at zero roll. At +90°, +Y and
++u point north, while +Z and +v point west. The same convention applies
+to each sample in a coordinated roll sweep and to fixed polygon ``roll_deg``.
+
+.. _polygon-roll-migration:
+
+Updating polygon rolls from 0.19.2 and earlier
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+.. warning::
+   Older versions interpreted polygon roll as the position angle of +v,
+   measured east of north. JSON and TOML files do not record the roll
+   convention. Loading an old file leaves the numbers unchanged, so a
+   polygon can cover a different part of the sky without a warning.
+
+To preserve the previous orientation, find each ``bright_star`` or ``body``
+constraint with ``fov_polygon``, including those inside combined constraints.
+Replace its numeric ``roll_deg`` with ``(-old_roll_deg) % 360`` once.
+For example, change 30 to 330 to keep +v pointing 30° east of north.
+Leave missing or null rolls and all other constraint types unchanged.
+
+An explicit ``target_roll`` or ``target_rolls`` entry overrides the saved
+polygon roll. If you passed a position angle to a polygon alone, apply the
+same conversion to that argument. If you previously negated the spacecraft
+roll for a separate polygon check, remove that workaround and pass the
+same spacecraft roll to all constraints.
+
 Constraint Class (Rust Backend)
 -------------------------------
 
@@ -132,13 +167,15 @@ Factory Methods
       # Target must be at least 28° above Earth's limb
       constraint = Constraint.earth_limb(28.0)
 
-.. py:staticmethod:: Constraint.body_proximity(body, min_angle, max_angle=None)
+.. py:staticmethod:: Constraint.body_proximity(body, min_angle=None, max_angle=None, fov_polygon=None, roll_deg=None)
 
    Create a generic solar system body avoidance constraint.
 
    :param str body: Body identifier - NAIF ID or name (e.g., "Jupiter", "499", "Mars")
-   :param float min_angle: Minimum allowed angular separation in degrees (0-180)
-   :param float max_angle: Maximum allowed angular separation in degrees (optional)
+   :param float min_angle: Minimum angular separation in degrees (0–180). Required unless using ``fov_polygon``.
+   :param float max_angle: Optional maximum angular separation in degrees for circular mode.
+   :param list fov_polygon: Instrument-frame ``(u_deg, v_deg)`` vertices, mutually exclusive with ``min_angle``.
+   :param float roll_deg: Fixed :ref:`spacecraft-roll` in degrees for a polygon. ``None`` sweeps all rolls.
    :returns: A new Constraint instance
    :rtype: Constraint
    :raises ValueError: If angles are out of valid range
@@ -656,8 +693,8 @@ Evaluation Methods
    :param float target_dec: Target declination in degrees (ICRS/J2000)
    :param times: Optional specific time(s) to evaluate (datetime or list of datetimes)
    :param indices: Optional specific time index/indices to evaluate (int or list of ints)
-   :param target_roll: Spacecraft roll angle (degrees).  When ``None`` (default) and the
-      constraint contains a boresight offset with non-zero pitch/yaw, sweeps
+   :param target_roll: :ref:`spacecraft-roll` in degrees. When ``None`` (default) and the
+      constraint is roll-dependent, sweeps
       :data:`DEFAULT_N_ROLL_SAMPLES` roll angles uniformly and marks a timestamp as
       violated only when **every** roll is blocked (no valid spacecraft orientation exists).
       Pass an explicit float to evaluate at a fixed roll.
@@ -836,15 +873,15 @@ Evaluation Methods
    :param ephemeris: One of TLEEphemeris, SPICEEphemeris, GroundEphemeris, OEMEphemeris, FileEphemeris, or ParquetEphemeris
    :param float target_ra: Target right ascension in degrees (ICRS/J2000)
    :param float target_dec: Target declination in degrees (ICRS/J2000)
-   :param target_roll: Spacecraft roll angle (degrees).  When ``None`` (default) and the
-      constraint contains a boresight offset with non-zero pitch/yaw, sweeps
+   :param target_roll: :ref:`spacecraft-roll` in degrees. When ``None`` (default) and the
+      constraint is roll-dependent, sweeps
       ``n_roll_samples`` roll angles and returns ``True`` only when
       **every** roll is blocked (no valid spacecraft orientation exists).  Pass an
       explicit float to evaluate at a fixed roll.
    :type target_roll: float or None
    :param int n_roll_samples: Number of roll angles to sweep when ``target_roll`` is ``None``
       and the constraint is roll-dependent.  Default :data:`DEFAULT_N_ROLL_SAMPLES`.
-      Ignored when ``target_roll`` is given or no pitch/yaw offset is present.
+      Ignored when ``target_roll`` is given or the constraint is roll-independent.
    :returns: True if constraint is satisfied at the given time(s).
              Returns a single bool for a single time, or a list of bools for multiple times.
    :rtype: bool or list[bool]
@@ -1251,11 +1288,13 @@ BodyConstraint
 
 Generic solar system body proximity constraint.
 
-.. py:class:: BodyConstraint(body, min_angle, max_angle=None)
+.. py:class:: BodyConstraint(body, min_angle=None, max_angle=None, fov_polygon=None, roll_deg=None)
 
    :param str body: Name of the solar system body (e.g., "Mars", "Jupiter")
-   :param float min_angle: Minimum allowed angular separation in degrees (0-180, required)
-   :param float max_angle: Maximum allowed angular separation in degrees (0-180, optional)
+   :param float min_angle: Minimum angular separation in degrees (0–180). Required unless using ``fov_polygon``.
+   :param float max_angle: Optional maximum angular separation in degrees for circular mode.
+   :param list fov_polygon: Instrument-frame ``(u_deg, v_deg)`` vertices, mutually exclusive with ``min_angle``.
+   :param float roll_deg: Fixed :ref:`spacecraft-roll` in degrees for a polygon. ``None`` sweeps all rolls.
 
    **Attributes:**
 
@@ -2214,9 +2253,10 @@ Two FoV shapes are supported:
   its angular separation from the boresight is less than ``fov_radius``.
 - **Polygon** (``fov_polygon``): the polygon is defined in instrument frame
   coordinates and rotates with spacecraft roll.  At roll = 0° the +v axis
-  points north and the +u axis points east on the sky.  When ``roll_deg`` is
-  ``None``, all roll angles are swept (72 samples, ≈5° resolution) and the
-  constraint is violated only if every roll has a star inside the polygon.
+  points north and the +u axis points east on the sky. An explicit ``target_roll``
+  overrides ``roll_deg``. When both are ``None``, the evaluator sweeps
+  ``n_roll_samples`` angles and the constraint is violated only if every
+  sampled roll has a star inside the polygon.
 
 .. py:class:: BrightStarConstraint(stars, *, fov_radius=None, fov_polygon=None, roll_deg=None)
 
@@ -2225,7 +2265,7 @@ Two FoV shapes are supported:
    :param list fov_polygon: Polygon FoV as a list of ``(u_deg, v_deg)`` vertices in instrument frame.
        At roll = 0° the +u axis points east and the +v axis points north.
        Mutually exclusive with ``fov_radius``.  Minimum 3 vertices.
-   :param float roll_deg: Position angle (degrees east of north) of the instrument +v axis.
+   :param float roll_deg: Fixed :ref:`spacecraft-roll` in degrees.
        ``None`` (default) sweeps all roll angles - the constraint is violated only
        when no clear roll exists.  Only meaningful with ``fov_polygon``.
 
@@ -2243,16 +2283,16 @@ Two FoV shapes are supported:
 
    - ``u = 0, v = 0``: boresight
    - At roll = 0°: +u points east, +v points north
-   - Roll is the position angle of +v from north, measured east of north
+   - At roll = +90°: +u points north, +v points west
 
    A star at sky tangent-plane offset (Δeast, Δnorth) maps to instrument
    coordinates ``(u, v)`` at roll θ as:
 
    .. math::
 
-      u = \Delta_\text{east} \cos\theta - \Delta_\text{north} \sin\theta
+      u = \Delta_\text{east} \cos\theta + \Delta_\text{north} \sin\theta
 
-      v = \Delta_\text{east} \sin\theta + \Delta_\text{north} \cos\theta
+      v = \Delta_\text{north} \cos\theta - \Delta_\text{east} \sin\theta
 
    **Example - circular FoV:**
 
@@ -2283,7 +2323,7 @@ Two FoV shapes are supported:
       # Violated only when no spacecraft roll avoids all stars
       result = c.evaluate(ephem, target_ra, target_dec)
 
-      # Evaluate at a specific roll (position angle in degrees, east of north)
+      # At +45° spacecraft roll, +u points northeast and +v points northwest.
       result = c.evaluate(ephem, target_ra, target_dec, target_roll=45.0)
 
 StrayLightConstraint
@@ -2826,8 +2866,8 @@ All Pydantic constraint models inherit these methods:
    :param float target_dec: Target declination in degrees (ICRS/J2000)
    :param times: Optional specific time(s) to evaluate
    :param indices: Optional specific time index/indices to evaluate
-   :param target_roll: Spacecraft roll angle (degrees).  When ``None`` (default) and the
-      constraint contains a boresight offset with non-zero pitch/yaw, sweeps
+   :param target_roll: :ref:`spacecraft-roll` in degrees. When ``None`` (default) and the
+      constraint is roll-dependent, sweeps
       ``n_roll_samples`` roll angles and marks a timestamp as violated
       only when **every** roll is blocked (no valid spacecraft orientation exists).
       Pass an explicit float to evaluate at a fixed roll.
@@ -2835,7 +2875,7 @@ All Pydantic constraint models inherit these methods:
    :param int n_roll_samples: Number of roll angles to sweep when ``target_roll`` is ``None``
       and the constraint is roll-dependent.  Default
       :data:`~rust_ephem.constraints.DEFAULT_N_ROLL_SAMPLES` (360 ≈ 1° resolution).
-      Ignored when ``target_roll`` is given or no pitch/yaw offset is present.
+      Ignored when ``target_roll`` is given or the constraint is roll-independent.
    :returns: ConstraintResult containing violation windows and computed
       :ref:`constraint_values <constraint-values>`
    :rtype: ConstraintResult
@@ -2883,7 +2923,7 @@ All Pydantic constraint models inherit these methods:
    :param int n_roll_samples: Number of roll angles to sweep when a target has ``target_roll=None``
       and the constraint is roll-dependent. Default
       :data:`~rust_ephem.constraints.DEFAULT_N_ROLL_SAMPLES`. Ignored when all ``target_rolls`` are
-      fixed floats or no pitch/yaw offset is present.
+      fixed floats or the constraint is roll-independent.
    :returns: 2D numpy array of shape (n_targets, n_times) with boolean violation status
    :rtype: numpy.ndarray
 
@@ -3020,8 +3060,8 @@ take a ``datetime`` only.
    :param ephemeris: One of TLEEphemeris, SPICEEphemeris, GroundEphemeris, OEMEphemeris, FileEphemeris, or ParquetEphemeris
    :param float target_ra: Target right ascension in degrees
    :param float target_dec: Target declination in degrees
-   :param target_roll: Spacecraft roll angle (degrees).  When ``None`` (default) and the
-      constraint contains a boresight offset with non-zero pitch/yaw, sweeps
+   :param target_roll: :ref:`spacecraft-roll` in degrees. When ``None`` (default) and the
+      constraint is roll-dependent, sweeps
       ``n_roll_samples`` roll angles and returns ``True`` only when
       **every** roll is blocked (no valid spacecraft orientation exists).  Pass an
       explicit float to evaluate at a fixed roll.
@@ -3029,7 +3069,7 @@ take a ``datetime`` only.
    :param int n_roll_samples: Number of roll angles to sweep when ``target_roll`` is ``None``
       and the constraint is roll-dependent.  Default
       :data:`~rust_ephem.constraints.DEFAULT_N_ROLL_SAMPLES`.  Ignored when ``target_roll``
-      is given or no pitch/yaw offset is present.
+      is given or the constraint is roll-independent.
    :returns: True if constraint is satisfied at the given time(s). Returns a single bool
              for a single time, or a list of bools for multiple times.
    :rtype: bool or list[bool]
@@ -3083,7 +3123,7 @@ take a ``datetime`` only.
       accuracy at the cost of speed. Default :data:`~rust_ephem.constraints.DEFAULT_N_POINTS`.
    :param int n_roll_samples: Number of spacecraft roll angles to sweep when ``target_roll``
       is not specified (uniformly spaced over [0°, 360°)). Ignored when ``target_roll`` is
-      given or no pitch/yaw offset is present. Default
+      given or the constraint is roll-independent. Default
       :data:`~rust_ephem.constraints.DEFAULT_N_ROLL_SAMPLES` (360 ≈ 1° resolution).
       Can be reduced (e.g., 72 for 5° resolution) for faster evaluation.
    :param float target_roll: Spacecraft roll angle about +X (degrees).  When ``None``
@@ -3774,6 +3814,8 @@ Type Aliases
 JSON Serialization
 ------------------
 
+For files saved with version 0.19.2 or earlier, see :ref:`polygon-roll-migration`.
+
 All Pydantic constraint models can be serialized to/from JSON:
 
 .. code-block:: python
@@ -3798,6 +3840,8 @@ All Pydantic constraint models can be serialized to/from JSON:
 
 TOML Serialization
 -------------------
+
+For files saved with version 0.19.2 or earlier, see :ref:`polygon-roll-migration`.
 
 Constraint configs can also be written out as annotated TOML. Every field's
 comment is drawn from its Pydantic ``description``/validation bounds, and
