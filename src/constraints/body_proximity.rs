@@ -231,8 +231,15 @@ impl BodyProximityEvaluator {
         targets: &Array2<f64>,
         body: &Array2<f64>,
         observer: &Array2<f64>,
+        corrections: Option<Vec<crate::utils::apparent::ObserverAberration>>,
     ) -> pyo3::PyResult<Array2<bool>> {
         let epochs = self.circle_bounds(body, observer);
+        if let Some(corrections) = corrections {
+            let bodies: Vec<_> = epochs.iter().map(|e| e.0).collect();
+            return super::core::apparent_mask(targets, &bodies, &corrections, |t| {
+                (epochs[t].1, epochs[t].2)
+            });
+        }
         super::angular_mask::angular_grid(targets, &epochs, super::angular_mask::Angle::Direction)
     }
 
@@ -365,6 +372,57 @@ impl BodyProximityEvaluator {
 }
 
 impl ConstraintEvaluator for BodyProximityEvaluator {
+    fn ignores_explicit_roll(&self) -> bool {
+        self.fov_polygon.is_none()
+    }
+
+    fn applies_target_corrections(&self) -> bool {
+        self.fov_polygon.is_none()
+    }
+
+    // Paired directions have already been corrected. Keep the body states
+    // indexed by time even when many different rolls use the same sample.
+    fn mask_diagonal(
+        &self,
+        ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
+        ras: &[f64],
+        decs: &[f64],
+        indices: Option<&[usize]>,
+        rolls: Option<&[Option<f64>]>,
+    ) -> pyo3::PyResult<Option<Vec<bool>>> {
+        let rows = super::diagonal::time_indices(ephemeris, ras, decs, indices)?;
+        let body = self.body_positions(ephemeris)?;
+        let observer = ephemeris.get_gcrs_positions()?;
+        if let Some(vertices) = &self.fov_polygon {
+            let directions: Vec<_> = (0..body.nrows())
+                .map(|t| Self::body_radec_at(&body, &observer, t))
+                .collect();
+            return Ok(Some(super::diagonal::each_element(rows.len(), |i| {
+                let roll = rolls
+                    .and_then(|r| r[i])
+                    .map(f64::to_radians)
+                    .or(self.roll_rad);
+                directions[rows[i]].is_some_and(|(ra, dec)| {
+                    fov_polygon::point_violates_polygon(
+                        ras[i].to_radians(),
+                        decs[i].to_radians(),
+                        ra,
+                        dec,
+                        vertices,
+                        roll,
+                    )
+                })
+            })));
+        }
+        let bounds = self.circle_bounds(&body, &observer);
+        Ok(Some(super::diagonal::each_element(rows.len(), |i| {
+            let (direction, upper, lower) = bounds[rows[i]];
+            let target = crate::utils::vector_math::radec_to_unit_vector(ras[i], decs[i]);
+            let cosine = crate::utils::vector_math::dot_product(&target, &direction);
+            cosine > upper || lower.is_some_and(|limit| cosine < limit)
+        })))
+    }
+
     fn prepare_attributed_roll_sweep<'a>(
         &'a self,
         ephemeris: &'a dyn crate::ephemeris::ephemeris_common::EphemerisBase,
@@ -540,7 +598,12 @@ impl ConstraintEvaluator for BodyProximityEvaluator {
         }
 
         let targets = radec_to_unit_vectors_batch(target_ras, target_decs);
-        self.circle_mask(&targets, &body_positions_slice, &observer_positions_slice)
+        self.circle_mask(
+            &targets,
+            &body_positions_slice,
+            &observer_positions_slice,
+            super::core::target_corrections_at(ephemeris, time_indices),
+        )
     }
 
     fn direction_bounds(
@@ -548,7 +611,7 @@ impl ConstraintEvaluator for BodyProximityEvaluator {
         ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
         time_indices: Option<&[usize]>,
     ) -> pyo3::PyResult<Option<super::angular_mask::DirectionBounds>> {
-        if self.fov_polygon.is_some() {
+        if self.fov_polygon.is_some() || ephemeris.target_corrections().is_some() {
             return Ok(None);
         }
         let mut body = self.body_positions(ephemeris)?;
@@ -609,6 +672,7 @@ impl ConstraintEvaluator for BodyProximityEvaluator {
             target_unit_vectors,
             &body_positions_slice,
             &observer_positions_slice,
+            super::core::target_corrections_at(ephemeris, time_indices),
         )
         .map(Some)
     }
@@ -730,7 +794,9 @@ impl ConstraintEvaluator for BodyProximityEvaluator {
             (body_all, obs_all)
         };
 
-        let angle_deg = super::core::compute_angle_deg_batch(
+        let angle_deg = super::core::compute_angle_deg_batch_on(
+            ephemeris,
+            time_indices,
             target_ras,
             target_decs,
             &body_positions_slice,

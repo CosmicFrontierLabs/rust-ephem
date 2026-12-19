@@ -33,7 +33,7 @@ const APPARENT_BLOCK_VALUES: usize = 8_000_000;
 const DISTINCT_ROWS_TABLE_RATIO: usize = 16;
 
 /// The explicit roll of every target, and the targets that share each roll.
-pub(super) type GroupedRolls<'a> = (&'a [f64], &'a std::collections::BTreeMap<u64, Vec<usize>>);
+type GroupedRolls<'a> = (&'a [f64], &'a std::collections::BTreeMap<u64, Vec<usize>>);
 
 /// Cells of the target x time grid evaluated at a time when only a summary
 /// of each target's row is kept.
@@ -412,9 +412,8 @@ impl PyConstraint {
     /// The target x time violation grid `in_constraint_batch` returns, on an
     /// ephemeris already resolved to the requested times.
     ///
-    /// `rolls` is the explicit spacecraft roll of every target with the
-    /// targets grouped by roll (`build_roll_groups`); `None` leaves the roll
-    /// free.
+    /// `rolls` contains the validated spacecraft roll of each target.
+    /// Only group targets by roll for kernels that require a uniform roll.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn mask_rows(
         &self,
@@ -422,39 +421,50 @@ impl PyConstraint {
         time_indices: Option<&[usize]>,
         target_ras: &[f64],
         target_decs: &[f64],
-        rolls: Option<GroupedRolls>,
+        rolls: Option<&[f64]>,
         n_roll_samples: usize,
         apparent: bool,
     ) -> PyResult<ndarray::Array2<bool>> {
+        if apparent {
+            // The observer and body states depend on the selected times
+            // alone. Solve them once, outside any grouping by roll.
+            let rows: Vec<_> = match time_indices {
+                Some(indices) => indices.to_vec(),
+                None => (0..ephemeris.get_times()?.len()).collect(),
+            };
+            let (view, aberrations) = SampledEphemeris::apparent(ephemeris, &rows)?;
+            return self.apparent_batch(
+                view,
+                aberrations,
+                target_ras,
+                target_decs,
+                rolls,
+                n_roll_samples,
+            );
+        }
+        let groups = rolls.map(Self::build_roll_groups).transpose()?;
+        self.mask_at_directions(
+            ephemeris,
+            time_indices,
+            target_ras,
+            target_decs,
+            rolls.zip(groups.as_ref()),
+            n_roll_samples,
+        )
+    }
+
+    /// The directions are already in the frame of this ephemeris.
+    fn mask_at_directions(
+        &self,
+        ephemeris: &dyn EphemerisBase,
+        time_indices: Option<&[usize]>,
+        target_ras: &[f64],
+        target_decs: &[f64],
+        rolls: Option<GroupedRolls>,
+        n_roll_samples: usize,
+    ) -> PyResult<ndarray::Array2<bool>> {
         let evaluator = &*self.evaluator;
         let Some((rolls, groups)) = rolls else {
-            if apparent {
-                if let Some(mask) = self.apparent_mask_paired(
-                    ephemeris,
-                    time_indices,
-                    target_ras,
-                    target_decs,
-                    None,
-                )? {
-                    return Ok(mask);
-                }
-                return self.apparent_batch(
-                    ephemeris,
-                    time_indices,
-                    target_ras,
-                    target_decs,
-                    !evaluator.is_roll_dependent(),
-                    |view, ras, decs, selected| {
-                        evaluator.in_constraint_batch_constrained_at_every_roll(
-                            view,
-                            ras,
-                            decs,
-                            Some(selected),
-                            n_roll_samples,
-                        )
-                    },
-                );
-            }
             return evaluator.in_constraint_batch_constrained_at_every_roll(
                 ephemeris,
                 target_ras,
@@ -471,33 +481,13 @@ impl PyConstraint {
         for members in groups.values() {
             let (ras, decs) = Self::extract_group_targets(target_ras, target_decs, members);
             let roll = EvaluationRoll::Fixed(rolls[members[0]]);
-            let paired = if apparent {
-                self.apparent_mask_paired(
-                    ephemeris,
-                    time_indices,
-                    &ras,
-                    &decs,
-                    Some(roll.degrees()),
-                )?
-            } else {
-                None
-            };
-            let mask = if let Some(mask) = paired {
-                mask
-            } else if apparent {
-                self.apparent_batch(
-                    ephemeris,
-                    time_indices,
-                    &ras,
-                    &decs,
-                    false,
-                    |view, ras, decs, selected| {
-                        evaluator.in_constraint_batch_at_roll(view, ras, decs, Some(selected), roll)
-                    },
-                )?
-            } else {
-                evaluator.in_constraint_batch_at_roll(ephemeris, &ras, &decs, time_indices, roll)?
-            };
+            let mask = evaluator.in_constraint_batch_at_roll(
+                ephemeris,
+                &ras,
+                &decs,
+                time_indices,
+                roll,
+            )?;
             for (local, &target) in members.iter().enumerate() {
                 result.row_mut(target).assign(&mask.row(local));
             }
@@ -554,13 +544,12 @@ impl PyConstraint {
             for first in (0..n_targets).step_by(block) {
                 let targets = first..(first + block).min(n_targets);
                 let rolls = target_rolls.as_deref().map(|rolls| &rolls[targets.clone()]);
-                let groups = rolls.map(Self::build_roll_groups).transpose()?;
                 let mask = self.mask_rows(
                     ephem_ref,
                     time_indices.as_deref(),
                     &target_ras[targets.clone()],
                     &target_decs[targets],
-                    rolls.zip(groups.as_ref()),
+                    rolls,
                     n_roll_samples,
                     apparent,
                 )?;
@@ -584,37 +573,20 @@ impl PyConstraint {
         })
     }
 
-    /// The apparent target x time violation grid of a tree with an expensive
-    /// member, evaluated as paired elements: every cell in one pass across the
-    /// cores, each tree member seeing only the cells the cheaper ones left
-    /// undecided. `apparent_batch` hands such a tree one time column at a
-    /// time, which keeps it on one core and repeats its setup per column.
-    ///
-    /// `roll` is the explicit spacecraft roll of the grid, if any. `None` when
-    /// this does not apply (a cheap tree, a free roll on a roll-dependent tree,
-    /// or no paired kernel), and `apparent_batch` is to be used.
-    pub(super) fn apparent_mask_paired(
+    /// Evaluate all rolls together as paired (direction, time, roll) cells.
+    /// An expensive child sees only cells its cheaper siblings left undecided.
+    /// A tree without a paired kernel returns None for the column fallback.
+    fn apparent_mask_paired(
         &self,
-        ephemeris: &dyn EphemerisBase,
-        time_indices: Option<&[usize]>,
+        view: &dyn EphemerisBase,
+        aberrations: &[ObserverAberration],
         target_ras: &[f64],
         target_decs: &[f64],
-        roll: Option<f64>,
+        rolls: Option<&[f64]>,
     ) -> PyResult<Option<ndarray::Array2<bool>>> {
         let evaluator = &*self.evaluator;
-        if !evaluator.is_expensive() || (roll.is_none() && evaluator.is_roll_dependent()) {
-            return Ok(None);
-        }
-        let rows: Vec<usize> = match time_indices {
-            Some(indices) => indices.to_vec(),
-            None => (0..ephemeris.get_times()?.len()).collect(),
-        };
-        let (view, aberrations) = SampledEphemeris::apparent(ephemeris, &rows)?;
-        let (n_targets, n_times) = (target_ras.len(), rows.len());
+        let (n_targets, n_times) = (target_ras.len(), aberrations.len());
         let mut result = ndarray::Array2::from_elem((n_targets, n_times), false);
-        if n_targets == 0 || n_times == 0 {
-            return Ok(Some(result));
-        }
         // Whole targets per call, so the paired lists stay bounded.
         let targets_per_block = (APPARENT_PAIRED_BLOCK_CELLS / n_times).max(1);
         let local: Vec<usize> = (0..targets_per_block.min(n_targets))
@@ -635,18 +607,23 @@ impl PyConstraint {
                 } else {
                     (0..cells).map(correct).unzip()
                 };
-            let rolls = roll.map(|roll| vec![Some(roll); cells]);
+            let first = block * targets_per_block;
+            let cell_rolls = rolls.map(|r| {
+                r[first..first + ras.len()]
+                    .iter()
+                    .flat_map(|&roll| std::iter::repeat_n(Some(roll), n_times))
+                    .collect::<Vec<_>>()
+            });
             let Some(mask) = evaluator.mask_diagonal(
-                &view,
+                view,
                 &cell_ras,
                 &cell_decs,
                 Some(&local[..cells]),
-                rolls.as_deref(),
+                cell_rolls.as_deref(),
             )?
             else {
                 return Ok(None);
             };
-            let first = block * targets_per_block;
             for (c, violated) in mask.into_iter().enumerate() {
                 result[[first + c / n_times, c % n_times]] = violated;
             }
@@ -654,50 +631,56 @@ impl PyConstraint {
         Ok(Some(result))
     }
 
-    /// Target x time violation grid with apparent geometry: the bodies of each
-    /// time are apparent (`SampledEphemeris::apparent`) and every target is
-    /// aberrated for that time's observer state, so each column is evaluated
-    /// with its own target directions. `kernel` evaluates one column from
-    /// RA/Dec; with `unit_vectors` the leaf's unit-vector kernel is tried first,
-    /// which avoids the trigonometry (roll-independent trees only).
-    pub(super) fn apparent_batch<K>(
+    /// Evaluate a sampled apparent view, with one target correction per column.
+    fn apparent_batch(
         &self,
-        ephemeris: &dyn EphemerisBase,
-        time_indices: Option<&[usize]>,
+        view: SampledEphemeris,
+        aberrations: Vec<ObserverAberration>,
         target_ras: &[f64],
         target_decs: &[f64],
-        unit_vectors: bool,
-        kernel: K,
-    ) -> PyResult<ndarray::Array2<bool>>
-    where
-        K: Fn(&dyn EphemerisBase, &[f64], &[f64], &[usize]) -> PyResult<ndarray::Array2<bool>>,
-    {
-        let rows: Vec<usize> = match time_indices {
-            Some(indices) => indices.to_vec(),
-            None => (0..ephemeris.get_times()?.len()).collect(),
-        };
-        let (view, aberrations) = SampledEphemeris::apparent(ephemeris, &rows)?;
+        rolls: Option<&[f64]>,
+        n_roll_samples: usize,
+    ) -> PyResult<ndarray::Array2<bool>> {
+        let evaluator = &*self.evaluator;
+        let shape = (target_ras.len(), aberrations.len());
+        if shape.0 == 0 || shape.1 == 0 {
+            return Ok(ndarray::Array2::from_elem(shape, false));
+        }
+        if !evaluator.is_target_dependent() {
+            let row =
+                evaluator.in_constraint_batch(&view, &target_ras[..1], &target_decs[..1], None)?;
+            let mut result = ndarray::Array2::from_elem(shape, false);
+            result.assign(&row);
+            return Ok(result);
+        }
+
+        // A configured polygon or solar roll may be overridden even when
+        // there is no free roll to sweep. Only discard truly unused rolls.
+        let rolls = rolls.filter(|_| !evaluator.ignores_explicit_roll());
+        let unit_vectors = rolls.is_none() && !evaluator.is_roll_dependent();
+        if rolls.is_some() || (unit_vectors && evaluator.is_expensive()) {
+            if let Some(mask) =
+                self.apparent_mask_paired(&view, &aberrations, target_ras, target_decs, rolls)?
+            {
+                return Ok(mask);
+            }
+        }
         let catalogue =
             crate::utils::vector_math::radec_to_unit_vectors_batch(target_ras, target_decs);
-        // Trees whose kernels correct the targets themselves keep the grid in
-        // one call, vectorised across times.
-        if unit_vectors && self.evaluator.applies_target_corrections() {
+        if unit_vectors && evaluator.applies_target_corrections() {
             let view = view.with_target_corrections(aberrations);
-            return match self
-                .evaluator
-                .in_constraint_batch_unit_vectors(&view, &catalogue, None)?
-            {
+            return match evaluator.in_constraint_batch_unit_vectors(&view, &catalogue, None)? {
                 Some(mask) => Ok(mask),
-                None => self
-                    .evaluator
-                    .in_constraint_batch(&view, target_ras, target_decs, None),
+                None => evaluator.in_constraint_batch(&view, target_ras, target_decs, None),
             };
         }
+        let groups = rolls.map(Self::build_roll_groups).transpose()?;
+        let rolls = rolls.zip(groups.as_ref());
         let catalogue = catalogue
             .as_slice()
             .expect("unit vectors are built in standard layout");
         let n_targets = target_ras.len();
-        let mut result = ndarray::Array2::from_elem((n_targets, rows.len()), false);
+        let mut result = ndarray::Array2::from_elem(shape, false);
         let (mut ras, mut decs) = (vec![0.0; n_targets], vec![0.0; n_targets]);
         // Correcting every target for every time is the one per-cell cost of
         // apparent evaluation. It is plain arithmetic, so a block of times is
@@ -728,13 +711,12 @@ impl PyConstraint {
                 proper.iter_mut().zip(corrections).for_each(correct);
             }
             for (offset, vectors) in proper.iter().take(corrections.len()).enumerate() {
-                let selected = [start + offset];
+                // Many kernels obtain owned state arrays before selecting
+                // rows. Giving them the full view here costs O(times²).
+                let sample =
+                    crate::constraints::diagonal::SampleEphemeris::new(&view, start + offset);
                 let fast = if unit_vectors {
-                    self.evaluator.in_constraint_batch_unit_vectors(
-                        &view,
-                        vectors,
-                        Some(&selected),
-                    )?
+                    evaluator.in_constraint_batch_unit_vectors(&sample, vectors, None)?
                 } else {
                     None
                 };
@@ -745,7 +727,7 @@ impl PyConstraint {
                             ras[i] = p[1].atan2(p[0]).to_degrees().rem_euclid(360.0);
                             decs[i] = p[2].atan2(p[0].hypot(p[1])).to_degrees();
                         }
-                        kernel(&view, &ras, &decs, &selected)?
+                        self.mask_at_directions(&sample, None, &ras, &decs, rolls, n_roll_samples)?
                     }
                 };
                 result.column_mut(start + offset).assign(&mask.column(0));
@@ -1205,7 +1187,100 @@ impl PyConstraint {
 
 #[cfg(test)]
 mod tests {
-    use super::{distinct_rows, DISTINCT_ROWS_TABLE_RATIO};
+    use super::*;
+    use crate::constraints::test_support::TestEphemeris;
+    use ndarray::Array2;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingMask {
+        target_dependent: bool,
+        cells: AtomicUsize,
+    }
+
+    impl ConstraintEvaluator for CountingMask {
+        fn is_target_dependent(&self) -> bool {
+            self.target_dependent
+        }
+
+        fn in_constraint_batch(
+            &self,
+            eph: &dyn EphemerisBase,
+            ras: &[f64],
+            _: &[f64],
+            _: Option<&[usize]>,
+        ) -> PyResult<Array2<bool>> {
+            // Model a kernel that copies all states before selecting its rows.
+            let n = eph.get_sun_positions()?.nrows();
+            self.cells.fetch_add(n * ras.len(), Ordering::Relaxed);
+            Ok(Array2::from_elem((ras.len(), n), true))
+        }
+
+        fn evaluate(
+            &self,
+            _: &dyn EphemerisBase,
+            _: f64,
+            _: f64,
+            _: Option<&[usize]>,
+        ) -> PyResult<ConstraintResult> {
+            unreachable!()
+        }
+
+        fn name(&self) -> String {
+            "CountingMask".into()
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[test]
+    fn apparent_masks_bound_state_reads_for_distinct_rolls() {
+        let source = TestEphemeris::new(37);
+        let times = source.data.times.as_ref().unwrap();
+        let n = times.len();
+        let locations: Vec<_> = (0..n).map(Ok).collect();
+        // Supply corrections directly so this work-count test needs no SPICE data.
+        let (_, corrections) = crate::utils::apparent::apparent_from_states(
+            source.data.gcrs.as_ref().unwrap(),
+            source.data.sun_gcrs.as_ref().unwrap(),
+            &Array2::zeros((n, 3)),
+            &[],
+        )
+        .unwrap();
+        let rolls = [0., 90., 180., 270.];
+        for target_dependent in [true, false] {
+            let constraint = PyConstraint {
+                evaluator: Box::new(CountingMask {
+                    target_dependent,
+                    cells: AtomicUsize::new(0),
+                }),
+                config_json: String::new(),
+            };
+            let view = SampledEphemeris::new(&source, times, &locations).unwrap();
+            let mask = constraint
+                .apparent_batch(
+                    view,
+                    corrections.clone(),
+                    &[15.; 4],
+                    &[-7.; 4],
+                    Some(&rolls),
+                    8,
+                )
+                .unwrap();
+            assert_eq!(mask.dim(), (rolls.len(), n));
+            assert!(mask.iter().all(|&v| v));
+            let leaf = constraint
+                .evaluator
+                .as_any()
+                .downcast_ref::<CountingMask>()
+                .unwrap();
+            assert_eq!(
+                leaf.cells.load(Ordering::Relaxed),
+                if target_dependent { n * rolls.len() } else { n }
+            );
+        }
+    }
 
     /// Few indices are sorted and many are marked in a table; both must give
     /// the distinct rows in order and each index's place among them.

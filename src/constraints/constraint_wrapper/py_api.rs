@@ -1700,19 +1700,17 @@ impl PyConstraint {
                 "target_ras and target_decs must have the same length",
             ));
         }
-        if target_rolls
-            .as_ref()
-            .is_some_and(|rolls| rolls.len() != target_ras.len())
-        {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "target_rolls must have the same length as target_ras and target_decs",
-            ));
+        if let Some(rolls) = &target_rolls {
+            if rolls.len() != target_ras.len() {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "target_rolls must have the same length as target_ras and target_decs",
+                ));
+            }
+            rolls
+                .iter()
+                .try_for_each(|&roll| Self::validate_target_roll(roll))?;
         }
         let bound = ephemeris.bind(py);
-        let groups = target_rolls
-            .as_deref()
-            .map(Self::build_roll_groups)
-            .transpose()?;
         let result =
             self.with_evaluation_ephemeris(bound, times, indices, |ephem_ref, time_indices| {
                 self.mask_rows(
@@ -1720,7 +1718,7 @@ impl PyConstraint {
                     time_indices.as_deref(),
                     &target_ras,
                     &target_decs,
-                    target_rolls.as_deref().zip(groups.as_ref()),
+                    target_rolls.as_deref(),
                     n_roll_samples,
                     apparent,
                 )

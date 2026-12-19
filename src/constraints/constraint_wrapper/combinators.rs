@@ -1223,6 +1223,10 @@ impl ConstraintEvaluator for AndEvaluator {
         Ok(result)
     }
 
+    fn ignores_explicit_roll(&self) -> bool {
+        self.constraints.iter().all(|c| c.ignores_explicit_roll())
+    }
+
     fn is_target_dependent(&self) -> bool {
         self.constraints.iter().any(|c| c.is_target_dependent())
     }
@@ -1745,6 +1749,10 @@ impl ConstraintEvaluator for OrEvaluator {
         Ok(result)
     }
 
+    fn ignores_explicit_roll(&self) -> bool {
+        self.constraints.iter().all(|c| c.ignores_explicit_roll())
+    }
+
     fn is_target_dependent(&self) -> bool {
         self.constraints.iter().any(|c| c.is_target_dependent())
     }
@@ -2222,6 +2230,10 @@ impl ConstraintEvaluator for NotEvaluator {
         Ok(invert_mask(sub_result))
     }
 
+    fn ignores_explicit_roll(&self) -> bool {
+        self.constraint.ignores_explicit_roll()
+    }
+
     fn is_target_dependent(&self) -> bool {
         self.constraint.is_target_dependent()
     }
@@ -2619,6 +2631,10 @@ impl ConstraintEvaluator for XorEvaluator {
         Ok(result)
     }
 
+    fn ignores_explicit_roll(&self) -> bool {
+        self.constraints.iter().all(|c| c.ignores_explicit_roll())
+    }
+
     fn is_target_dependent(&self) -> bool {
         self.constraints.iter().any(|c| c.is_target_dependent())
     }
@@ -3007,6 +3023,10 @@ impl ConstraintEvaluator for AtLeastEvaluator {
         Ok(result)
     }
 
+    fn ignores_explicit_roll(&self) -> bool {
+        self.constraints.iter().all(|c| c.ignores_explicit_roll())
+    }
+
     fn is_target_dependent(&self) -> bool {
         self.constraints.iter().any(|c| c.is_target_dependent())
     }
@@ -3198,7 +3218,8 @@ mod attributed_sweep_tests {
             let n_times = batch_n_times(eph, indices)?;
             Ok(Array2::from_shape_fn((ras.len(), n_times), |(i, j)| {
                 if self.dependent {
-                    (roll.degrees() as usize / 15 + i + indices.map_or(j, |idx| idx[j])) % 3 == 0
+                    (roll.degrees() as usize / 15 + i + indices.map_or(j, |idx| idx[j]))
+                        .is_multiple_of(3)
                 } else {
                     eph.data().gcrs.as_ref().unwrap()[[0, 0]] < 0.0
                 }
