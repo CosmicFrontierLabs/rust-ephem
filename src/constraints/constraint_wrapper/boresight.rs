@@ -3,7 +3,10 @@ use crate::constraints::core::{
     track_violations, BatchWithCauses, ConstraintEvaluator, ConstraintResult, EvaluationRoll,
 };
 use crate::constraints::diagonal::{self, DiagonalEvaluation};
-use crate::utils::vector_math::unit_vectors_to_radec_batch;
+use crate::constraints::elementwise::evaluate_elements;
+use crate::constraints::solar_roll::north_referenced_axes;
+use crate::ephemeris::ephemeris_common::EphemerisBase;
+use crate::utils::vector_math::{dot_product, radec_to_unit_vector, unit_vectors_to_radec_batch};
 use ndarray::Array2;
 use pyo3::PyResult;
 use std::collections::HashMap;
@@ -27,6 +30,9 @@ pub(super) struct BoresightOffsetEvaluator {
     pub(super) roll_free: bool,
     pub(super) pitch_deg: f64,
     pub(super) yaw_deg: f64,
+    /// Rotation about the final line of sight, positive from +Y to +Z.
+    pub(super) twist_deg: f64,
+    pub(super) fixed_target_roll: Option<f64>,
     pub(super) roll_clockwise: bool,
     pub(super) roll_reference: RollReference,
 }
@@ -38,6 +44,77 @@ struct RotationParams {
     local_x: f64,
     local_y: f64,
     local_z: f64,
+    sy: f64,
+    cy: f64,
+}
+
+struct OffsetFrame {
+    sight: [f64; 3],
+    side: [f64; 3],
+}
+
+impl OffsetFrame {
+    fn roll_deg(&self, twist_deg: f64) -> f64 {
+        let (east, north) = north_referenced_axes(self.sight);
+        let roll = dot_product(&self.side, &north).atan2(dot_product(&self.side, &east));
+        (roll.to_degrees() + twist_deg).rem_euclid(360.0)
+    }
+}
+
+struct RotatedTargets {
+    ras: Vec<f64>,
+    decs: Vec<f64>,
+    rolls: Option<Vec<Option<f64>>>,
+}
+
+// North-referenced attitudes are constant across a row. Sun-referenced
+// attitudes can change in every column. Assemble the same blocks for masks,
+// cause tags and continuous values so all three use the same local roll.
+trait GridOutput {
+    fn empty(shape: (usize, usize)) -> Self;
+    fn place(&mut self, shape: (usize, usize), row: usize, col: usize, block: Self);
+}
+
+impl<T: Clone + Default> GridOutput for Array2<T> {
+    fn empty(shape: (usize, usize)) -> Self {
+        Array2::default(shape)
+    }
+
+    fn place(&mut self, _shape: (usize, usize), row: usize, col: usize, block: Self) {
+        self.slice_mut(ndarray::s![
+            row..row + block.nrows(),
+            col..col + block.ncols()
+        ])
+        .assign(&block);
+    }
+}
+
+impl<T: Clone + Default> GridOutput for HashMap<String, Array2<T>> {
+    fn empty(_: (usize, usize)) -> Self {
+        HashMap::new()
+    }
+
+    fn place(&mut self, shape: (usize, usize), row: usize, col: usize, block: Self) {
+        for (key, values) in block {
+            self.entry(key)
+                .or_insert_with(|| Array2::default(shape))
+                .place(shape, row, col, values);
+        }
+    }
+}
+
+impl GridOutput for BatchWithCauses {
+    fn empty(shape: (usize, usize)) -> Self {
+        Self {
+            violated: Array2::default(shape),
+            named: HashMap::new(),
+        }
+    }
+
+    fn place(&mut self, shape: (usize, usize), row: usize, col: usize, block: Self) {
+        self.violated.place(shape, row, col, block.violated);
+        self.named.place(shape, row, col, block.named);
+    }
 }
 
 impl BoresightOffsetEvaluator {
@@ -73,6 +150,8 @@ impl BoresightOffsetEvaluator {
             local_x: cp * cy,
             local_y: cp * sy,
             local_z: -sp,
+            sy,
+            cy,
         }
     }
 
@@ -87,8 +166,8 @@ impl BoresightOffsetEvaluator {
 
     /// Rotation params for a swept candidate spacecraft roll.
     ///
-    /// The candidate is a coordinated *spacecraft*-frame roll, shared unchanged by
-    /// every boresight node in a tree — it is expressed in one fixed physical sign
+    /// Sibling instruments share a spacecraft roll. Nested instruments use
+    /// their parent frame’s local roll. Both use one fixed physical sign
     /// convention (the same one `roll_clockwise = false` uses) regardless of any
     /// individual node's own convention. Only this node's own mounting angle
     /// (`roll_deg`) is converted through its own `roll_clockwise` sign before the
@@ -107,167 +186,179 @@ impl BoresightOffsetEvaluator {
         self.rotation_params_from_signed_roll(composed)
     }
 
-    /// Shared body of `in_constraint_batch` / `in_constraint_batch_at_roll`.
-    ///
-    /// `params` fixes the boresight rotation to apply to every target; `inner_roll`
-    /// is the candidate roll to forward to a roll-dependent inner constraint, or
-    /// `None` to evaluate the inner constraint at its own configured roll. When it
-    /// is `Some`, the `in_constraint_batch_unit_vectors` fast path is bypassed:
-    /// that entry point has no roll-carrying variant, so taking it would drop the
-    /// candidate roll on the floor.
-    fn in_constraint_batch_with(
+    // Explicit rolls override a leaf's configured roll. Sweep candidates
+    // leave pinned leaves alone, including inside a composite constraint.
+    fn local_roll(parent: EvaluationRoll, degrees: f64) -> EvaluationRoll {
+        match parent {
+            EvaluationRoll::Fixed(_) => EvaluationRoll::Fixed(degrees),
+            EvaluationRoll::Sweep(_) => EvaluationRoll::Sweep(degrees),
+        }
+    }
+
+    /// A batch kernel accepts a single roll. Keep the full batch for
+    /// direction-only children, and split only where the child roll varies.
+    fn rotated_grid<T: GridOutput>(
         &self,
-        ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
-        target_ras: &[f64],
-        target_decs: &[f64],
-        time_indices: Option<&[usize]>,
-        params: RotationParams,
-        inner_roll: Option<EvaluationRoll>,
-    ) -> PyResult<Array2<bool>> {
-        if target_ras.len() != target_decs.len() {
+        ephemeris: &dyn EphemerisBase,
+        ras: &[f64],
+        decs: &[f64],
+        indices: Option<&[usize]>,
+        roll: Option<EvaluationRoll>,
+        mut evaluate: impl FnMut(
+            &[f64],
+            &[f64],
+            Option<&[usize]>,
+            Option<EvaluationRoll>,
+        ) -> PyResult<T>,
+    ) -> PyResult<T> {
+        if ras.len() != decs.len() {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "target_ras and target_decs must have the same length",
             ));
         }
-
-        if matches!(self.roll_reference, RollReference::North) {
-            let n_targets = target_ras.len();
-            let target_units: Vec<[f64; 3]> = target_ras
-                .iter()
-                .zip(target_decs.iter())
-                .map(|(&ra, &dec)| crate::utils::vector_math::radec_to_unit_vector(ra, dec))
-                .collect();
-
-            let mut rotated_units = Array2::<f64>::zeros((n_targets, 3));
-            for (i, target_unit) in target_units.iter().enumerate() {
-                let rotated = self.rotated_target_for_time_with_params(
-                    target_unit,
-                    &[0.0, 0.0, 0.0],
-                    params,
-                )?;
-                rotated_units[[i, 0]] = rotated[0];
-                rotated_units[[i, 1]] = rotated[1];
-                rotated_units[[i, 2]] = rotated[2];
+        let roll = roll.or(self.fixed_target_roll.map(EvaluationRoll::Fixed));
+        // A pinned offset keeps its pointing during a sweep, but a free
+        // child still turns around that line of sight.
+        let (params, twist) = match roll {
+            Some(r) if r.is_fixed() || self.own_roll_is_free() => (
+                self.rotation_params_at_candidate_roll(r.degrees()),
+                self.twist_deg,
+            ),
+            Some(r) => (self.rotation_params(), self.twist_deg + r.degrees()),
+            None => (self.rotation_params(), self.twist_deg),
+        };
+        let inner = roll.filter(|r| {
+            if r.is_fixed() {
+                !self.constraint.ignores_explicit_roll()
+            } else {
+                self.constraint.follows_sweep_roll()
             }
-
-            if inner_roll.is_none() {
-                if let Some(result) = self.constraint.in_constraint_batch_unit_vectors(
-                    ephemeris,
-                    &rotated_units,
-                    time_indices,
-                )? {
-                    return Ok(result);
+        });
+        // A pure roll in the north frame is the same at every target.
+        // Preserve the input coordinates and avoid splitting this batch.
+        if matches!(self.roll_reference, RollReference::North)
+            && self.pitch_deg == 0.0
+            && self.yaw_deg == 0.0
+        {
+            let local = inner.map(|r| {
+                let angle = coordinated_roll_ccw_deg(
+                    self.roll_deg.unwrap_or(0.0),
+                    self.roll_clockwise,
+                    r.degrees(),
+                ) + self.twist_deg;
+                Self::local_roll(r, angle.rem_euclid(360.0))
+            });
+            return evaluate(ras, decs, indices, local);
+        }
+        let targets: Vec<_> = ras
+            .iter()
+            .zip(decs)
+            .map(|(&ra, &dec)| radec_to_unit_vector(ra, dec))
+            .collect();
+        let column = |sun: [f64; 3], times: Option<&[usize]>| -> PyResult<T> {
+            let mut rotated_ras = Vec::with_capacity(ras.len());
+            let mut rotated_decs = Vec::with_capacity(ras.len());
+            let mut rolls = Vec::new();
+            for target in &targets {
+                let frame = self.offset_frame(target, &sun, params)?;
+                let (ra, dec) = Self::unit_vector_to_radec(&frame.sight);
+                rotated_ras.push(ra);
+                rotated_decs.push(dec);
+                if let Some(r) = inner {
+                    rolls.push(Self::local_roll(r, frame.roll_deg(twist)));
                 }
             }
-
-            let (rotated_ras, rotated_decs) = unit_vectors_to_radec_batch(&rotated_units);
-
-            return match inner_roll {
-                Some(roll) => self.constraint.in_constraint_batch_at_roll(
-                    ephemeris,
-                    &rotated_ras,
-                    &rotated_decs,
-                    time_indices,
-                    roll,
-                ),
-                None => self.constraint.in_constraint_batch(
-                    ephemeris,
-                    &rotated_ras,
-                    &rotated_decs,
-                    time_indices,
-                ),
+            if rolls.len() <= 1 {
+                return evaluate(&rotated_ras, &rotated_decs, times, rolls.first().copied());
+            }
+            let n_times = match times {
+                Some(idx) => idx.len(),
+                None => ephemeris.get_times()?.len(),
             };
-        }
-
-        let all_times = ephemeris.get_times()?;
-        let indices: Vec<usize> = if let Some(subset) = time_indices {
-            subset.to_vec()
-        } else {
-            (0..all_times.len()).collect()
+            let shape = (ras.len(), n_times);
+            let mut result = T::empty(shape);
+            for (i, roll) in rolls.into_iter().enumerate() {
+                let row = evaluate(&rotated_ras[i..=i], &rotated_decs[i..=i], times, Some(roll))?;
+                result.place(shape, i, 0, row);
+            }
+            Ok(result)
         };
 
-        let sun_positions = ephemeris.get_sun_positions()?;
-        let observer_positions = ephemeris.get_gcrs_positions()?;
+        self.for_reference(ephemeris, ras.len(), indices, column)
+    }
 
-        let n_targets = target_ras.len();
-        let n_times = indices.len();
-        let mut result = Array2::<bool>::from_elem((n_targets, n_times), false);
-
-        let target_units: Vec<[f64; 3]> = target_ras
-            .iter()
-            .zip(target_decs.iter())
-            .map(|(&ra, &dec)| crate::utils::vector_math::radec_to_unit_vector(ra, dec))
-            .collect();
-        let mut rotated_units = Array2::<f64>::zeros((n_targets, 3));
-
-        for (col, &time_idx) in indices.iter().enumerate() {
-            let sun_rel = [
-                sun_positions[[time_idx, 0]] - observer_positions[[time_idx, 0]],
-                sun_positions[[time_idx, 1]] - observer_positions[[time_idx, 1]],
-                sun_positions[[time_idx, 2]] - observer_positions[[time_idx, 2]],
-            ];
-
-            for (i, target_unit) in target_units.iter().enumerate() {
-                let rotated =
-                    self.rotated_target_for_time_with_params(target_unit, &sun_rel, params)?;
-                rotated_units[[i, 0]] = rotated[0];
-                rotated_units[[i, 1]] = rotated[1];
-                rotated_units[[i, 2]] = rotated[2];
-            }
-
-            let unit_vector_result = if inner_roll.is_none() {
-                self.constraint.in_constraint_batch_unit_vectors(
-                    ephemeris,
-                    &rotated_units,
-                    Some(&[time_idx]),
-                )?
-            } else {
-                None
-            };
-
-            let one_col = match unit_vector_result {
-                Some(r) => r,
-                None => {
-                    let (rotated_ras, rotated_decs) = unit_vectors_to_radec_batch(&rotated_units);
-                    match inner_roll {
-                        Some(roll) => self.constraint.in_constraint_batch_at_roll(
-                            ephemeris,
-                            &rotated_ras,
-                            &rotated_decs,
-                            Some(&[time_idx]),
-                            roll,
-                        )?,
-                        None => self.constraint.in_constraint_batch(
-                            ephemeris,
-                            &rotated_ras,
-                            &rotated_decs,
-                            Some(&[time_idx]),
-                        )?,
-                    }
-                }
-            };
-
-            for row in 0..n_targets {
-                result[[row, col]] = one_col[[row, 0]];
-            }
+    /// The north frame is constant across times. The Sun frame has a
+    /// different zero-roll reference at every timestamp.
+    fn for_reference<T: GridOutput>(
+        &self,
+        ephemeris: &dyn EphemerisBase,
+        n_targets: usize,
+        indices: Option<&[usize]>,
+        mut column: impl FnMut([f64; 3], Option<&[usize]>) -> PyResult<T>,
+    ) -> PyResult<T> {
+        if matches!(self.roll_reference, RollReference::North) {
+            return column([0.0; 3], indices);
         }
-
+        let n_times = match indices {
+            Some(idx) => idx.len(),
+            None => ephemeris.get_times()?.len(),
+        };
+        let sun = ephemeris.get_sun_positions()?;
+        let observer = ephemeris.get_gcrs_positions()?;
+        let shape = (n_targets, n_times);
+        let mut result = T::empty(shape);
+        for j in 0..n_times {
+            let t = indices.map_or(j, |idx| idx[j]);
+            let relative = std::array::from_fn(|k| sun[[t, k]] - observer[[t, k]]);
+            let block = column(relative, Some(&[t]))?;
+            if n_times == 1 {
+                return Ok(block);
+            }
+            result.place(shape, 0, j, block);
+        }
         Ok(result)
     }
 
-    /// Rotate targets for a diagonal evaluation (target_i paired with time_i),
-    /// returning the rotated RA/Dec to hand to the wrapped constraint's fused
-    /// paired evaluation of masks, values, and attribution.
-    ///
-    /// Returns empty vectors for an empty input, so callers can short-circuit
-    /// rather than calling the child with nothing to evaluate.
-    fn rotated_diagonal_radec(
+    /// No roll to forward. Let direction-only kernels consume unit vectors
+    /// directly, without a round trip through right ascension and declination.
+    fn direction_mask(
         &self,
-        ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
+        ephemeris: &dyn EphemerisBase,
+        units: &Array2<f64>,
+        indices: Option<&[usize]>,
+        params: RotationParams,
+    ) -> PyResult<Array2<bool>> {
+        let mut rotated = Array2::zeros(units.raw_dim());
+        let evaluate = |sun: [f64; 3], times: Option<&[usize]>| {
+            for (i, row) in units.rows().into_iter().enumerate() {
+                let target = [row[0], row[1], row[2]];
+                let sight = self.offset_frame(&target, &sun, params)?.sight;
+                for k in 0..3 {
+                    rotated[[i, k]] = sight[k];
+                }
+            }
+            if let Some(mask) = self
+                .constraint
+                .in_constraint_batch_unit_vectors(ephemeris, &rotated, times)?
+            {
+                return Ok(mask);
+            }
+            let (ras, decs) = unit_vectors_to_radec_batch(&rotated);
+            self.constraint
+                .in_constraint_batch(ephemeris, &ras, &decs, times)
+        };
+        self.for_reference(ephemeris, units.nrows(), indices, evaluate)
+    }
+
+    /// Pair each target with its own time and optional commanded roll.
+    fn rotated_diagonal(
+        &self,
+        ephemeris: &dyn EphemerisBase,
         target_ras: &[f64],
         target_decs: &[f64],
         time_indices: Option<&[usize]>,
-    ) -> PyResult<(Vec<f64>, Vec<f64>)> {
+        rolls: Option<&[Option<f64>]>,
+    ) -> PyResult<RotatedTargets> {
         if target_ras.len() != target_decs.len() {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "target_ras and target_decs must have the same length",
@@ -277,7 +368,11 @@ impl BoresightOffsetEvaluator {
         let indices = diagonal::time_indices(ephemeris, target_ras, target_decs, time_indices)?;
         let n = target_ras.len();
         if n == 0 {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok(RotatedTargets {
+                ras: vec![],
+                decs: vec![],
+                rolls: None,
+            });
         }
 
         let params = self.rotation_params();
@@ -303,9 +398,11 @@ impl BoresightOffsetEvaluator {
 
         let mut rotated_ras = Vec::with_capacity(n);
         let mut rotated_decs = Vec::with_capacity(n);
+        let mut local_rolls = ((rolls.is_some() || self.fixed_target_roll.is_some())
+            && !self.constraint.ignores_explicit_roll())
+        .then(|| Vec::with_capacity(n));
         for i in 0..n {
-            let target_unit =
-                crate::utils::vector_math::radec_to_unit_vector(target_ras[i], target_decs[i]);
+            let target_unit = radec_to_unit_vector(target_ras[i], target_decs[i]);
             let sun_rel = match &sun_observer {
                 None => [0.0, 0.0, 0.0],
                 Some((sun_positions, observer_positions)) => [
@@ -314,38 +411,22 @@ impl BoresightOffsetEvaluator {
                     sun_positions[[indices[i], 2]] - observer_positions[[indices[i], 2]],
                 ],
             };
-            let rotated =
-                self.rotated_target_for_time_with_params(&target_unit, &sun_rel, params)?;
-            let (ra, dec) = Self::unit_vector_to_radec(&rotated);
+            let roll = rolls.and_then(|r| r[i]).or(self.fixed_target_roll);
+            let params = roll.map_or(params, |roll| self.rotation_params_at_candidate_roll(roll));
+            let frame = self.offset_frame(&target_unit, &sun_rel, params)?;
+            let (ra, dec) = Self::unit_vector_to_radec(&frame.sight);
             rotated_ras.push(ra);
             rotated_decs.push(dec);
+            if let Some(local) = &mut local_rolls {
+                local.push(roll.map(|_| frame.roll_deg(self.twist_deg)));
+            }
         }
 
-        Ok((rotated_ras, rotated_decs))
-    }
-
-    /// Split a supplied spacecraft roll into the two independent places it
-    /// applies: this node's own boresight rotation (only when its own roll is free)
-    /// and the roll forwarded to a roll-dependent inner constraint, so a coordinated
-    /// sweep stays coordinated through the offset wrapper. Shared by
-    /// `in_constraint_batch_at_roll` and `in_constraint_batch_with_causes`.
-    /// Explicit fixed rolls always compose this node's mounting angle and propagate
-    /// to the child, including children with a configured roll.
-    fn candidate_roll_dispatch(
-        &self,
-        roll: EvaluationRoll,
-    ) -> (RotationParams, Option<EvaluationRoll>) {
-        let params = if roll.is_fixed() || self.own_roll_is_free() {
-            self.rotation_params_at_candidate_roll(roll.degrees())
-        } else {
-            self.rotation_params()
-        };
-        let inner_roll = if roll.is_fixed() || self.constraint.follows_sweep_roll() {
-            Some(roll)
-        } else {
-            None
-        };
-        (params, inner_roll)
+        Ok(RotatedTargets {
+            ras: rotated_ras,
+            decs: rotated_decs,
+            rolls: local_rolls,
+        })
     }
 
     fn cross(a: &[f64; 3], b: &[f64; 3]) -> [f64; 3] {
@@ -393,6 +474,15 @@ impl BoresightOffsetEvaluator {
         sun_rel: &[f64; 3],
         params: RotationParams,
     ) -> PyResult<[f64; 3]> {
+        Ok(self.offset_frame(target_unit, sun_rel, params)?.sight)
+    }
+
+    fn offset_frame(
+        &self,
+        target_unit: &[f64; 3],
+        sun_rel: &[f64; 3],
+        params: RotationParams,
+    ) -> PyResult<OffsetFrame> {
         let x_axis = *target_unit;
 
         // Roll=0 frame basis:
@@ -447,39 +537,112 @@ impl BoresightOffsetEvaluator {
             -y_axis[2] * params.sr + z_axis[2] * params.cr,
         ];
 
-        Ok([
-            params.local_x * x_axis[0] + params.local_y * y_roll[0] + params.local_z * z_roll[0],
-            params.local_x * x_axis[1] + params.local_y * y_roll[1] + params.local_z * z_roll[1],
-            params.local_x * x_axis[2] + params.local_y * y_roll[2] + params.local_z * z_roll[2],
-        ])
+        // Intrinsic yaw about +Z, then pitch about the yawed +Y. Pitch
+        // leaves that side axis unchanged, even at +/-90 degrees of pitch.
+        Ok(OffsetFrame {
+            sight: std::array::from_fn(|i| {
+                params.local_x * x_axis[i] + params.local_y * y_roll[i] + params.local_z * z_roll[i]
+            }),
+            side: std::array::from_fn(|i| params.cy * y_roll[i] - params.sy * x_axis[i]),
+        })
     }
 }
 
 impl ConstraintEvaluator for BoresightOffsetEvaluator {
+    fn mask_diagonal(
+        &self,
+        ephemeris: &dyn EphemerisBase,
+        ras: &[f64],
+        decs: &[f64],
+        indices: Option<&[usize]>,
+        rolls: Option<&[Option<f64>]>,
+    ) -> PyResult<Option<Vec<bool>>> {
+        // A free element needs the coordinated sweep, which the paired
+        // kernel cannot perform without a sampling resolution.
+        if self.is_roll_dependent() && rolls.is_some_and(|rs| rs.iter().any(Option::is_none)) {
+            return Ok(None);
+        }
+        let targets = self.rotated_diagonal(ephemeris, ras, decs, indices, rolls)?;
+        self.constraint.mask_diagonal(
+            ephemeris,
+            &targets.ras,
+            &targets.decs,
+            indices,
+            targets.rolls.as_deref(),
+        )
+    }
+
+    fn evaluate_diagonal_at_rolls(
+        &self,
+        ephemeris: &dyn EphemerisBase,
+        ras: &[f64],
+        decs: &[f64],
+        indices: Option<&[usize]>,
+        rolls: &[Option<f64>],
+    ) -> PyResult<Option<DiagonalEvaluation>> {
+        if self.is_roll_dependent() && rolls.iter().any(Option::is_none) {
+            return Ok(None);
+        }
+        let targets = self.rotated_diagonal(ephemeris, ras, decs, indices, Some(rolls))?;
+        match targets.rolls {
+            Some(local) => self.constraint.evaluate_diagonal_at_rolls(
+                ephemeris,
+                &targets.ras,
+                &targets.decs,
+                indices,
+                &local,
+            ),
+            None => self
+                .constraint
+                .evaluate_diagonal(ephemeris, &targets.ras, &targets.decs, indices)
+                .map(Some),
+        }
+    }
+
     fn evaluate_diagonal(
         &self,
-        ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
+        ephemeris: &dyn EphemerisBase,
         ras: &[f64],
         decs: &[f64],
         indices: Option<&[usize]>,
     ) -> PyResult<DiagonalEvaluation> {
-        let (ras, decs) = self.rotated_diagonal_radec(ephemeris, ras, decs, indices)?;
+        let targets = self.rotated_diagonal(ephemeris, ras, decs, indices, None)?;
+        if let Some(rolls) = targets.rolls {
+            let rows = diagonal::time_indices(ephemeris, ras, decs, indices)?;
+            return evaluate_elements(
+                self.constraint.as_ref(),
+                ephemeris,
+                &targets.ras,
+                &targets.decs,
+                &rows,
+                Some(&rolls),
+                1,
+                true,
+            );
+        }
         self.constraint
-            .evaluate_diagonal(ephemeris, &ras, &decs, indices)
+            .evaluate_diagonal(ephemeris, &targets.ras, &targets.decs, indices)
     }
 
     fn evaluate(
         &self,
-        ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
+        ephemeris: &dyn EphemerisBase,
         target_ra: f64,
         target_dec: f64,
         time_indices: Option<&[usize]>,
     ) -> PyResult<ConstraintResult> {
+        if self.fixed_target_roll.is_some() {
+            let mask =
+                self.in_constraint_batch(ephemeris, &[target_ra], &[target_dec], time_indices)?;
+            let times = ephemeris.get_times_at_indices(time_indices)?;
+            let violations = track_violations(&times, |i| (mask[[0, i]], 1.0), |_, _| self.name());
+            let clear = violations.is_empty();
+            return Ok(ConstraintResult::new(violations, clear, self.name(), times));
+        }
         let params = self.rotation_params();
 
         if matches!(self.roll_reference, RollReference::North) {
-            let target_unit =
-                crate::utils::vector_math::radec_to_unit_vector(target_ra, target_dec);
+            let target_unit = radec_to_unit_vector(target_ra, target_dec);
             let rotated =
                 self.rotated_target_for_time_with_params(&target_unit, &[0.0, 0.0, 0.0], params)?;
             let (rotated_ra, rotated_dec) = Self::unit_vector_to_radec(&rotated);
@@ -503,7 +666,7 @@ impl ConstraintEvaluator for BoresightOffsetEvaluator {
         };
         let times_filtered: Vec<_> = indices.iter().map(|&idx| all_times[idx]).collect();
 
-        let target_unit = crate::utils::vector_math::radec_to_unit_vector(target_ra, target_dec);
+        let target_unit = radec_to_unit_vector(target_ra, target_dec);
         let sun_positions = ephemeris.get_sun_positions()?;
         let observer_positions = ephemeris.get_gcrs_positions()?;
 
@@ -565,195 +728,121 @@ impl ConstraintEvaluator for BoresightOffsetEvaluator {
 
     fn in_constraint_batch(
         &self,
-        ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
+        ephemeris: &dyn EphemerisBase,
         target_ras: &[f64],
         target_decs: &[f64],
         time_indices: Option<&[usize]>,
     ) -> PyResult<Array2<bool>> {
-        self.in_constraint_batch_with(
-            ephemeris,
-            target_ras,
-            target_decs,
-            time_indices,
-            self.rotation_params(),
-            None,
-        )
+        if let Some(roll) = self.fixed_target_roll {
+            return self.in_constraint_batch_at_roll(
+                ephemeris,
+                target_ras,
+                target_decs,
+                time_indices,
+                EvaluationRoll::Fixed(roll),
+            );
+        }
+        if target_ras.len() != target_decs.len() {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "target_ras and target_decs must have the same length",
+            ));
+        }
+        let units = crate::utils::vector_math::radec_to_unit_vectors_batch(target_ras, target_decs);
+        self.direction_mask(ephemeris, &units, time_indices, self.rotation_params())
     }
 
-    /// Evaluate at a single candidate spacecraft roll from the free-roll sweep.
-    ///
-    /// Without this override the default trait implementation would fall through to
-    /// `in_constraint_batch`, which ignores `roll_deg` — so a whole
-    /// `in_constraint_batch_constrained_at_every_roll` sweep would AND together
-    /// `n_roll_samples` copies of the *same* roll-0 answer and silently report the
-    /// fixed-roll result as if it were the free-roll one.
-    ///
-    /// Two independent sources of roll dependence are handled separately: this
-    /// node's own pitch/yaw offset (swept only when its `roll_deg` is `None`, i.e.
-    /// the roll was left free rather than pinned to a fixed instrument mounting),
-    /// and a roll-dependent inner constraint, which receives the same candidate
-    /// roll so a coordinated sweep stays coordinated through the offset wrapper.
     fn in_constraint_batch_at_roll(
         &self,
-        ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
+        ephemeris: &dyn EphemerisBase,
         target_ras: &[f64],
         target_decs: &[f64],
         time_indices: Option<&[usize]>,
         roll_deg: EvaluationRoll,
     ) -> PyResult<Array2<bool>> {
-        let (params, inner_roll) = self.candidate_roll_dispatch(roll_deg);
-        self.in_constraint_batch_with(
+        if !roll_deg.is_fixed() && !self.constraint.follows_sweep_roll() && self.own_roll_is_free()
+        {
+            if target_ras.len() != target_decs.len() {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "target_ras and target_decs must have the same length",
+                ));
+            }
+            let units =
+                crate::utils::vector_math::radec_to_unit_vectors_batch(target_ras, target_decs);
+            return self.direction_mask(
+                ephemeris,
+                &units,
+                time_indices,
+                self.rotation_params_at_candidate_roll(roll_deg.degrees()),
+            );
+        }
+        // At a single timestamp the grid is already a paired evaluation.
+        // This avoids a separate child query per direction for a fixed FoR.
+        if let Some(&[time]) = time_indices {
+            if roll_deg.is_fixed()
+                && target_ras.len() > 1
+                && !self.constraint.ignores_explicit_roll()
+                && ephemeris.target_corrections().is_none()
+            {
+                let n = target_ras.len();
+                if let Some(mask) = self.mask_diagonal(
+                    ephemeris,
+                    target_ras,
+                    target_decs,
+                    Some(&vec![time; n]),
+                    Some(&vec![Some(roll_deg.degrees()); n]),
+                )? {
+                    return Ok(ndarray::Array1::from(mask).insert_axis(ndarray::Axis(1)));
+                }
+            }
+        }
+        self.rotated_grid(
             ephemeris,
             target_ras,
             target_decs,
             time_indices,
-            params,
-            inner_roll,
+            Some(roll_deg),
+            |ras, decs, indices, roll| match roll {
+                Some(r) => self
+                    .constraint
+                    .in_constraint_batch_at_roll(ephemeris, ras, decs, indices, r),
+                None => self
+                    .constraint
+                    .in_constraint_batch(ephemeris, ras, decs, indices),
+            },
         )
     }
 
     fn in_constraint_batch_unit_vectors(
         &self,
-        ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
+        ephemeris: &dyn EphemerisBase,
         target_unit_vectors: &Array2<f64>,
         time_indices: Option<&[usize]>,
     ) -> PyResult<Option<Array2<bool>>> {
-        let params = self.rotation_params();
-
         if target_unit_vectors.ncols() != 3 {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "target_unit_vectors must have shape (N, 3)",
             ));
         }
 
-        let n_targets = target_unit_vectors.nrows();
-
-        if matches!(self.roll_reference, RollReference::North) {
-            let mut rotated_units = Array2::<f64>::zeros((n_targets, 3));
-            for i in 0..n_targets {
-                let target_unit = [
-                    target_unit_vectors[[i, 0]],
-                    target_unit_vectors[[i, 1]],
-                    target_unit_vectors[[i, 2]],
-                ];
-                let rotated = self.rotated_target_for_time_with_params(
-                    &target_unit,
-                    &[0.0, 0.0, 0.0],
-                    params,
-                )?;
-                rotated_units[[i, 0]] = rotated[0];
-                rotated_units[[i, 1]] = rotated[1];
-                rotated_units[[i, 2]] = rotated[2];
-            }
-
-            if let Some(result) = self.constraint.in_constraint_batch_unit_vectors(
-                ephemeris,
-                &rotated_units,
-                time_indices,
-            )? {
-                return Ok(Some(result));
-            }
-
-            let (target_ras, target_decs) = unit_vectors_to_radec_batch(&rotated_units);
+        if let Some(roll) = self.fixed_target_roll {
+            let (ras, decs) = unit_vectors_to_radec_batch(target_unit_vectors);
             return self
-                .constraint
-                .in_constraint_batch(ephemeris, &target_ras, &target_decs, time_indices)
-                .map(Some);
-        }
-
-        let all_times = ephemeris.get_times()?;
-        let indices: Vec<usize> = if let Some(subset) = time_indices {
-            subset.to_vec()
-        } else {
-            (0..all_times.len()).collect()
-        };
-
-        let sun_positions = ephemeris.get_sun_positions()?;
-        let observer_positions = ephemeris.get_gcrs_positions()?;
-
-        if indices.len() == 1 {
-            let time_idx = indices[0];
-            let sun_rel = [
-                sun_positions[[time_idx, 0]] - observer_positions[[time_idx, 0]],
-                sun_positions[[time_idx, 1]] - observer_positions[[time_idx, 1]],
-                sun_positions[[time_idx, 2]] - observer_positions[[time_idx, 2]],
-            ];
-
-            let mut rotated_units = Array2::<f64>::zeros((n_targets, 3));
-            for i in 0..n_targets {
-                let target_unit = [
-                    target_unit_vectors[[i, 0]],
-                    target_unit_vectors[[i, 1]],
-                    target_unit_vectors[[i, 2]],
-                ];
-                let rotated =
-                    self.rotated_target_for_time_with_params(&target_unit, &sun_rel, params)?;
-                rotated_units[[i, 0]] = rotated[0];
-                rotated_units[[i, 1]] = rotated[1];
-                rotated_units[[i, 2]] = rotated[2];
-            }
-
-            if let Some(result) = self.constraint.in_constraint_batch_unit_vectors(
-                ephemeris,
-                &rotated_units,
-                Some(&[time_idx]),
-            )? {
-                return Ok(Some(result));
-            }
-
-            let (target_ras, target_decs) = unit_vectors_to_radec_batch(&rotated_units);
-            return self
-                .constraint
-                .in_constraint_batch(ephemeris, &target_ras, &target_decs, Some(&[time_idx]))
-                .map(Some);
-        }
-
-        let n_times = indices.len();
-        let mut result = Array2::<bool>::from_elem((n_targets, n_times), false);
-        let mut rotated_units = Array2::<f64>::zeros((n_targets, 3));
-
-        for (col, &time_idx) in indices.iter().enumerate() {
-            let sun_rel = [
-                sun_positions[[time_idx, 0]] - observer_positions[[time_idx, 0]],
-                sun_positions[[time_idx, 1]] - observer_positions[[time_idx, 1]],
-                sun_positions[[time_idx, 2]] - observer_positions[[time_idx, 2]],
-            ];
-
-            for i in 0..n_targets {
-                let target_unit = [
-                    target_unit_vectors[[i, 0]],
-                    target_unit_vectors[[i, 1]],
-                    target_unit_vectors[[i, 2]],
-                ];
-                let rotated =
-                    self.rotated_target_for_time_with_params(&target_unit, &sun_rel, params)?;
-                rotated_units[[i, 0]] = rotated[0];
-                rotated_units[[i, 1]] = rotated[1];
-                rotated_units[[i, 2]] = rotated[2];
-            }
-
-            let one_col = if let Some(r) = self.constraint.in_constraint_batch_unit_vectors(
-                ephemeris,
-                &rotated_units,
-                Some(&[time_idx]),
-            )? {
-                r
-            } else {
-                let (target_ras, target_decs) = unit_vectors_to_radec_batch(&rotated_units);
-                self.constraint.in_constraint_batch(
+                .in_constraint_batch_at_roll(
                     ephemeris,
-                    &target_ras,
-                    &target_decs,
-                    Some(&[time_idx]),
-                )?
-            };
-
-            for row in 0..n_targets {
-                result[[row, col]] = one_col[[row, 0]];
-            }
+                    &ras,
+                    &decs,
+                    time_indices,
+                    EvaluationRoll::Fixed(roll),
+                )
+                .map(Some);
         }
-
-        Ok(Some(result))
+        self.direction_mask(
+            ephemeris,
+            target_unit_vectors,
+            time_indices,
+            self.rotation_params(),
+        )
+        .map(Some)
     }
 
     fn is_target_dependent(&self) -> bool {
@@ -790,31 +879,36 @@ impl ConstraintEvaluator for BoresightOffsetEvaluator {
     /// boresight node into its child; without the recursion a sweep would stop at
     /// this wrapper and the inner constraint would never see a candidate roll.
     fn is_roll_dependent(&self) -> bool {
-        self.own_roll_is_free() || self.constraint.is_roll_dependent()
+        self.fixed_target_roll.is_none()
+            && (self.own_roll_is_free() || self.constraint.is_roll_dependent())
     }
 
     fn follows_sweep_roll(&self) -> bool {
-        self.own_roll_is_free() || self.constraint.follows_sweep_roll()
+        self.fixed_target_roll.is_none()
+            && (self.own_roll_is_free() || self.constraint.follows_sweep_roll())
     }
 
-    /// Efficient standalone sweep for free-roll FoR: reuses a single allocation across
-    /// all roll steps.  The default trait sweep via `field_of_regard_violated_at_roll`
-    /// would allocate a new buffer per step; this override avoids that cost.
+    /// Use the coordinated sweep when the child needs an attitude. For
+    /// direction-only children reuse the same unit vectors across roll steps.
     fn field_of_regard_violated_batch(
         &self,
-        ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
+        ephemeris: &dyn EphemerisBase,
         target_unit_vectors: &Array2<f64>,
         time_index: usize,
         n_roll_samples: usize,
     ) -> pyo3::PyResult<Vec<bool>> {
+        if self.fixed_target_roll.is_some() || self.constraint.follows_sweep_roll() {
+            let (ras, decs) = unit_vectors_to_radec_batch(target_unit_vectors);
+            let mask = self.in_constraint_batch_constrained_at_every_roll(
+                ephemeris,
+                &ras,
+                &decs,
+                Some(&[time_index]),
+                n_roll_samples,
+            )?;
+            return Ok(mask.column(0).to_vec());
+        }
         if !self.own_roll_is_free() {
-            // Fixed roll or no offset – rolling this node's frame changes nothing,
-            // so a single evaluation suffices. Deliberately `own_roll_is_free`
-            // rather than `is_roll_dependent`: the latter also reports true for a
-            // roll-dependent *inner* constraint, which this loop cannot sweep
-            // anyway (`field_of_regard_violated_at_roll` evaluates the inner
-            // constraint at its own configured roll), so looping on it would burn
-            // `n_roll_samples` identical evaluations for the same answer.
             return self.field_of_regard_violated_at_roll(
                 ephemeris,
                 target_unit_vectors,
@@ -888,77 +982,30 @@ impl ConstraintEvaluator for BoresightOffsetEvaluator {
 
     fn field_of_regard_violated_at_roll(
         &self,
-        ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
+        ephemeris: &dyn EphemerisBase,
         target_unit_vectors: &Array2<f64>,
         time_index: usize,
         roll_deg: f64,
     ) -> pyo3::PyResult<Vec<bool>> {
-        let n_targets = target_unit_vectors.nrows();
-
-        // When roll is pinned or there is no pitch/yaw offset, roll either does not
-        // affect the result or is already fixed – ignore the candidate roll_deg and
-        // evaluate with the configured state (which already encodes the fixed roll).
-        if !self.own_roll_is_free() {
-            if let Some(result) = self.in_constraint_batch_unit_vectors(
+        let (ras, decs) = unit_vectors_to_radec_batch(target_unit_vectors);
+        let indices = Some(&[time_index][..]);
+        let mask = if self.follows_sweep_roll() {
+            self.in_constraint_batch_at_roll(
                 ephemeris,
-                target_unit_vectors,
-                Some(&[time_index]),
-            )? {
-                return Ok((0..n_targets).map(|i| result[[i, 0]]).collect());
-            }
-            let (ras, decs) = unit_vectors_to_radec_batch(target_unit_vectors);
-            let result = self.in_constraint_batch(ephemeris, &ras, &decs, Some(&[time_index]))?;
-            return Ok((0..n_targets).map(|i| result[[i, 0]]).collect());
-        }
-
-        // Free roll: evaluate at the specific roll_deg provided by the sweep.
-        let sun_rel: [f64; 3] = match self.roll_reference {
-            RollReference::Sun => {
-                let sun_positions = ephemeris.get_sun_positions()?;
-                let observer_positions = ephemeris.get_gcrs_positions()?;
-                [
-                    sun_positions[[time_index, 0]] - observer_positions[[time_index, 0]],
-                    sun_positions[[time_index, 1]] - observer_positions[[time_index, 1]],
-                    sun_positions[[time_index, 2]] - observer_positions[[time_index, 2]],
-                ]
-            }
-            RollReference::North => [0.0, 0.0, 0.0],
-        };
-
-        let params = self.rotation_params_at_candidate_roll(roll_deg);
-        let mut rotated_units = Array2::<f64>::zeros((n_targets, 3));
-
-        for i in 0..n_targets {
-            let target_unit = [
-                target_unit_vectors[[i, 0]],
-                target_unit_vectors[[i, 1]],
-                target_unit_vectors[[i, 2]],
-            ];
-            let rotated =
-                self.rotated_target_for_time_with_params(&target_unit, &sun_rel, params)?;
-            rotated_units[[i, 0]] = rotated[0];
-            rotated_units[[i, 1]] = rotated[1];
-            rotated_units[[i, 2]] = rotated[2];
-        }
-
-        let violated_col = if let Some(r) = self.constraint.in_constraint_batch_unit_vectors(
-            ephemeris,
-            &rotated_units,
-            Some(&[time_index]),
-        )? {
-            r
+                &ras,
+                &decs,
+                indices,
+                EvaluationRoll::Sweep(roll_deg),
+            )?
         } else {
-            let (ras, decs) = unit_vectors_to_radec_batch(&rotated_units);
-            self.constraint
-                .in_constraint_batch(ephemeris, &ras, &decs, Some(&[time_index]))?
+            self.in_constraint_batch(ephemeris, &ras, &decs, indices)?
         };
-
-        Ok((0..n_targets).map(|i| violated_col[[i, 0]]).collect())
+        Ok(mask.column(0).to_vec())
     }
 
     fn compute_named_values(
         &self,
-        ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
+        ephemeris: &dyn EphemerisBase,
         target_ras: &[f64],
         target_decs: &[f64],
         time_indices: Option<&[usize]>,
@@ -968,224 +1015,50 @@ impl ConstraintEvaluator for BoresightOffsetEvaluator {
 
     fn compute_named_values_at_roll(
         &self,
-        ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
+        ephemeris: &dyn EphemerisBase,
         target_ras: &[f64],
         target_decs: &[f64],
         time_indices: Option<&[usize]>,
         target_roll: Option<f64>,
     ) -> PyResult<HashMap<String, Array2<f64>>> {
-        let params = target_roll.map_or_else(
-            || self.rotation_params(),
-            |roll| self.rotation_params_at_candidate_roll(roll),
-        );
-        let n_targets = target_ras.len();
-        let target_units: Vec<[f64; 3]> = target_ras
-            .iter()
-            .zip(target_decs.iter())
-            .map(|(&ra, &dec)| crate::utils::vector_math::radec_to_unit_vector(ra, dec))
-            .collect();
-
-        // Single child, evaluated at the rotated direction — pass through unprefixed.
-        if matches!(self.roll_reference, RollReference::North) {
-            // Rotation is time-invariant for the north reference: rotate once per
-            // target and delegate directly, letting the child broadcast over times.
-            let mut rotated_units = Array2::<f64>::zeros((n_targets, 3));
-            for (i, target_unit) in target_units.iter().enumerate() {
-                let rotated = self.rotated_target_for_time_with_params(
-                    target_unit,
-                    &[0.0, 0.0, 0.0],
-                    params,
-                )?;
-                rotated_units[[i, 0]] = rotated[0];
-                rotated_units[[i, 1]] = rotated[1];
-                rotated_units[[i, 2]] = rotated[2];
-            }
-            let (rotated_ras, rotated_decs) = unit_vectors_to_radec_batch(&rotated_units);
-            return self.constraint.compute_named_values_at_roll(
-                ephemeris,
-                &rotated_ras,
-                &rotated_decs,
-                time_indices,
-                target_roll,
-            );
-        }
-
-        // Sun reference: the rotation depends on the Sun direction at each timestamp,
-        // so evaluate one time column at a time (same cost pattern already used by
-        // in_constraint_batch for this reference mode).
-        let all_times = ephemeris.get_times()?;
-        let indices: Vec<usize> = if let Some(subset) = time_indices {
-            subset.to_vec()
-        } else {
-            (0..all_times.len()).collect()
-        };
-
-        let sun_positions = ephemeris.get_sun_positions()?;
-        let observer_positions = ephemeris.get_gcrs_positions()?;
-
-        let mut merged: HashMap<String, Array2<f64>> = HashMap::new();
-        let mut rotated_units = Array2::<f64>::zeros((n_targets, 3));
-
-        for (col, &time_idx) in indices.iter().enumerate() {
-            let sun_rel = [
-                sun_positions[[time_idx, 0]] - observer_positions[[time_idx, 0]],
-                sun_positions[[time_idx, 1]] - observer_positions[[time_idx, 1]],
-                sun_positions[[time_idx, 2]] - observer_positions[[time_idx, 2]],
-            ];
-
-            for (i, target_unit) in target_units.iter().enumerate() {
-                let rotated =
-                    self.rotated_target_for_time_with_params(target_unit, &sun_rel, params)?;
-                rotated_units[[i, 0]] = rotated[0];
-                rotated_units[[i, 1]] = rotated[1];
-                rotated_units[[i, 2]] = rotated[2];
-            }
-
-            let (rotated_ras, rotated_decs) = unit_vectors_to_radec_batch(&rotated_units);
-            let column_values = self.constraint.compute_named_values_at_roll(
-                ephemeris,
-                &rotated_ras,
-                &rotated_decs,
-                Some(&[time_idx]),
-                target_roll,
-            )?;
-
-            for (key, arr) in column_values {
-                let entry = merged
-                    .entry(key)
-                    .or_insert_with(|| Array2::<f64>::zeros((n_targets, indices.len())));
-                for row in 0..n_targets {
-                    entry[[row, col]] = arr[[row, 0]];
-                }
-            }
-        }
-
-        Ok(merged)
+        self.rotated_grid(
+            ephemeris,
+            target_ras,
+            target_decs,
+            time_indices,
+            target_roll.map(EvaluationRoll::Fixed),
+            |ras, decs, indices, roll| {
+                self.constraint.compute_named_values_at_roll(
+                    ephemeris,
+                    ras,
+                    decs,
+                    indices,
+                    roll.map(EvaluationRoll::degrees),
+                )
+            },
+        )
     }
 
-    /// Rotate the targets once, then take both the combined mask and the wrapped
-    /// subtree's leaf masks from a single evaluation at the rotated directions.
-    ///
-    /// The child's cause tags pass through unprefixed (mirroring `compute_named_values`
-    /// above). Without this override the trait default would collapse a wrapped
-    /// subtree's leaf attribution into one `boresight_offset` tag, hiding which inner
-    /// leaf (e.g. `sun`, `moon`) is actually responsible and making the wrapped subtree
-    /// count as a single leaf for witness selection.
-    ///
-    /// `roll_deg` is picked apart the same way `in_constraint_batch_at_roll` does, into
-    /// the two independent sources of roll dependence: this node's own free pitch/yaw
-    /// offset (via `rotation_params_at_candidate_roll`) and a roll-dependent inner
-    /// constraint, which receives the same candidate roll so a coordinated sweep stays
-    /// coordinated through the offset wrapper.
-    ///
-    /// Unlike `in_constraint_batch`, this always reaches the child through RA/Dec rather
-    /// than trying `in_constraint_batch_unit_vectors` first: the child has to produce its
-    /// leaf masks from the RA/Dec entry point anyway, and routing both outputs through it
-    /// keeps them from disagreeing at a threshold while saving a whole second traversal.
+    // Keep the wrapped subtree's per-leaf attribution at the instrument attitude.
     fn in_constraint_batch_with_causes(
         &self,
-        ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
+        ephemeris: &dyn EphemerisBase,
         target_ras: &[f64],
         target_decs: &[f64],
         time_indices: Option<&[usize]>,
         roll_deg: Option<EvaluationRoll>,
     ) -> PyResult<BatchWithCauses> {
-        if target_ras.len() != target_decs.len() {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "target_ras and target_decs must have the same length",
-            ));
-        }
-
-        let (params, inner_roll) = match roll_deg {
-            Some(roll) => self.candidate_roll_dispatch(roll),
-            None => (self.rotation_params(), None),
-        };
-
-        let n_targets = target_ras.len();
-        let target_units: Vec<[f64; 3]> = target_ras
-            .iter()
-            .zip(target_decs.iter())
-            .map(|(&ra, &dec)| crate::utils::vector_math::radec_to_unit_vector(ra, dec))
-            .collect();
-
-        if matches!(self.roll_reference, RollReference::North) {
-            let mut rotated_units = Array2::<f64>::zeros((n_targets, 3));
-            for (i, target_unit) in target_units.iter().enumerate() {
-                let rotated = self.rotated_target_for_time_with_params(
-                    target_unit,
-                    &[0.0, 0.0, 0.0],
-                    params,
-                )?;
-                rotated_units[[i, 0]] = rotated[0];
-                rotated_units[[i, 1]] = rotated[1];
-                rotated_units[[i, 2]] = rotated[2];
-            }
-            let (rotated_ras, rotated_decs) = unit_vectors_to_radec_batch(&rotated_units);
-            return self.constraint.in_constraint_batch_with_causes(
-                ephemeris,
-                &rotated_ras,
-                &rotated_decs,
-                time_indices,
-                inner_roll,
-            );
-        }
-
-        // Sun-referenced roll: the rotation depends on the Sun direction and so changes
-        // with time, meaning targets must be re-rotated (and the child re-evaluated) one
-        // time column at a time — the same cost pattern `in_constraint_batch` uses here.
-        let all_times = ephemeris.get_times()?;
-        let indices: Vec<usize> = if let Some(subset) = time_indices {
-            subset.to_vec()
-        } else {
-            (0..all_times.len()).collect()
-        };
-
-        let sun_positions = ephemeris.get_sun_positions()?;
-        let observer_positions = ephemeris.get_gcrs_positions()?;
-
-        let n_times = indices.len();
-        let mut violated = Array2::<bool>::from_elem((n_targets, n_times), false);
-        let mut named: HashMap<String, Array2<bool>> = HashMap::new();
-        let mut rotated_units = Array2::<f64>::zeros((n_targets, 3));
-
-        for (col, &time_idx) in indices.iter().enumerate() {
-            let sun_rel = [
-                sun_positions[[time_idx, 0]] - observer_positions[[time_idx, 0]],
-                sun_positions[[time_idx, 1]] - observer_positions[[time_idx, 1]],
-                sun_positions[[time_idx, 2]] - observer_positions[[time_idx, 2]],
-            ];
-
-            for (i, target_unit) in target_units.iter().enumerate() {
-                let rotated =
-                    self.rotated_target_for_time_with_params(target_unit, &sun_rel, params)?;
-                rotated_units[[i, 0]] = rotated[0];
-                rotated_units[[i, 1]] = rotated[1];
-                rotated_units[[i, 2]] = rotated[2];
-            }
-
-            let (rotated_ras, rotated_decs) = unit_vectors_to_radec_batch(&rotated_units);
-            let column = self.constraint.in_constraint_batch_with_causes(
-                ephemeris,
-                &rotated_ras,
-                &rotated_decs,
-                Some(&[time_idx]),
-                inner_roll,
-            )?;
-
-            for row in 0..n_targets {
-                violated[[row, col]] = column.violated[[row, 0]];
-            }
-            for (key, arr) in column.named {
-                let entry = named
-                    .entry(key)
-                    .or_insert_with(|| Array2::<bool>::from_elem((n_targets, n_times), false));
-                for row in 0..n_targets {
-                    entry[[row, col]] = arr[[row, 0]];
-                }
-            }
-        }
-
-        Ok(BatchWithCauses { violated, named })
+        self.rotated_grid(
+            ephemeris,
+            target_ras,
+            target_decs,
+            time_indices,
+            roll_deg,
+            |ras, decs, indices, roll| {
+                self.constraint
+                    .in_constraint_batch_with_causes(ephemeris, ras, decs, indices, roll)
+            },
+        )
     }
 
     fn cause_tags(&self) -> Vec<String> {
@@ -1202,7 +1075,7 @@ impl ConstraintEvaluator for BoresightOffsetEvaluator {
     /// rotation) is sufficient here.
     fn compute_cause_value_keys(
         &self,
-        ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
+        ephemeris: &dyn EphemerisBase,
         target_ras: &[f64],
         target_decs: &[f64],
         time_indices: Option<&[usize]>,
@@ -1212,7 +1085,7 @@ impl ConstraintEvaluator for BoresightOffsetEvaluator {
         let target_units: Vec<[f64; 3]> = target_ras
             .iter()
             .zip(target_decs.iter())
-            .map(|(&ra, &dec)| crate::utils::vector_math::radec_to_unit_vector(ra, dec))
+            .map(|(&ra, &dec)| radec_to_unit_vector(ra, dec))
             .collect();
 
         let sun_rel: [f64; 3] = match self.roll_reference {
@@ -1260,12 +1133,13 @@ impl ConstraintEvaluator for BoresightOffsetEvaluator {
     }
 
     fn name_at_roll(&self, target_roll: Option<f64>) -> String {
+        let target_roll = target_roll.or(self.fixed_target_roll);
         let roll = target_roll.map_or(self.roll_deg.unwrap_or(0.0), |r| {
             coordinated_roll_ccw_deg(self.roll_deg.unwrap_or(0.0), self.roll_clockwise, r)
         });
         format!(
-            "BoresightOffset({}, roll={:.3}°, roll_clockwise={}, roll_reference={}, pitch={:.3}°, yaw={:.3}°)",
-            self.constraint.name_at_roll(target_roll),
+            "BoresightOffset({}, roll={:.3}°, roll_clockwise={}, roll_reference={}, pitch={:.3}°, yaw={:.3}°, twist={:.3}°)",
+            self.constraint.name(),
             roll,
             target_roll.is_none() && self.roll_clockwise,
             match self.roll_reference {
@@ -1273,7 +1147,8 @@ impl ConstraintEvaluator for BoresightOffsetEvaluator {
                 RollReference::North => "north",
             },
             self.pitch_deg,
-            self.yaw_deg
+            self.yaw_deg,
+            self.twist_deg
         )
     }
 
@@ -1322,6 +1197,8 @@ mod tests {
             }),
             roll_deg: Some(15.0),
             roll_free: false,
+            twist_deg: 0.0,
+            fixed_target_roll: None,
             pitch_deg: 20.0,
             yaw_deg: 10.0,
             roll_clockwise: false,
@@ -1346,7 +1223,7 @@ mod tests {
     impl ConstraintEvaluator for DummyLeaf {
         fn evaluate(
             &self,
-            _ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
+            _ephemeris: &dyn EphemerisBase,
             _target_ra: f64,
             _target_dec: f64,
             _time_indices: Option<&[usize]>,
@@ -1356,7 +1233,7 @@ mod tests {
 
         fn in_constraint_batch(
             &self,
-            _ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
+            _ephemeris: &dyn EphemerisBase,
             _target_ras: &[f64],
             _target_decs: &[f64],
             _time_indices: Option<&[usize]>,
@@ -1378,6 +1255,8 @@ mod tests {
             constraint: Box::new(DummyLeaf),
             roll_deg: Some(roll_deg),
             roll_free: true,
+            twist_deg: 0.0,
+            fixed_target_roll: None,
             pitch_deg: 5.0,
             yaw_deg: 3.0,
             roll_clockwise,

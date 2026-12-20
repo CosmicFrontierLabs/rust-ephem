@@ -315,6 +315,7 @@ class RustConstraintMixin(BaseModel):
         roll_reference: RollReference = RollReference.NORTH,
         pitch_deg: float = 0.0,
         yaw_deg: float = 0.0,
+        twist_deg: float = 0.0,
     ) -> BoresightOffsetConstraint: ...
     def __and__(self, other: ConstraintConfig) -> AndConstraint: ...
     def __or__(self, other: ConstraintConfig) -> OrConstraint: ...
@@ -432,6 +433,7 @@ class BoresightOffsetConstraint(RustConstraintMixin):
     roll_reference: RollReference = ...
     pitch_deg: float = 0.0
     yaw_deg: float = 0.0
+    twist_deg: float = 0.0
 
 class BrightStarConstraint(RustConstraintMixin):
     type: Literal["bright_star"] = "bright_star"
