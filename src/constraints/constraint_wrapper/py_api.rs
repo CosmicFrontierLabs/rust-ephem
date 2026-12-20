@@ -1329,11 +1329,13 @@ impl PyConstraint {
     ///     roll_reference (str): Roll-zero reference axis: "north" (default) or "sun".
     ///     pitch_deg (float): Pitch angle about +Y in degrees
     ///     yaw_deg (float): Yaw angle about +Z in degrees
+    ///     twist_deg (float): Additional roll about the offset line of sight in
+    ///         degrees, positive from instrument +Y toward +Z.
     ///
     /// Returns:
     ///     Constraint: A new boresight-offset wrapped constraint
     #[staticmethod]
-    #[pyo3(signature = (constraint, roll_deg=0.0, roll_clockwise=false, roll_reference="north", pitch_deg=0.0, yaw_deg=0.0))]
+    #[pyo3(signature = (constraint, roll_deg=0.0, roll_clockwise=false, roll_reference="north", pitch_deg=0.0, yaw_deg=0.0, twist_deg=0.0))]
     fn boresight_offset(
         constraint: PyRef<PyConstraint>,
         roll_deg: f64,
@@ -1341,15 +1343,16 @@ impl PyConstraint {
         roll_reference: &str,
         pitch_deg: f64,
         yaw_deg: f64,
+        twist_deg: f64,
     ) -> PyResult<Self> {
         if !roll_deg.is_finite() {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "roll_deg must be a finite number",
             ));
         }
-        if !pitch_deg.is_finite() || !yaw_deg.is_finite() {
+        if !pitch_deg.is_finite() || !yaw_deg.is_finite() || !twist_deg.is_finite() {
             return Err(pyo3::exceptions::PyValueError::new_err(
-                "pitch_deg and yaw_deg must be finite numbers",
+                "pitch_deg, yaw_deg and twist_deg must be finite numbers",
             ));
         }
 
@@ -1368,7 +1371,8 @@ impl PyConstraint {
             "roll_clockwise": roll_clockwise,
             "roll_reference": roll_reference_normalized,
             "pitch_deg": pitch_deg,
-            "yaw_deg": yaw_deg
+            "yaw_deg": yaw_deg,
+            "twist_deg": twist_deg
         });
 
         config_obj["roll_deg"] = serde_json::json!(roll_deg);
@@ -2146,8 +2150,6 @@ impl PyConstraint {
         let target_decs = vec![target_dec; n_roll_samples];
 
         // Dispatch to a typed ephemeris reference, then run the vectorized sweep.
-        // roll_sweep_vec calls in_constraint_batch once per leaf constraint with all N
-        // pre-rotated targets, reducing O(N × leaves) calls to O(leaves).
         let violated: Vec<bool> =
             self.with_evaluation_ephemeris(bound, Some(time), None, |ephem_ref, indices| {
                 let time_idx = match indices {
