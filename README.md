@@ -247,12 +247,19 @@ For observatories with multiple instruments on the same mount, you can require
 that the primary target direction is also valid for a secondary instrument whose
 boresight is offset by fixed Euler angles.
 
-Two roll concepts are supported:
+The wrapper rotates the whole instrument frame. Roll-dependent constraints use the
+instrument's roll measured from local east toward north at its own boresight.
+For example, ``solar.boresight_offset(yaw_deg=4, twist_deg=20)`` turns the
+boresight 4° toward +Y and then rotates the instrument 20° about its new line
+of sight.
 
 - ``boresight_offset(..., roll_deg=<value>, ...)`` — the **fixed mechanical roll** of the
   instrument relative to the spacecraft coordinate frame.  Defaults to ``0.0`` (instrument
-  aligned with spacecraft).  This is a property of the hardware, not the observation.
-- ``evaluate(..., target_roll=...)`` / ``in_constraint_batch(..., target_roll=...)`` —
+  aligned with spacecraft). It acts before yaw and pitch, so it rotates both the
+  offset direction and the instrument axes.
+- ``twist_deg`` adds a final rotation about the offset line of sight without moving
+  it. Positive angles turn instrument +Y toward +Z, independent of ``roll_clockwise``.
+- ``evaluate(..., target_roll=...)`` / ``in_constraint_batch(..., target_rolls=...)`` —
   the **commanded spacecraft roll** at observation time, applied on top of the instrument
   offset.  This is separate so you can test different roll states without redefining the
   instrument.

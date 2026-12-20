@@ -814,6 +814,7 @@ class Constraint:
         roll_reference: Literal["sun", "north"] = "north",
         pitch_deg: float = 0.0,
         yaw_deg: float = 0.0,
+        twist_deg: float = 0.0,
     ) -> Constraint:
         """
         Wrap a constraint with a fixed boresight Euler-angle offset.
@@ -831,6 +832,8 @@ class Constraint:
             roll_reference: Roll-zero reference axis: "north" or "sun".
             pitch_deg: Pitch angle about +Y in degrees
             yaw_deg: Yaw angle about +Z in degrees
+            twist_deg: Additional roll in degrees about the offset line of sight,
+                positive from instrument +Y toward +Z, independent of roll_clockwise.
 
         Returns:
             A new offset-wrapped Constraint
