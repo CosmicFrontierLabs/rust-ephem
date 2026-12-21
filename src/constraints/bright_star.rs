@@ -674,9 +674,8 @@ impl ConstraintEvaluator for BrightStarEvaluator {
         time_indices: Option<&[usize]>,
         n_roll_samples: usize,
     ) -> PyResult<Array2<bool>> {
-        let (target_ras, target_decs) =
-            catalogue_targets(ephemeris, target_ras, target_decs, time_indices)?;
-        let (target_ras, target_decs) = (&*target_ras, &*target_decs);
+        // in_constraint_batch takes the targets back to the catalogue frame
+        // itself, so it is handed the targets as they arrived.
         let vertices = match &self.fov {
             FovDefinition::Polygon {
                 vertices,
@@ -684,6 +683,9 @@ impl ConstraintEvaluator for BrightStarEvaluator {
             } => vertices,
             _ => return self.in_constraint_batch(ephemeris, target_ras, target_decs, time_indices),
         };
+        let (target_ras, target_decs) =
+            catalogue_targets(ephemeris, target_ras, target_decs, time_indices)?;
+        let (target_ras, target_decs) = (&*target_ras, &*target_decs);
 
         let n_times = match time_indices {
             Some(idx) => idx.len(),
@@ -746,9 +748,8 @@ impl ConstraintEvaluator for BrightStarEvaluator {
         time_indices: Option<&[usize]>,
         roll_deg: EvaluationRoll,
     ) -> PyResult<Array2<bool>> {
-        let (target_ras, target_decs) =
-            catalogue_targets(ephemeris, target_ras, target_decs, time_indices)?;
-        let (target_ras, target_decs) = (&*target_ras, &*target_decs);
+        // in_constraint_batch takes the targets back to the catalogue frame
+        // itself, so it is handed the targets as they arrived.
         let vertices = match &self.fov {
             FovDefinition::Polygon { vertices, roll_rad }
                 if roll_deg.is_fixed() || roll_rad.is_none() =>
@@ -757,6 +758,9 @@ impl ConstraintEvaluator for BrightStarEvaluator {
             }
             _ => return self.in_constraint_batch(ephemeris, target_ras, target_decs, time_indices),
         };
+        let (target_ras, target_decs) =
+            catalogue_targets(ephemeris, target_ras, target_decs, time_indices)?;
+        let (target_ras, target_decs) = (&*target_ras, &*target_decs);
 
         let all_times = ephemeris.get_times()?;
         let n_times = match time_indices {

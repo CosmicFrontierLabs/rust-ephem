@@ -852,3 +852,30 @@ def test_apparent_moving_body(spacecraft: Any) -> None:
         rtol=0,
     )
     np.testing.assert_allclose(track.ras, ras)
+
+
+@pytest.mark.parametrize(
+    "method", ["in_constraint", "in_constraint_batch", "in_constraint_elementwise"]
+)
+def test_apparent_bright_star_circle_ignores_roll(spacecraft: Any, method: str) -> None:
+    """A circular field does not depend on roll, so a roll leaves the apparent
+    answer at the edge of the field unchanged."""
+    star = re.BrightStarConstraint(stars=[STAR], fov_radius=0.5)
+    time = spacecraft.timestamp[ROW]
+    ras, decs = star_field()
+
+    def run(**kw: Any) -> list[bool]:
+        if method == "in_constraint":
+            if "target_rolls" in kw:
+                kw["target_roll"] = kw.pop("target_rolls")[0]
+            return [
+                bool(star.in_constraint(time, spacecraft, float(ra), float(dec), **kw))
+                for ra, dec in zip(ras, decs)
+            ]
+        times = [time] * len(ras) if method.endswith("elementwise") else [time]
+        result = getattr(star, method)(spacecraft, ras, decs, times=times, **kw)
+        return [bool(x) for x in np.asarray(result).ravel()]
+
+    expected = run(apparent=True)
+    assert len(set(expected)) == 2
+    assert run(apparent=True, target_rolls=[30.0] * len(ras)) == expected
