@@ -1,7 +1,8 @@
 use super::core::EvaluationRoll;
 /// Bright star avoidance constraint
 ///
-/// Violated when any catalog star falls within the telescope field of view.
+/// Violated when at least `min_stars` catalog stars (one by default) fall
+/// within the telescope field of view.
 /// FoV is defined either as a circle (radius around boresight) or a polygon
 /// in instrument frame coordinates that rotates with spacecraft roll.
 use super::core::{ConstraintConfig, ConstraintEvaluator, ConstraintResult};
@@ -29,6 +30,13 @@ pub struct BrightStarConfig {
     /// Roll angle in degrees (position angle of instrument +v from north, east of north).
     /// None means sweep all rolls: violated only if every roll has a star in the FoV.
     pub roll_deg: Option<f64>,
+    /// Number of stars that must be inside the FoV for a violation.
+    #[serde(default = "default_min_stars")]
+    pub min_stars: usize,
+}
+
+pub fn default_min_stars() -> usize {
+    1
 }
 
 impl ConstraintConfig for BrightStarConfig {
@@ -72,6 +80,7 @@ impl ConstraintConfig for BrightStarConfig {
             stars,
             fov,
             bounding_cos,
+            min_stars: self.min_stars.max(1),
             catalogue: Default::default(),
         })
     }
@@ -120,6 +129,8 @@ pub struct BrightStarEvaluator {
     /// Precomputed cos(max_polygon_radius + 1°) for fast star rejection in polygon mode.
     /// None for circular FoV (unused).
     bounding_cos: Option<f64>,
+    /// Number of stars that must be inside the FoV for a violation (at least 1).
+    min_stars: usize,
 }
 
 impl BrightStarEvaluator {
@@ -136,11 +147,13 @@ impl BrightStarEvaluator {
         radius_cos: f64,
         direction: impl Fn(usize) -> [f64; 3],
     ) -> PyResult<Option<Vec<bool>>> {
+        // The GPU kernel reports whether any star is in the circle, so a count
+        // above one is always found on the CPU.
         // A CPU search stops at the first hit. The sky fraction of a circular
         // field estimates the number of stars examined for a uniform catalogue.
         let expected_scan = (2.0 / (1.0 - radius_cos)).ceil() as usize;
         let comparisons = count.saturating_mul(self.stars.len().min(expected_scan));
-        if comparisons < 67_108_864 || !super::gpu::enabled() {
+        if self.min_stars > 1 || comparisons < 67_108_864 || !super::gpu::enabled() {
             return Ok(None);
         }
         let units: Vec<_> = (0..count).map(direction).collect();
@@ -155,20 +168,24 @@ impl BrightStarEvaluator {
             return Ok(hits);
         }
         Ok(each_target_index(0..targets.nrows(), |i| {
-            self.any_star_in_circle(direction(i), radius_cos)
+            self.enough_stars_in_circle(direction(i), radius_cos)
         }))
     }
 
-    fn any_star_in_circle(&self, target_unit: [f64; 3], cos_radius: f64) -> bool {
-        for star in &self.stars {
-            let cos_sep = target_unit[0] * star.unit[0]
-                + target_unit[1] * star.unit[1]
-                + target_unit[2] * star.unit[2];
-            if cos_sep > cos_radius {
-                return true;
-            }
-        }
-        false
+    /// True when at least `min_stars` stars are inside the circle. The scan
+    /// stops at the star that completes the count.
+    fn enough_stars_in_circle(&self, target_unit: [f64; 3], cos_radius: f64) -> bool {
+        self.stars
+            .iter()
+            .filter(|star| {
+                target_unit[0] * star.unit[0]
+                    + target_unit[1] * star.unit[1]
+                    + target_unit[2] * star.unit[2]
+                    > cos_radius
+            })
+            .take(self.min_stars)
+            .count()
+            == self.min_stars
     }
 
     fn nearest_cosines(&self, ras: &[f64], decs: &[f64]) -> PyResult<Vec<f64>> {
@@ -301,6 +318,27 @@ impl BrightStarEvaluator {
         out
     }
 
+    /// True when at least `min_stars` of the projected stars are inside the
+    /// polygon at one roll. The scan stops at the star that completes the count.
+    fn enough_stars_in_polygon(
+        &self,
+        nearby: &[(f64, f64)],
+        sin_roll: f64,
+        cos_roll: f64,
+        vertices: &[[f64; 2]],
+    ) -> bool {
+        nearby.len() >= self.min_stars
+            && nearby
+                .iter()
+                .filter(|&&(east, north)| {
+                    let (u, v) = Self::to_instrument(east, north, sin_roll, cos_roll);
+                    Self::point_in_polygon(u.to_degrees(), v.to_degrees(), vertices)
+                })
+                .take(self.min_stars)
+                .count()
+                == self.min_stars
+    }
+
     // ── Top-level check ───────────────────────────────────────────────────────
 
     /// Returns true when the constraint is violated for this target.
@@ -313,7 +351,7 @@ impl BrightStarEvaluator {
                 let (sin_dec, cos_dec) = target_dec_rad.sin_cos();
                 let (sin_ra, cos_ra) = target_ra_rad.sin_cos();
                 let target_unit = [cos_dec * cos_ra, cos_dec * sin_ra, sin_dec];
-                self.any_star_in_circle(target_unit, *cos_radius)
+                self.enough_stars_in_circle(target_unit, *cos_radius)
             }
 
             FovDefinition::Polygon { vertices, roll_rad } => {
@@ -328,22 +366,17 @@ impl BrightStarEvaluator {
 
                 if let Some(&roll) = roll_rad.as_ref() {
                     let (sin_roll, cos_roll) = roll.sin_cos();
-                    nearby.iter().any(|&(east, north)| {
-                        let (u, v) = Self::to_instrument(east, north, sin_roll, cos_roll);
-                        Self::point_in_polygon(u.to_degrees(), v.to_degrees(), vertices)
-                    })
+                    self.enough_stars_in_polygon(&nearby, sin_roll, cos_roll, vertices)
                 } else {
                     // Sweep N_ROLL_SAMPLES roll angles evenly over [0°, 360°).
-                    // Violated only if every roll has at least one star in the FoV
+                    // Violated only if every roll has enough stars in the FoV
                     // (i.e., no clear roll exists).
                     let roll_step = 2.0 * PI / N_ROLL_SAMPLES as f64;
                     for step in 0..N_ROLL_SAMPLES {
                         let roll = step as f64 * roll_step;
                         let (sin_roll, cos_roll) = roll.sin_cos();
-                        let any_blocked = nearby.iter().any(|&(east, north)| {
-                            let (u, v) = Self::to_instrument(east, north, sin_roll, cos_roll);
-                            Self::point_in_polygon(u.to_degrees(), v.to_degrees(), vertices)
-                        });
+                        let any_blocked =
+                            self.enough_stars_in_polygon(&nearby, sin_roll, cos_roll, vertices);
                         if !any_blocked {
                             return false; // clear roll found
                         }
@@ -351,6 +384,15 @@ impl BrightStarEvaluator {
                     true // every roll blocked
                 }
             }
+        }
+    }
+
+    /// The star count of a name, with the required number when it is above one.
+    fn star_count(&self) -> String {
+        if self.min_stars > 1 {
+            format!("at least {} of {} stars", self.min_stars, self.stars.len())
+        } else {
+            format!("{} stars", self.stars.len())
         }
     }
 
@@ -362,20 +404,20 @@ impl BrightStarEvaluator {
         match &self.fov {
             FovDefinition::Circle { cos_radius } => {
                 let r = cos_radius.acos().to_degrees();
-                format!("BrightStar(fov_radius={r:.3}°, {} stars)", self.stars.len())
+                format!("BrightStar(fov_radius={r:.3}°, {})", self.star_count())
             }
             FovDefinition::Polygon { vertices, roll_rad } => {
                 match target_roll.map(f64::to_radians).or(*roll_rad) {
                     Some(r) => format!(
-                        "BrightStar(fov_polygon={} vertices, roll={:.1}°, {} stars)",
+                        "BrightStar(fov_polygon={} vertices, roll={:.1}°, {})",
                         vertices.len(),
                         r.to_degrees(),
-                        self.stars.len()
+                        self.star_count()
                     ),
                     None => format!(
-                        "BrightStar(fov_polygon={} vertices, any_roll, {} stars)",
+                        "BrightStar(fov_polygon={} vertices, any_roll, {})",
                         vertices.len(),
-                        self.stars.len()
+                        self.star_count()
                     ),
                 }
             }
@@ -515,6 +557,10 @@ impl ConstraintEvaluator for BrightStarEvaluator {
         let FovDefinition::Circle { cos_radius } = self.fov else {
             return Ok(None);
         };
+        // The nearest star decides a violation only when one star is enough.
+        if self.min_stars > 1 {
+            return Ok(None);
+        }
         let (ras, decs) = catalogue_targets(ephemeris, target_ras, target_decs, time_indices)?;
         let times = ephemeris.get_times()?;
         let shape = (ras.len(), time_indices.map_or(times.len(), |v| v.len()));
@@ -589,12 +635,7 @@ impl ConstraintEvaluator for BrightStarEvaluator {
                     cells,
                     first,
                     offsets.len(),
-                    |i| {
-                        offsets[i - first].iter().any(|&(east, north)| {
-                            let (u, v) = Self::to_instrument(east, north, sr, cr);
-                            Self::point_in_polygon(u.to_degrees(), v.to_degrees(), vertices)
-                        })
-                    },
+                    |i| self.enough_stars_in_polygon(&offsets[i - first], sr, cr, vertices),
                 ))
             },
         )))
@@ -727,10 +768,8 @@ impl ConstraintEvaluator for BrightStarEvaluator {
                 return false;
             }
             for &(sin_roll, cos_roll) in &roll_table {
-                let any_blocked = nearby.iter().any(|&(east, north)| {
-                    let (u, v) = Self::to_instrument(east, north, sin_roll, cos_roll);
-                    Self::point_in_polygon(u.to_degrees(), v.to_degrees(), vertices)
-                });
+                let any_blocked =
+                    self.enough_stars_in_polygon(&nearby, sin_roll, cos_roll, vertices);
                 if !any_blocked {
                     return false; // clear roll exists for this target
                 }
@@ -790,10 +829,7 @@ impl ConstraintEvaluator for BrightStarEvaluator {
             let target_unit = [cos_tdec * cos_tra, cos_tdec * sin_tra, sin_tdec];
             let nearby =
                 self.nearby_tangent_offsets(target_unit, target_ra_rad, sin_tdec, cos_tdec);
-            nearby.iter().any(|&(east, north)| {
-                let (u, v) = Self::to_instrument(east, north, sin_roll, cos_roll);
-                Self::point_in_polygon(u.to_degrees(), v.to_degrees(), vertices)
-            })
+            self.enough_stars_in_polygon(&nearby, sin_roll, cos_roll, vertices)
         });
 
         let mut result = Array2::from_elem((n_targets, n_times), false);
@@ -848,10 +884,7 @@ impl ConstraintEvaluator for BrightStarEvaluator {
             let cos_tdec = target_dec_rad.cos();
             let nearby =
                 self.nearby_tangent_offsets([ux, uy, uz], target_ra_rad, sin_tdec, cos_tdec);
-            nearby.iter().any(|&(east, north)| {
-                let (u, v) = Self::to_instrument(east, north, sin_roll, cos_roll);
-                Self::point_in_polygon(u.to_degrees(), v.to_degrees(), vertices)
-            })
+            self.enough_stars_in_polygon(&nearby, sin_roll, cos_roll, vertices)
         }))
     }
 
@@ -895,10 +928,7 @@ impl ConstraintEvaluator for BrightStarEvaluator {
                         sin_tdec,
                         cos_tdec,
                     );
-                    nearby.iter().any(|&(east, north)| {
-                        let (u, v) = Self::to_instrument(east, north, sin_roll, cos_roll);
-                        Self::point_in_polygon(u.to_degrees(), v.to_degrees(), vertices)
-                    })
+                    self.enough_stars_in_polygon(&nearby, sin_roll, cos_roll, vertices)
                 }))
             }
 
@@ -933,10 +963,8 @@ impl ConstraintEvaluator for BrightStarEvaluator {
                         return false; // accessible at every roll
                     }
                     for &(sin_roll, cos_roll) in &roll_table {
-                        let any_blocked = nearby.iter().any(|&(east, north)| {
-                            let (u, v) = Self::to_instrument(east, north, sin_roll, cos_roll);
-                            Self::point_in_polygon(u.to_degrees(), v.to_degrees(), vertices)
-                        });
+                        let any_blocked =
+                            self.enough_stars_in_polygon(&nearby, sin_roll, cos_roll, vertices);
                         if !any_blocked {
                             return false; // a clear roll exists for this target
                         }

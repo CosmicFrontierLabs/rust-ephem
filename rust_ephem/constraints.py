@@ -2331,8 +2331,8 @@ class OrbitPoleConstraint(RustConstraintMixin):
 class BrightStarConstraint(RustConstraintMixin):
     """Bright star avoidance constraint
 
-    Violated when any star from the supplied catalog falls within the telescope
-    field of view.  The FoV is defined either as a circle (radius around boresight)
+    Violated when at least ``min_stars`` stars of the supplied catalog (one by
+    default) fall within the telescope field of view.  The FoV is defined either as a circle (radius around boresight)
     or as a polygon in instrument frame coordinates that rotates with spacecraft roll.
 
     Attributes:
@@ -2346,6 +2346,7 @@ class BrightStarConstraint(RustConstraintMixin):
             Only applicable with fov_polygon. None (default) means sweep all roll
             angles: the constraint is violated only when every roll has a star inside
             the FoV.
+        min_stars: Number of stars that must be inside the FoV for a violation.
     """
 
     type: Literal["bright_star"] = "bright_star"
@@ -2362,6 +2363,11 @@ class BrightStarConstraint(RustConstraintMixin):
     roll_deg: float | None = Field(
         default=None,
         description="Roll angle (PA of instrument +v from north). None = sweep all rolls.",
+    )
+    min_stars: int = Field(
+        default=1,
+        ge=1,
+        description="Number of stars that must be inside the FoV for a violation",
     )
 
     @model_validator(mode="after")

@@ -439,6 +439,7 @@ class BrightStarConstraint(RustConstraintMixin):
     fov_radius: float | None = None
     fov_polygon: list[tuple[float, float]] | None = None
     roll_deg: float | None = None
+    min_stars: int = 1
 
 class PointSourceTransmittance(BaseModel):
     off_axis_deg: list[float]

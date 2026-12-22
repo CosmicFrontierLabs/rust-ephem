@@ -513,11 +513,13 @@ class Constraint:
         fov_radius: float | None = None,
         fov_polygon: list[tuple[float, float]] | None = None,
         roll_deg: float | None = None,
+        min_stars: int = 1,
     ) -> Constraint:
         """
         Create a bright star avoidance constraint.
 
-        Violated when any catalog star falls within the telescope field of view.
+        Violated when at least min_stars catalog stars fall within the telescope
+        field of view.
 
         Args:
             stars: Stars to avoid as (ra_deg, dec_deg) pairs.
@@ -529,6 +531,7 @@ class Constraint:
                 Only valid with fov_polygon. When None (default), all roll angles are
                 swept and the constraint is violated only if every roll has a star inside
                 the FoV.
+            min_stars: Number of stars that must be inside the FoV for a violation.
 
         Returns:
             A new Constraint instance
