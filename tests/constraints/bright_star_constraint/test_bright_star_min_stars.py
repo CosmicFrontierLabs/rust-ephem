@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import numpy as np
+import numpy.typing as npt
 import pytest
 from pydantic import ValidationError
 
@@ -75,7 +76,7 @@ def test_given_rolls_match_a_count_of_single_star_constraints(
     times = [ephemeris.timestamp[3]] * len(ras)
     single = BrightStarConstraint(stars=stars, min_stars=count, **_FIELDS[field])
 
-    def run(constraint: Any) -> np.ndarray:
+    def run(constraint: Any) -> npt.NDArray[np.bool_]:
         return np.asarray(
             constraint.in_constraint_elementwise(
                 ephemeris, ras, decs, times, target_rolls=rolls
