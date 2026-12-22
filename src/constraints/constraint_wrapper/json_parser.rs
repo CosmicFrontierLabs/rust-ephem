@@ -1,7 +1,7 @@
 use crate::constraints::airmass::AirmassConfig;
 use crate::constraints::alt_az::AltAzConfig;
 use crate::constraints::body_proximity::BodyProximityConfig;
-use crate::constraints::bright_star::BrightStarConfig;
+use crate::constraints::bright_star::{default_min_stars, BrightStarConfig};
 use crate::constraints::core::{ConstraintConfig, ConstraintEvaluator};
 use crate::constraints::daytime::{DaytimeConfig, TwilightType};
 use crate::constraints::earth_limb::EarthLimbConfig;
@@ -199,6 +199,8 @@ enum ConstraintSpec {
         fov_polygon: Option<Vec<[f64; 2]>>,
         #[serde(default)]
         roll_deg: Option<f64>,
+        #[serde(default = "default_min_stars")]
+        min_stars: usize,
     },
     #[serde(rename = "solar_roll")]
     SolarRoll {
@@ -488,13 +490,22 @@ impl ConstraintSpec {
                 fov_radius,
                 fov_polygon,
                 roll_deg,
-            } => Ok(BrightStarConfig {
-                stars,
-                fov_radius,
-                fov_polygon,
-                roll_deg,
+                min_stars,
+            } => {
+                if min_stars == 0 {
+                    return Err(pyo3::exceptions::PyValueError::new_err(
+                        "min_stars must be at least 1",
+                    ));
+                }
+                Ok(BrightStarConfig {
+                    stars,
+                    fov_radius,
+                    fov_polygon,
+                    roll_deg,
+                    min_stars,
+                }
+                .to_evaluator())
             }
-            .to_evaluator()),
             ConstraintSpec::SolarRoll {
                 tolerance_deg,
                 roll_deg,

@@ -938,17 +938,25 @@ impl PyConstraint {
     ///         (degrees east of north). Only valid with fov_polygon. When None (default),
     ///         all roll angles are swept: the constraint is violated only if every roll has
     ///         a star inside the FoV.
+    ///     min_stars (int): Number of stars that must be inside the FoV for a
+    ///         violation. Default 1.
     ///
     /// Returns:
     ///     Constraint: A new constraint object
-    #[pyo3(signature = (stars, fov_radius=None, fov_polygon=None, roll_deg=None))]
+    #[pyo3(signature = (stars, fov_radius=None, fov_polygon=None, roll_deg=None, min_stars=1))]
     #[staticmethod]
     fn bright_star(
         stars: Vec<(f64, f64)>,
         fov_radius: Option<f64>,
         fov_polygon: Option<Vec<(f64, f64)>>,
         roll_deg: Option<f64>,
+        min_stars: usize,
     ) -> PyResult<Self> {
+        if min_stars == 0 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "min_stars must be at least 1",
+            ));
+        }
         if stars.is_empty() {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "stars list cannot be empty",
@@ -1004,11 +1012,13 @@ impl PyConstraint {
             fov_radius,
             fov_polygon: poly_arr.clone(),
             roll_deg,
+            min_stars,
         };
 
         let mut json_obj = serde_json::json!({
             "type": "bright_star",
             "stars": stars_arr,
+            "min_stars": min_stars,
         });
         if let Some(r) = fov_radius {
             json_obj["fov_radius"] = serde_json::json!(r);

@@ -404,6 +404,7 @@ mod tests {
                     fov_radius: None,
                     fov_polygon: Some(polygon),
                     roll_deg: None,
+                    min_stars: 1,
                 }
                 .to_evaluator(),
                 true,
@@ -511,6 +512,7 @@ mod tests {
                     fov_radius: None,
                     fov_polygon: Some(polygon.clone()),
                     roll_deg: None,
+                    min_stars: 1,
                 }
                 .to_evaluator(),
                 // Time-invariant preparation chunks targets, rather than cells.
