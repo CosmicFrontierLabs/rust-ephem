@@ -165,20 +165,23 @@ pub fn radec_to_unit_vectors_batch(ras_deg: &[f64], decs_deg: &[f64]) -> Array2<
         "RA and Dec arrays must have same length"
     );
 
-    let n = ras_deg.len();
-    let mut result = Array2::<f64>::zeros((n, 3));
+    use rayon::prelude::*;
 
-    for (i, (&ra, &dec)) in ras_deg.iter().zip(decs_deg.iter()).enumerate() {
-        let ra_rad = ra.to_radians();
-        let dec_rad = dec.to_radians();
-        let cos_dec = dec_rad.cos();
-
-        result[[i, 0]] = cos_dec * ra_rad.cos();
-        result[[i, 1]] = cos_dec * ra_rad.sin();
-        result[[i, 2]] = dec_rad.sin();
-    }
-
-    result
+    // Keep the original double-precision directions for CPU refinement.
+    // Converting a full sky serially can cost more than the mask dispatch.
+    let direction = |(&ra, &dec): (&f64, &f64)| radec_to_unit_vector(ra, dec);
+    let rows: Vec<_> = if crate::utils::parallel::should_parallelize(ras_deg.len(), 16_384) {
+        ras_deg
+            .par_iter()
+            .zip(decs_deg)
+            .with_min_len(1024)
+            .map(direction)
+            .collect()
+    } else {
+        ras_deg.iter().zip(decs_deg).map(direction).collect()
+    };
+    Array2::from_shape_vec((rows.len(), 3), rows.into_flattened())
+        .expect("three components per target")
 }
 
 /// Convert multiple unit vectors to RA/Dec coordinates (vectorized)

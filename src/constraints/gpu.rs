@@ -8,7 +8,7 @@ mod batch;
 #[cfg(feature = "cubecl")]
 mod cube;
 #[cfg(feature = "cubecl")]
-pub(super) use batch::Catalogue;
+pub(super) use batch::{Catalogue, DirectionGrid};
 
 #[cfg(not(feature = "cubecl"))]
 pub(super) struct Catalogue;
@@ -24,10 +24,17 @@ const GPU_BUILD_REQUIRED: &str =
     "GPU execution requires a build with the Cargo gpu or cubecl feature";
 
 pub(super) fn enabled() -> bool {
-    matches!(
-        std::env::var("RUST_EPHEM_GPU").as_deref(),
-        Ok("1" | "cubecl")
-    )
+    let mode = std::env::var("RUST_EPHEM_GPU");
+    matches!(mode.as_deref(), Ok("1" | "cubecl"))
+        || (cfg!(feature = "cubecl") && mode.as_deref() == Ok("auto"))
+}
+
+/// In auto mode the native vectorised loop wins for a simple geometric
+/// mask. Multiple rules and large summaries amortize GPU dispatch, but
+/// running those kernels on CubeCL CPU loses to the native implementation.
+pub(super) fn auto_native_directions(simple_mask: bool) -> bool {
+    std::env::var("RUST_EPHEM_GPU").as_deref() == Ok("auto")
+        && (simple_mask || std::env::var("RUST_EPHEM_CUBECL_BACKEND").as_deref() == Ok("cpu"))
 }
 
 pub(super) const ANGULAR_MIN_PAIRS: usize = 4_194_304;
@@ -91,8 +98,8 @@ pub(super) fn dispatch_stray_sums(
     table: &StrayTable<'_>,
     first: usize,
     second: usize,
-    samples: &[f32],
-    cells: &[f32],
+    samples: Vec<f32>,
+    cells: Vec<f32>,
 ) -> PyResult<Vec<[f64; 2]>> {
     #[cfg(feature = "cubecl")]
     return batch::stray_sums(table, first, second, samples, cells)

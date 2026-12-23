@@ -3,13 +3,15 @@
 Use a release-built installation. With a cached planetary SPK, run:
     python scripts/benchmark_cubecl_backends.py
     python scripts/benchmark_cubecl_backends.py --list
+    python scripts/benchmark_cubecl_backends.py --auto --cases 'day-mixed-*' --backends metal
     python scripts/benchmark_cubecl_backends.py --cases 'day-*' --backends cpu metal
     python scripts/benchmark_cubecl_backends.py --kernel /path/to/de440s.bsp --output timings.json
 
 Each selected backend runs the same deterministic inputs. The native Rust baseline
 is always included. First-use Sun-mask probes are reported separately. The table
 shows warmed median milliseconds and speedup over native, including NumPy output
-materialization. Grid cases return the violation mask and all named angle arrays.
+materialization. Counts and windows are checked exactly in target order, outside
+the timed region. Grid cases return the violation mask and all named angle arrays.
 The full-day Sun grid returns 475 MB of angles alone. Use --cases to select a subset.
 Set RAYON_NUM_THREADS before starting the process to control native parallelism.
 """
@@ -29,7 +31,7 @@ from importlib.metadata import version
 from pathlib import Path
 from statistics import median
 from time import perf_counter_ns
-from typing import TypedDict
+from typing import Literal, TypedDict
 
 import numpy as np
 import numpy.typing as npt
@@ -38,7 +40,11 @@ import rust_ephem as re
 
 BACKENDS = ("native", "cpu", "wgpu", "metal", "cuda", "hip")
 STARS = 16_384
-Arrays = dict[str, npt.NDArray[np.bool_] | npt.NDArray[np.float64]]
+Summary = Literal["count", "windows"]
+Arrays = (
+    dict[str, npt.NDArray[np.bool_] | npt.NDArray[np.float64] | npt.NDArray[np.int64]]
+    | list[npt.NDArray[np.int64]]
+)
 
 
 class Timing(TypedDict):
@@ -88,6 +94,7 @@ class Case:
     apparent: bool = False
     satellite: bool = False
     fibonacci: bool = False
+    summary: Summary | None = None
 
     def prepare(self) -> Callable[[], Arrays]:
         # The one-epoch catalogue search uses the first row of the batch ephemeris.
@@ -96,6 +103,10 @@ class Case:
         indices = [0] if self.epochs == 1 else None
 
         def run() -> Arrays:
+            if self.summary == "count":
+                return {"count": self.rule.violated_count(eph, ra, dec)}
+            if self.summary == "windows":
+                return self.rule.visibility_windows(eph, ra, dec)
             if self.grid:
                 grid = self.rule.evaluate_grid(
                     eph, ra, dec, apparent=self.apparent, indices=indices
@@ -171,14 +182,45 @@ def scenarios() -> list[Case]:
             Case("bright-star-hits", narrow, epochs=1),
             Case("bright-star-wide-hits", wide, epochs=1),
             Case("bright-star-nearest-grid", narrow, epochs=1, grid=True),
+            # Cross two 8,192-target dispatch boundaries and leave a partial tile.
+            Case("bright-star-tiled-hits", narrow, targets=20_001, epochs=1),
+            Case(
+                "bright-star-tiled-nearest", narrow, targets=20_001, epochs=1, grid=True
+            ),
         )
     )
+    mixed = (sun | moon) & (earth | rules["orbit-pole"])
+    cases.append(Case("satellite-mixed-mask", mixed, satellite=True))
+    operations: tuple[Summary, ...] = ("count", "windows")
     # One Fibonacci direction per square degree or quarter square degree.
     for spacing in (1, 0.5):
         count = round(4 * np.pi * (180 / np.pi) ** 2 / spacing**2)
         cases.append(
             Case(f"day-sun-mask-{spacing}deg", sun, count, 1440, fibonacci=True)
         )
+        cases.append(
+            Case(
+                f"day-mixed-mask-{spacing}deg",
+                mixed,
+                count,
+                1440,
+                satellite=True,
+                fibonacci=True,
+            )
+        )
+        for label, rule in (("sun", sun), ("mixed", mixed)):
+            for op in operations:
+                cases.append(
+                    Case(
+                        f"day-{label}-{op}-{spacing}deg",
+                        rule,
+                        count,
+                        1440,
+                        satellite=label == "mixed",
+                        fibonacci=True,
+                        summary=op,
+                    )
+                )
         if spacing == 1:
             cases.append(
                 Case("day-sun-grid-1deg", sun, count, 1440, grid=True, fibonacci=True)
@@ -186,8 +228,9 @@ def scenarios() -> list[Case]:
     return cases
 
 
-def select(backend: str) -> None:
-    os.environ["RUST_EPHEM_GPU"] = "0" if backend == "native" else "1"
+def select(backend: str, *, auto: bool = False) -> None:
+    mode = "auto" if auto else "1"
+    os.environ["RUST_EPHEM_GPU"] = "0" if backend == "native" else mode
     os.environ["RUST_EPHEM_CUBECL_BACKEND"] = backend
 
 
@@ -198,6 +241,15 @@ def timed(call: Callable[[], Arrays]) -> tuple[Arrays, float]:
 
 
 def check(result: Arrays, reference: Arrays, case: Case, backend: str) -> None:
+    if isinstance(result, list) and isinstance(reference, list):
+        if len(result) != case.targets or any(
+            a.dtype != np.int64 or not np.array_equal(a, b)
+            for a, b in zip(result, reference, strict=True)
+        ):
+            raise ValueError(f"{case.name}/{backend}: visibility windows differ")
+        return
+    if isinstance(result, list) or isinstance(reference, list):
+        raise TypeError(f"{case.name}/{backend}: different result types")
     if case.grid and len(result) < 2:
         raise ValueError(f"{case.name}/{backend}: grid returned no angle values")
     if result.keys() != reference.keys():
@@ -205,6 +257,11 @@ def check(result: Arrays, reference: Arrays, case: Case, backend: str) -> None:
     for name, values in result.items():
         expected = reference[name]
         context = f"{case.name}/{backend}/{name}"
+        if name == "count":
+            if values.shape != (case.targets,) or values.dtype != np.int64:
+                raise ValueError(f"{context}: unexpected {values.shape} {values.dtype}")
+            np.testing.assert_array_equal(values, expected, err_msg=context)
+            continue
         dtype = np.bool_ if name == "mask" else np.float64
         if values.shape != (case.targets, case.epochs) or values.dtype != dtype:
             raise ValueError(f"{context}: unexpected {values.shape} {values.dtype}")
@@ -258,7 +315,9 @@ def probe_backends(
     return first_ms, unavailable
 
 
-def measure(case: Case, backends: list[str], repeats: int) -> dict[str, Timing]:
+def measure(
+    case: Case, backends: list[str], repeats: int, *, auto: bool = False
+) -> dict[str, Timing]:
     call = case.prepare()
     select("native")
     reference = call()
@@ -267,7 +326,7 @@ def measure(case: Case, backends: list[str], repeats: int) -> dict[str, Timing]:
     # field width can trigger native fallback even when a batch is large.
     dispatch = False
     if len(backends) > 1:
-        select("benchmark-routing-probe")
+        select("benchmark-routing-probe", auto=auto)
         try:
             call()
         except RuntimeError as error:
@@ -279,7 +338,7 @@ def measure(case: Case, backends: list[str], repeats: int) -> dict[str, Timing]:
     for rep in range(repeats + 1):
         offset = rep % len(backends)
         for backend in backends[offset:] + backends[:offset]:
-            select(backend)
+            select(backend, auto=auto)
             result, elapsed = timed(call)
             check(result, reference, case, backend)
             del result
@@ -292,6 +351,18 @@ def measure(case: Case, backends: list[str], repeats: int) -> dict[str, Timing]:
         route = "native"
         if backend != "native":
             route = "CubeCL eligible" if dispatch else "native fallback"
+            # The probe covers simple masks. With a CPU runtime, auto also
+            # keeps our geometric combinations and summaries on native Rust.
+            if (
+                auto
+                and backend == "cpu"
+                and not case.grid
+                and (
+                    case.summary
+                    or isinstance(case.rule, (re.OrConstraint, re.AndConstraint))
+                )
+            ):
+                route = "native fallback"
             if (
                 case.grid
                 and not case.apparent
@@ -319,6 +390,11 @@ def main() -> None:
     )
     parser.add_argument(
         "--list", action="store_true", help="list scenario names and sizes"
+    )
+    parser.add_argument(
+        "--auto",
+        action="store_true",
+        help="use adaptive dispatch for timed cases, after probing each runtime explicitly",
     )
     parser.add_argument(
         "--backends",
@@ -385,6 +461,7 @@ def main() -> None:
         "rayon_num_threads": os.getenv("RAYON_NUM_THREADS"),
         "kernel": str(args.kernel.resolve()) if args.kernel else "package cache",
         "repeats": args.repeats,
+        "adaptive_dispatch": args.auto,
         "first_sun_mask_ms": first_ms,
         "unavailable": unavailable,
     }
@@ -400,7 +477,7 @@ def main() -> None:
     )
     records = {}
     for case in selected:
-        timings = measure(case, available, args.repeats)
+        timings = measure(case, available, args.repeats, auto=args.auto)
         cells = []
         for backend in requested:
             if backend in unavailable:

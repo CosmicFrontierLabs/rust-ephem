@@ -134,6 +134,32 @@ the full apparent-place correction near a boundary. Altitude/azimuth masks
 similarly use the SOFA calculation near the limits. Polygon candidates are
 checked against the original vertices.
 
+Set `RUST_EPHEM_GPU=auto` to keep simple geometric direction masks on
+the native CPU while sending eligible combinations and large row summaries
+to the selected GPU. With the CubeCL CPU backend, auto mode keeps all three
+on native Rust. Other kernels follow the usual dispatch thresholds. These
+choices use fixed thresholds measured on Apple Silicon. To compare on your
+machine, run the following command with and without `--auto`.
+
+```sh
+python scripts/benchmark_cubecl_backends.py --auto --backends wgpu metal \
+  --cases sun-mask satellite-mixed-mask 'day-mixed-*'
+```
+
+Large constraint batches queue the next tile before waiting for the current
+one and return results in target and epoch order. Metal and wgpu reuse
+identical packed inputs up to 512 KiB each, retaining at most 3 MiB per
+thread on the host and another 3 MiB on each device.
+
+Geometric expressions with up to five direction tests can combine AND, OR
+and NOT in one pass. For at least 8,192 targets, 128 to 2,048 epochs and
+at least 8,388,608 target/time pairs, `violated_count` and
+`visibility_windows` can return summaries directly from the device.
+Rust recomputes rows near an angular boundary or with more than 32 windows
+in double precision. Other shapes and unsupported constraints keep the
+blockwise reduction. Constraint masks still return booleans and angle
+grids still return double-precision values.
+
 For a standalone geometric `SunConstraint.evaluate_grid` call, rust-ephem
 computes each separation and its violation flag from the same double-precision
 dot product. At 4,194,304 target/time pairs or more, the CubeCL CPU, CUDA, and

@@ -102,7 +102,9 @@ pub(super) fn fused_direction_mask(
     is_and: bool,
 ) -> PyResult<Array2<bool>> {
     let times = rules[0].epochs.len();
-    if gpu::mask_eligible(targets.nrows(), times, gpu::ANGULAR_MIN_PAIRS) {
+    if gpu::mask_eligible(targets.nrows(), times, gpu::ANGULAR_MIN_PAIRS)
+        && !gpu::auto_native_directions(false)
+    {
         if let Some(mask) = gpu::dispatch_fused_mask(targets, rules, is_and)? {
             return Ok(mask);
         }
@@ -216,7 +218,11 @@ pub(super) fn angle_mask(
     refine: Option<&(dyn Fn(usize, usize) -> bool + Sync)>,
     gpu_min_pairs: usize,
 ) -> PyResult<Option<Array2<bool>>> {
-    if gpu::mask_eligible(targets.nrows(), times, gpu_min_pairs) {
+    if gpu::mask_eligible(targets.nrows(), times, gpu_min_pairs)
+        && !(refine.is_none()
+            && matches!(angle, Angle::Direction | Angle::NearestPole)
+            && gpu::auto_native_directions(true))
+    {
         if let Some(mask) = gpu::dispatch_angle_mask(targets, times, &row, angle, refine)? {
             return Ok(Some(mask));
         }

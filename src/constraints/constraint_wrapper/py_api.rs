@@ -1766,6 +1766,8 @@ impl PyConstraint {
             target_rolls,
             n_roll_samples,
             apparent,
+            #[cfg(feature = "cubecl")]
+            (1, |row| i64::from(row[0])),
             |row| row.iter().filter(|&&violated| violated).count() as i64,
             |count| counts.push(count),
         )?;
@@ -1814,6 +1816,14 @@ impl PyConstraint {
             target_rolls,
             n_roll_samples,
             apparent,
+            #[cfg(feature = "cubecl")]
+            // One length and up to 32 inclusive pairs of 16-bit epoch indices.
+            (33, |row| {
+                row[1..=row[0] as usize]
+                    .iter()
+                    .flat_map(|v| [i64::from(v & 0xffff), i64::from(v >> 16)])
+                    .collect::<Vec<_>>()
+            }),
             |row| {
                 let mut windows: Vec<i64> = Vec::new();
                 let mut start = None;

@@ -1,6 +1,10 @@
 //! Host-side tiling, packed mask decoding, and f64 refinement for GPU kernels.
-use super::{cube, cube::Kernel, Angle, AngularBounds, DirectionBounds, StrayTable};
-use cubecl::server::Handle;
+use super::{
+    cube,
+    cube::{Input, Kernel},
+    Angle, AngularBounds, DirectionBounds, StrayTable,
+};
+use cubecl::bytes::Bytes;
 use ndarray::{s, Array2, ArrayViewMut2, Axis};
 use rayon::prelude::*;
 
@@ -28,15 +32,7 @@ fn decode_tile(
     mut mask: ArrayViewMut2<'_, bool>,
 ) {
     let words = times.div_ceil(32);
-    let parallel = mask.len() >= 131_072;
-    // A tile of a mask with more than 65,536 epochs is a strided view, but
-    // each of its rows is contiguous.
-    let mut rows: Vec<&mut [bool]> = mask
-        .rows_mut()
-        .into_iter()
-        .map(|row| row.into_slice().expect("contiguous mask row"))
-        .collect();
-    let decode = |(i, cells): (usize, &mut &mut [bool])| {
+    let decode = |(i, cells): (usize, &mut [bool])| {
         for (word, (cells, &[flags, mut uncertain])) in cells
             .chunks_mut(32)
             .zip(&packed[i * words..(i + 1) * words])
@@ -61,45 +57,30 @@ fn decode_tile(
             }
         }
     };
-    if parallel {
-        // Tasks of about 32,768 cells keep scheduling cost below the copy.
-        let rows_per_task = (32_768 / times).max(1);
-        rows.par_iter_mut()
+    // Full-width tiles are contiguous. Split those directly without
+    // building a list of row pointers for every dispatch.
+    let rows_per_task = (32_768 / times).max(1);
+    if let Some(cells) = mask.as_slice_mut() {
+        if cells.len() >= 131_072 {
+            cells
+                .par_chunks_mut(times)
+                .with_min_len(rows_per_task)
+                .enumerate()
+                .for_each(decode);
+        } else {
+            cells.chunks_mut(times).enumerate().for_each(decode);
+        }
+    } else {
+        // A partial epoch block is strided, but its rows are contiguous.
+        mask.rows_mut()
+            .into_iter()
+            .map(|row| row.into_slice().expect("contiguous mask row"))
+            .collect::<Vec<_>>()
+            .into_par_iter()
             .with_min_len(rows_per_task)
             .enumerate()
             .for_each(decode);
-    } else {
-        rows.iter_mut().enumerate().for_each(decode);
     }
-}
-
-/// One launched mask kernel and the block of the result it fills.
-struct Tile<'a> {
-    output: Handle,
-    first_row: usize,
-    first_epoch: usize,
-    cells: ArrayViewMut2<'a, bool>,
-}
-
-/// Read a launched tile, then decode it on the pool while the caller moves
-/// on to the next tile. `exact` decides a cell the kernel marked uncertain.
-fn finish_tile<'s>(
-    scope: &rayon::Scope<'s>,
-    client: &cubecl::prelude::Client,
-    tile: Tile<'s>,
-    exact: &'s (dyn Fn(usize, usize) -> bool + Sync),
-) -> Result<(), String> {
-    let data = cube::read(client, tile.output)?;
-    let (i, t, cells) = (tile.first_row, tile.first_epoch, tile.cells);
-    scope.spawn(move |_| {
-        decode_tile(
-            bytemuck::cast_slice(&data),
-            cells.ncols(),
-            |r, c| exact(i + r, t + c),
-            cells,
-        )
-    });
-    Ok(())
 }
 
 /// Run a mask kernel over every target and epoch in device-sized tiles.
@@ -116,48 +97,41 @@ fn run_tiles(
     let mut result = Array2::from_elem((targets.nrows(), times), false);
     let word_capacity = cube::mask_word_capacity(&client);
     let epoch_tile = 65_536.min(word_capacity.saturating_mul(32));
-    // The host decodes each tile on the thread pool while this thread waits
-    // on the device for the next one.
-    rayon::in_place_scope(|scope| -> Result<(), String> {
-        let client = &client;
-        let finish = |tile| finish_tile(scope, client, tile, exact);
-        let mut launched: Option<Tile<'_>> = None;
-        let mut columns = result.view_mut();
-        for first_epoch in (0..times).step_by(epoch_tile.max(1)) {
-            let epochs = epoch_tile.min(times - first_epoch);
-            let records = cube::storage(client, &geometry(first_epoch..first_epoch + epochs));
+    let client = &client;
+    let jobs = result
+        .axis_chunks_iter_mut(Axis(1), epoch_tile)
+        .enumerate()
+        .flat_map(|(block, columns)| {
+            let first_epoch = block * epoch_tile;
+            let epochs = columns.ncols();
+            let records = cube::upload_input(
+                client,
+                Bytes::from_elems(geometry(first_epoch..first_epoch + epochs)),
+                Input::Epochs,
+            );
             let words = epochs.div_ceil(32);
             let rows = word_capacity / words;
-            let (mut block_cells, later) = columns.split_at(Axis(1), epochs);
-            columns = later;
-            for i in (0..targets.nrows()).step_by(rows) {
-                let end = (i + rows).min(targets.nrows());
-                let (cells, below) = block_cells.split_at(Axis(0), end - i);
-                block_cells = below;
-                let vectors = targets.slice(s![i..end, ..]);
-                let target_buffer = cube::storage(
-                    client,
-                    &vectors.iter().map(|&v| v as f32).collect::<Vec<_>>(),
-                );
-                let output = cube::launch(
-                    client,
-                    kernel,
-                    [&target_buffer, &records],
-                    words * vectors.nrows(),
-                )?;
-                let tile = Tile {
-                    output,
-                    first_row: i,
-                    first_epoch,
-                    cells,
-                };
-                // Keep one kernel queued behind the one being read.
-                if let Some(previous) = launched.replace(tile) {
-                    finish(previous)?;
-                }
-            }
-        }
-        launched.map_or(Ok(()), finish)
+            columns
+                .into_axis_chunks_iter_mut(Axis(0), rows)
+                .enumerate()
+                .map(move |(index, cells)| {
+                    let first_row = index * rows;
+                    let vectors = targets.slice(s![first_row..first_row + cells.nrows(), ..]);
+                    let packed: Vec<f32> = vectors.iter().map(|&v| v as f32).collect();
+                    let buffer =
+                        cube::upload_input(client, Bytes::from_elems(packed), Input::Targets);
+                    let output =
+                        cube::launch(client, kernel, [&buffer, &records], words * cells.nrows());
+                    ((first_row, first_epoch, cells), [output])
+                })
+        });
+    cube::read_tiles(client, jobs, |(i, t, cells), [data]| {
+        decode_tile(
+            bytemuck::cast_slice(&data),
+            cells.ncols(),
+            |r, c| exact(i + r, t + c),
+            cells,
+        );
     })?;
     Ok(result)
 }
@@ -225,52 +199,182 @@ pub(super) fn fused_mask(
     rules: &[DirectionBounds],
     all: bool,
 ) -> Result<Option<Array2<bool>>, String> {
-    let times = rules.first().map_or(0, |rule| rule.epochs.len());
-    if targets.ncols() != 3 || !targets.iter().all(|x| x.abs() <= 1.000001) {
+    let Some(bounds) = DirectionRules::new(targets, rules) else {
         return Ok(None);
-    }
-    let mut epochs = Vec::with_capacity(rules.len());
-    for rule in rules {
-        let pole = match rule.angle {
-            Angle::Direction => false,
-            Angle::NearestPole => true,
-            _ => return Ok(None),
-        };
-        match kernel_epochs(rule.epochs.iter().copied()) {
-            Some(bounds) if bounds.len() == times => epochs.push((bounds, pole)),
-            _ => return Ok(None),
+    };
+    let kernel = Kernel::Fused {
+        rules: rules.len(),
+        all,
+    };
+    let exact = |i: usize, t: usize| {
+        let mut flags = bounds.violations(targets.row(i), t);
+        if all {
+            flags.all(|v| v)
+        } else {
+            flags.any(|v| v)
         }
+    };
+    run_tiles(
+        targets,
+        bounds.times,
+        kernel,
+        &|range| bounds.geometry(range),
+        &exact,
+    )
+    .map(Some)
+}
+
+/// Common layout and double-precision comparisons for both direction kernels.
+struct DirectionRules {
+    epochs: Vec<(Vec<[f64; 5]>, bool)>,
+    times: usize,
+}
+
+impl DirectionRules {
+    fn new(targets: &Array2<f64>, rules: &[DirectionBounds]) -> Option<Self> {
+        let times = rules.first()?.epochs.len();
+        if targets.ncols() != 3 || !targets.iter().all(|x| x.abs() <= 1.000001) {
+            return None;
+        }
+        let mut epochs = Vec::with_capacity(rules.len());
+        for rule in rules {
+            let pole = match rule.angle {
+                Angle::Direction => false,
+                Angle::NearestPole => true,
+                _ => return None,
+            };
+            let bounds = kernel_epochs(rule.epochs.iter().copied())?;
+            if bounds.len() != times {
+                return None;
+            }
+            epochs.push((bounds, pole));
+        }
+        Some(Self { epochs, times })
     }
-    // Each rule's records for the tile follow the previous rule's.
-    let geometry = |range: std::ops::Range<usize>| {
-        let mut records = Vec::with_capacity(6 * epochs.len() * range.len());
-        for (bounds, pole) in &epochs {
+
+    fn geometry(&self, range: std::ops::Range<usize>) -> Vec<f32> {
+        let mut records = Vec::with_capacity(6 * self.epochs.len() * range.len());
+        for (bounds, pole) in &self.epochs {
             for epoch in &bounds[range.clone()] {
                 records.extend(epoch.iter().map(|&v| v as f32));
                 records.push(f32::from(u8::from(*pole)));
             }
         }
         records
-    };
-    let exact = |i: usize, t: usize| {
-        let target = targets.row(i);
-        let violated = |(bounds, pole): &(Vec<[f64; 5]>, bool)| {
+    }
+
+    fn violations<'a>(
+        &'a self,
+        target: ndarray::ArrayView1<'a, f64>,
+        t: usize,
+    ) -> impl Iterator<Item = bool> + 'a {
+        self.epochs.iter().map(move |(bounds, pole)| {
             let [x, y, z, upper, lower] = bounds[t];
             let dot = target[0] * x + target[1] * y + target[2] * z;
             let cosine = if *pole { dot.abs() } else { dot };
             cosine > upper || cosine < lower
-        };
-        if all {
-            epochs.iter().all(violated)
-        } else {
-            epochs.iter().any(violated)
+        })
+    }
+}
+
+/// A complete direction expression. The same truth table combines the
+/// results on the device and during double-precision refinement.
+pub(in crate::constraints) struct DirectionGrid {
+    targets: Array2<f64>,
+    rules: DirectionRules,
+    truth: u32,
+}
+
+impl DirectionGrid {
+    pub(in crate::constraints) fn new(
+        targets: Array2<f64>,
+        rules: &[DirectionBounds],
+        truth: u32,
+    ) -> Option<Self> {
+        let rules = DirectionRules::new(&targets, rules)?;
+        Some(Self {
+            targets,
+            rules,
+            truth,
+        })
+    }
+
+    fn exact(&self, i: usize, t: usize) -> bool {
+        let mut pattern = 0;
+        for (k, violated) in self.rules.violations(self.targets.row(i), t).enumerate() {
+            pattern |= u32::from(violated) << k;
         }
-    };
-    let kernel = Kernel::Fused {
-        rules: epochs.len(),
-        all,
-    };
-    run_tiles(targets, times, kernel, &geometry, &exact).map(Some)
+        self.truth & (1 << pattern) != 0
+    }
+
+    fn kernel(&self, summary: usize) -> Kernel {
+        Kernel::Directions {
+            rules: self.rules.epochs.len(),
+            truth: self.truth,
+            summary,
+        }
+    }
+
+    pub(in crate::constraints) fn mask(&self) -> Result<Array2<bool>, String> {
+        run_tiles(
+            &self.targets,
+            self.rules.times,
+            self.kernel(0),
+            &|r| self.rules.geometry(r),
+            &|i, t| self.exact(i, t),
+        )
+    }
+
+    pub(in crate::constraints) fn reduce<T: Send>(
+        &self,
+        width: usize,
+        decode: fn(&[u32]) -> T,
+        summarise: impl Fn(&[bool]) -> T + Sync,
+        mut collect: impl FnMut(T),
+    ) -> Result<(), String> {
+        let client = cube::client()?;
+        let kernel = self.kernel(width);
+        let times = self.rules.times;
+        let records = cube::upload_input(
+            &client,
+            Bytes::from_elems(self.rules.geometry(0..times)),
+            Input::Epochs,
+        );
+        // Bound both work per dispatch and readback storage (16 MiB).
+        let rows = cube::mask_word_capacity(&client)
+            .min((1 << 27) / times)
+            .min((1 << 22) / width);
+        let jobs = self
+            .targets
+            .axis_chunks_iter(Axis(0), rows)
+            .enumerate()
+            .map(|(block, targets)| {
+                let vectors = targets.iter().map(|&v| v as f32).collect::<Vec<_>>();
+                let buffer =
+                    cube::upload_input(&client, Bytes::from_elems(vectors), Input::Targets);
+                let output = cube::launch(&client, kernel, [&buffer, &records], targets.nrows());
+                (block * rows, [output])
+            });
+        cube::read_tiles(&client, jobs, |first, [bytes]| {
+            let data: &[u32] = bytemuck::cast_slice(&bytes);
+            let summaries: Vec<T> = data
+                .par_chunks_exact(width)
+                .with_min_len(256)
+                .enumerate()
+                .map(|(i, row)| {
+                    if row[0] == u32::MAX {
+                        let mask = (0..times)
+                            .map(|t| self.exact(first + i, t))
+                            .collect::<Vec<_>>();
+                        summarise(&mask)
+                    } else {
+                        decode(row)
+                    }
+                })
+                .collect();
+            summaries.into_iter().for_each(&mut collect);
+        })
+    }
 }
 
 /// Sums of weight x PST over the Earth samples of two quadrature levels for
@@ -280,8 +384,8 @@ pub(super) fn stray_sums(
     table: &StrayTable<'_>,
     first: usize,
     second: usize,
-    samples: &[f32],
-    cells: &[f32],
+    samples: Vec<f32>,
+    cells: Vec<f32>,
 ) -> Result<Vec<[f64; 2]>, String> {
     let client = cube::client()?;
     // Scale the table to a peak of one so single precision keeps the terms
@@ -307,35 +411,28 @@ pub(super) fn stray_sums(
         first,
         second,
     };
-    let table = cube::storage(&client, &records);
-    let samples = cube::storage(&client, samples);
-    // A dispatch of this size finishes well inside a display frame's budget
-    // on current hardware, and keeps one kernel queued behind another.
+    let table = cube::upload(&client, records);
+    let samples = cube::upload(&client, samples);
     let per_dispatch = cube::stray_cell_capacity(&client).min(65_536);
     let scale = peak.exp();
-    let mut sums = Vec::with_capacity(cells.len() / 10);
-    let mut finish = |output: Handle| -> Result<(), String> {
-        let data = cube::read(&client, output)?;
+    let count = cells.len() / 10;
+    let cells = Bytes::from_elems(cells).shared();
+    let jobs = (0..count).step_by(per_dispatch).map(|start| {
+        let len = per_dispatch.min(count - start);
+        let stride = size_of::<[f32; 10]>();
+        let buffer = client.create(cube::shared_tile(&cells, start * stride, len * stride));
+        let output = cube::launch_stray_sums(&client, &buffer, &samples, &table, len, shape);
+        ((), [output])
+    });
+    let mut sums = Vec::with_capacity(count);
+    cube::read_tiles(&client, jobs, |(), [data]| {
         let pairs: &[[f32; 2]] = bytemuck::cast_slice(&data);
         sums.extend(
             pairs
                 .iter()
                 .map(|&[a, b]| [a as f64 * scale, b as f64 * scale]),
         );
-        Ok(())
-    };
-    let mut launched: Option<Handle> = None;
-    for chunk in cells.chunks(per_dispatch * 10) {
-        let buffer = cube::storage(&client, chunk);
-        let output =
-            cube::launch_stray_sums(&client, &buffer, &samples, &table, chunk.len() / 10, shape)?;
-        if let Some(previous) = launched.replace(output) {
-            finish(previous)?;
-        }
-    }
-    if let Some(last) = launched {
-        finish(last)?;
-    }
+    })?;
     Ok(sums)
 }
 
@@ -361,9 +458,7 @@ pub(super) fn angle_grid(
         return Ok(false);
     }
     let hardware = &client.properties().hardware;
-    let width = 64
-        .min(hardware.max_units_per_cube)
-        .min(hardware.max_cube_dim.0);
+    let width = cube::workgroup_width(&client);
     let capacity = (width as usize)
         .saturating_mul(hardware.max_cube_count.0 as usize)
         .min(1 << 22);
@@ -377,9 +472,9 @@ pub(super) fn angle_grid(
         let start = epoch_block * epoch_tile;
         let geometry = client.create_from_slice(f64::as_bytes(epochs.as_flattened()));
         let rows = capacity / epochs.len();
-        for (block, vectors) in targets.chunks(rows).enumerate() {
+        let jobs = targets.chunks(rows).enumerate().map(|(block, vectors)| {
             let count = vectors.len() * epochs.len();
-            let data = cube::separations(
+            let output = cube::launch_separations(
                 &client,
                 vectors.as_flattened(),
                 &geometry,
@@ -387,30 +482,40 @@ pub(super) fn angle_grid(
                 width,
                 upper,
                 lower,
-            )?;
-            for (i, (target, signed)) in vectors
-                .iter()
-                .zip(f64::from_bytes(&data).chunks_exact(epochs.len()))
-                .enumerate()
-            {
-                let row = block * rows + i;
-                let range = s![row, start..start + epochs.len()];
-                let mut angles = grid.values.slice_mut(range);
-                let mut flags = grid.violated.slice_mut(range);
-                for (t, ((angle, flag), &value)) in
-                    angles.iter_mut().zip(&mut flags).zip(signed).enumerate()
-                {
-                    if value == 181.0 {
-                        let dot = crate::utils::vector_math::dot_product(target, &epochs[t]);
-                        *angle = dot.clamp(-1.0, 1.0).acos().to_degrees();
-                        *flag = dot > upper || dot < lower;
-                    } else {
-                        *angle = value.abs();
-                        *flag = value.is_sign_negative();
+            );
+            ((block, vectors), [output])
+        });
+        cube::read_tiles(&client, jobs, |(block, vectors), [data]| {
+            // The grid is target-major. Keep each row intact while decoding
+            // signed angles and refining the boundary sentinels.
+            let first = block * rows * bodies.len();
+            let range = first..first + vectors.len() * bodies.len();
+            let angles = &mut grid.values.as_slice_mut().unwrap()[range.clone()];
+            let flags = &mut grid.violated.as_slice_mut().unwrap()[range];
+            let signed = f64::from_bytes(&data);
+            let times = start..start + epochs.len();
+            angles
+                .par_chunks_mut(bodies.len())
+                .zip(flags.par_chunks_mut(bodies.len()))
+                .zip(signed.par_chunks(epochs.len()))
+                .zip(vectors)
+                .with_min_len((32_768 / epochs.len()).max(1))
+                .for_each(|(((angles, flags), signed), target)| {
+                    let row = angles[times.clone()]
+                        .iter_mut()
+                        .zip(&mut flags[times.clone()]);
+                    for (t, ((angle, flag), &value)) in row.zip(signed).enumerate() {
+                        if value == 181.0 {
+                            let dot = crate::utils::vector_math::dot_product(target, &epochs[t]);
+                            *angle = dot.clamp(-1.0, 1.0).acos().to_degrees();
+                            *flag = dot > upper || dot < lower;
+                        } else {
+                            *angle = value.abs();
+                            *flag = value.is_sign_negative();
+                        }
                     }
-                }
-            }
-        }
+                });
+        })?;
     }
     Ok(true)
 }
@@ -418,7 +523,7 @@ pub(super) fn angle_grid(
 /// Immutable host data shared by repeated searches on any selected device.
 pub(in crate::constraints) struct Catalogue {
     stars: Vec<[f64; 3]>,
-    packed: Vec<[f32; 4]>,
+    packed: Bytes,
     max_norm_squared: Option<f64>,
 }
 
@@ -431,13 +536,13 @@ impl Catalogue {
                 .all(|v| v.abs() <= 1.000001)
                 .then(|| highest.max(crate::utils::vector_math::dot_product(s, s)))
         });
-        let packed = stars
+        let packed: Vec<_> = stars
             .iter()
             .map(|&[x, y, z]| [x as f32, y as f32, z as f32, 0.0])
             .collect();
         Self {
             stars,
-            packed,
+            packed: Bytes::from_elems(packed.into_flattened()).shared(),
             max_norm_squared,
         }
     }
@@ -536,25 +641,32 @@ fn scan_catalogue<T>(
         return Ok(false);
     }
     let client = cube::client()?;
-    for (stars, packed) in catalogue
-        .stars
-        .chunks(32_768)
-        .zip(catalogue.packed.chunks(32_768))
-    {
-        let catalogue = cube::storage(&client, packed.as_flattened());
-        // Bound the duration of a submission and respect WebGPU's portable
-        // one-dimensional workgroup limit.
+    const STARS_PER_TILE: usize = 32_768;
+    for (tile, stars) in catalogue.stars.chunks(STARS_PER_TILE).enumerate() {
+        let stride = size_of::<[f32; 4]>();
+        let packed = cube::shared_tile(
+            &catalogue.packed,
+            tile * STARS_PER_TILE * stride,
+            stars.len() * stride,
+        );
+        let buffer = if catalogue.stars.len() <= STARS_PER_TILE {
+            cube::upload_input(&client, packed, Input::Catalogue)
+        } else {
+            client.create(packed)
+        };
+        // Bound submission time and respect WebGPU's workgroup limit.
         let batch = (134_217_728 / stars.len()).min(65_535);
-        for (block, results) in results.chunks_mut(batch).enumerate() {
-            if finished(results) {
-                continue;
-            }
-            let first = block * batch;
-            let rows = targets.slice(s![first..first + results.len(), ..]);
-            let packed: Vec<f32> = rows
-                .rows()
-                .into_iter()
-                .flat_map(|v| {
+        let jobs = results
+            .chunks_mut(batch)
+            .enumerate()
+            .filter_map(|(block, results)| {
+                if finished(results) {
+                    return None;
+                }
+                let first = block * batch;
+                let rows = targets.slice(s![first..first + results.len(), ..]);
+                let pack = |i: usize| {
+                    let v = rows.row(i);
                     let range =
                         catalogue_window(&[v[0], v[1], v[2]], stars, max_norm_squared, threshold);
                     [
@@ -565,22 +677,41 @@ fn scan_catalogue<T>(
                         range.start as f32,
                         range.end as f32,
                     ]
-                })
-                .collect();
-            let cones = cube::storage(&client, &packed);
-            let data = cube::dispatch(
-                &client,
-                Kernel::Catalogue {
-                    nearest: threshold.is_none(),
-                },
-                [&cones, &catalogue],
-                results.len(),
-            )?;
+                };
+                // Each window requires two binary searches and, for nearest,
+                // up to 32 dot products. Preserve row order across workers.
+                let packed: Vec<_> =
+                    if crate::utils::parallel::should_parallelize(rows.nrows(), 2048) {
+                        (0..rows.nrows())
+                            .into_par_iter()
+                            .with_min_len(256)
+                            .map(pack)
+                            .collect()
+                    } else {
+                        (0..rows.nrows()).map(pack).collect()
+                    };
+                let cones = cube::upload_input(
+                    &client,
+                    Bytes::from_elems(packed.into_flattened()),
+                    Input::Cones(block),
+                );
+                let output = cube::launch(
+                    &client,
+                    Kernel::Catalogue {
+                        nearest: threshold.is_none(),
+                    },
+                    [&cones, &buffer],
+                    results.len(),
+                );
+                Some(((results, rows), [output]))
+            });
+        // Drain all target chunks before the next star tile updates the same results.
+        cube::read_tiles(&client, jobs, |(results, rows), [data]| {
             let ranges: &[[u32; 2]] = bytemuck::cast_slice(&data);
             for ((output, row), &range) in results.iter_mut().zip(rows.rows()).zip(ranges) {
                 reduce(output, row, stars, range);
             }
-        }
+        })?;
     }
     Ok(true)
 }

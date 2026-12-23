@@ -4,6 +4,7 @@ use cubecl::device::{DeviceUnavailable, RuntimeId};
 use cubecl::prelude::*;
 use cubecl::server::Handle;
 use cubecl::wgpu::{try_init_setup, AutoGraphicsApi, WgpuDevice, WgpuDeviceKind, WgpuInitError};
+use cubecl::{bytes::Bytes, future::reader::read_sync};
 use once_cell::sync::OnceCell;
 
 /// Keep each initialized device when a caller switches runtimes between batches.
@@ -29,6 +30,41 @@ pub(super) fn client() -> Result<Client, String> {
         RuntimeId::Cpu => CPU.get_or_try_init(|| cubecl::Device::cpu().map_err(device_error)),
     }?;
     Ok(device.client())
+}
+
+/// Move a freshly packed buffer into CubeCL without a second host copy.
+pub(crate) fn upload(client: &Client, data: Vec<f32>) -> Handle {
+    client.create(Bytes::from_elems(data))
+}
+
+/// Borrow a byte range of a shared allocation for the lifetime of an upload.
+pub(crate) fn shared_tile(source: &Bytes, start: usize, len: usize) -> Bytes {
+    source.view(start, start + len).expect("valid shared tile")
+}
+
+/// Launch one tile ahead and consume results in order. Some runtimes
+/// (notably Metal) wait for the device inside read_async. Flush the next
+/// kernel before host processing, without requesting its readback yet.
+pub(crate) fn read_tiles<T, const N: usize>(
+    client: &Client,
+    jobs: impl Iterator<Item = (T, [Handle; N])>,
+    mut consume: impl FnMut(T, [Bytes; N]),
+) -> Result<(), String> {
+    let mut jobs = jobs.peekable();
+    while let Some((tile, outputs)) = jobs.next() {
+        let read = client.read_async(Vec::from(outputs));
+        if jobs.peek().is_some() {
+            client
+                .flush()
+                .map_err(|e| format!("CubeCL dispatch failed: {e}"))?;
+        }
+        let buffers = read_sync(read).map_err(|e| format!("CubeCL readback failed: {e}"))?;
+        let buffers = buffers
+            .try_into()
+            .map_err(|_| "unexpected CubeCL readback count")?;
+        consume(tile, buffers);
+    }
+    Ok(())
 }
 
 fn runtime(name: &str) -> Result<RuntimeId, String> {
@@ -175,7 +211,8 @@ fn angular_mask(
 /// The AND (`all`) or OR of `rules` direction tests per cell. Each epoch
 /// record is a direction, an upper and a lower cosine bound, and 1.0 when the
 /// rule compares the absolute cosine. A rule's records follow the previous
-/// rule's. A cell near any rule's bound is marked uncertain.
+/// rule's. A definite false for AND or true for OR settles the cell even
+/// if another rule is near its bound.
 #[cube(launch)]
 fn fused_mask(
     targets: &[f32],
@@ -204,8 +241,8 @@ fn fused_mask(
     let mut flags = 0u32;
     let mut uncertain = 0u32;
     for lane in 0..usize::min(32, times - first) {
-        let mut violated = 0usize;
-        let mut near = 0usize;
+        let mut decisive = false;
+        let mut near = false;
         for rule in 0..count {
             let t = (rule * times + first + lane) * 6;
             let dot = targets[i] * epochs[t]
@@ -215,27 +252,123 @@ fn fused_mask(
             let cosine = dot + epochs[t + 5] * (f32::abs(dot) - dot);
             let upper = epochs[t + 3];
             let lower = epochs[t + 4];
-            if cosine > upper || cosine < lower {
-                violated += 1;
-            }
-            if f32::abs(cosine - upper) <= 2e-6_f32 || f32::abs(cosine - lower) <= 2e-6_f32 {
-                near += 1;
-            }
+            let violated = cosine > upper || cosine < lower;
+            let close =
+                f32::abs(cosine - upper) <= 2e-6_f32 || f32::abs(cosine - lower) <= 2e-6_f32;
+            near = near || close;
+            let settles = if comptime!(all) { !violated } else { violated };
+            decisive = decisive || (!close && settles);
         }
         let bit = 1u32 << (lane as u32);
-        if all {
-            if violated == count {
-                flags |= bit;
-            }
-        } else if violated > 0 {
+        let flag = if comptime!(all) { !decisive } else { decisive };
+        if flag {
             flags |= bit;
         }
-        if near > 0 {
+        if near && !decisive {
             uncertain |= bit;
         }
     }
     output[word * 2] = flags;
     output[word * 2 + 1] = uncertain;
+}
+
+/// The bit at index i of truth is the result for the leaf violations encoded
+/// by i. A zero summary width selects packed mask words. Otherwise each
+/// thread processes a row, returning one count or a length followed by
+/// inclusive 16-bit window pairs. A sentinel requests exact CPU evaluation
+/// for rows with uncertain cells or too many windows.
+#[cube(launch)]
+fn directions(
+    targets: &[f32],
+    epochs: &[f32],
+    output: &mut [u32],
+    truth: u32,
+    #[comptime] rules: usize,
+    #[comptime] summary: usize,
+) {
+    let unit = ABSOLUTE_POS;
+    let rows = targets.len() / 3;
+    let count = comptime!(rules);
+    let times = epochs.len() / (6 * count);
+    let width = comptime!(summary);
+    let words = times.div_ceil(32);
+    let mut target = unit;
+    let mut first = 0usize;
+    let mut stop = times;
+    if comptime!(summary == 0) {
+        if unit >= rows * words {
+            terminate!();
+        }
+        target = unit % rows;
+        first = (unit / rows) * 32;
+        stop = usize::min(times, first + 32);
+    } else if unit >= rows {
+        terminate!();
+    }
+    let i = target * 3;
+    let mut flags = 0u32;
+    let mut uncertain = 0u32;
+    let mut start = times;
+    for epoch in first..stop {
+        let mut pattern = 0u32;
+        let mut near = false;
+        #[unroll]
+        for rule in 0..count {
+            let t = (rule * times + epoch) * 6;
+            let dot = targets[i] * epochs[t]
+                + targets[i + 1] * epochs[t + 1]
+                + targets[i + 2] * epochs[t + 2];
+            let cosine = dot + epochs[t + 5] * (f32::abs(dot) - dot);
+            let upper = epochs[t + 3];
+            let lower = epochs[t + 4];
+            let violated = cosine > upper || cosine < lower;
+            pattern |= (violated as u32) << (rule as u32);
+            near = near
+                || f32::abs(cosine - upper) <= 2e-6_f32
+                || f32::abs(cosine - lower) <= 2e-6_f32;
+        }
+        let violation = (truth >> pattern) & 1u32;
+        if comptime!(summary == 0) {
+            flags |= violation << ((epoch - first) as u32);
+            uncertain |= (near as u32) << ((epoch - first) as u32);
+        } else {
+            uncertain |= near as u32;
+            if comptime!(summary == 1) {
+                flags += violation;
+            } else {
+                if violation == 0 && start == times {
+                    start = epoch;
+                }
+                if start < times && (violation != 0 || epoch + 1 == times) {
+                    if (flags as usize) + 1 < width {
+                        let last = (epoch as u32) - violation;
+                        output[target * width + 1 + flags as usize] =
+                            (start as u32) | (last << 16u32);
+                    } else {
+                        uncertain = 1;
+                    }
+                    flags += 1;
+                    start = times;
+                }
+            }
+        }
+    }
+    if comptime!(summary == 0) {
+        let word = target * words + first / 32;
+        output[word * 2] = flags;
+        output[word * 2 + 1] = uncertain;
+    } else {
+        if comptime!(summary > 1) {
+            // Initialize unused words before reading the whole record back.
+            for j in usize::min((flags as usize) + 1, width)..width {
+                output[target * width + j] = 0;
+            }
+        }
+        if uncertain != 0 {
+            flags = 0xffff_ffffu32;
+        }
+        output[target * width] = flags;
+    }
 }
 
 #[cube(launch)]
@@ -419,7 +552,7 @@ pub(super) fn launch_stray_sums(
     table: &Handle,
     count: usize,
     shape: StrayShape,
-) -> Result<Handle, String> {
+) -> Handle {
     let output = client.empty(count * 8);
     // Every buffer holds contiguous 32-bit floats.
     let arg = |handle: &Handle| unsafe {
@@ -440,10 +573,7 @@ pub(super) fn launch_stray_sums(
         shape.first,
         shape.second,
     );
-    client
-        .flush()
-        .map_err(|e| format!("CubeCL dispatch failed: {e}"))?;
-    Ok(output)
+    output
 }
 
 /// Most boresights one `stray_sums` dispatch may hold on this device.
@@ -455,15 +585,84 @@ pub(super) fn stray_cell_capacity(client: &Client) -> usize {
 #[derive(Clone, Copy)]
 pub(super) enum Kernel {
     Mask(Angle),
-    Fused { rules: usize, all: bool },
-    Catalogue { nearest: bool },
+    Directions {
+        rules: usize,
+        truth: u32,
+        summary: usize,
+    },
+    Fused {
+        rules: usize,
+        all: bool,
+    },
+    Catalogue {
+        nearest: bool,
+    },
 }
 
-pub(super) fn storage(client: &Client, data: &[f32]) -> Handle {
-    client.create_from_slice(f32::as_bytes(data))
+/// Only the first few search blocks and single-tile catalogues are retained.
+/// A view into a large catalogue would keep its entire allocation alive.
+pub(super) enum Input {
+    Epochs,
+    Targets,
+    Catalogue,
+    Cones(usize),
 }
 
-fn workgroup_width(client: &Client) -> u32 {
+/// Per thread retain at most 3 MiB of packed inputs and 3 MiB on each device.
+/// The device service and exact bytes identify an immutable upload. Python
+/// callers can mutate arrays and switch runtimes between successive calls.
+pub(super) fn upload_input(client: &Client, data: Bytes, input: Input) -> Handle {
+    use std::cell::RefCell;
+    struct Upload {
+        bytes: Bytes,
+        // Switching runtimes need not evict the other device's upload.
+        metal: Option<Handle>,
+        wgpu: Option<Handle>,
+    }
+    type Slot = Option<Upload>;
+    thread_local! {
+        static BUFFERS: RefCell<[Slot; 6]> = const { RefCell::new([const { None }; 6]) };
+    }
+    if data.len() > 512 * 1024 || !targets_first(client) {
+        return client.create(data);
+    }
+    let slot = match input {
+        Input::Epochs => 0,
+        Input::Targets => 1,
+        Input::Catalogue => 2,
+        Input::Cones(block) if block < 3 => 3 + block,
+        Input::Cones(_) => return client.create(data),
+    };
+    BUFFERS.with_borrow_mut(|buffers| {
+        let slot = &mut buffers[slot];
+        if slot
+            .as_ref()
+            .is_some_and(|saved| saved.bytes[..] != data[..])
+        {
+            *slot = None;
+        }
+        let saved = slot.get_or_insert_with(|| Upload {
+            bytes: data.shared(),
+            metal: None,
+            wgpu: None,
+        });
+        let entry = if client.name() == "metal" {
+            &mut saved.metal
+        } else {
+            &mut saved.wgpu
+        };
+        if let Some(handle) = entry {
+            if handle.service == client.service_id() {
+                return handle.clone();
+            }
+        }
+        let handle = client.create(shared_tile(&saved.bytes, 0, saved.bytes.len()));
+        *entry = Some(handle.clone());
+        handle
+    })
+}
+
+pub(crate) fn workgroup_width(client: &Client) -> u32 {
     let hardware = &client.properties().hardware;
     64.min(hardware.max_units_per_cube)
         .min(hardware.max_cube_dim.0)
@@ -487,28 +686,47 @@ pub(super) fn mask_word_capacity(client: &Client) -> usize {
     )
 }
 
-/// Queue a kernel and submit it, so the device works while the host does
-/// something else. The handle holds two 32-bit words per record.
+/// Queue a kernel for read_tiles. Summaries specify their row width in words.
 pub(super) fn launch(
     client: &Client,
     kernel: Kernel,
     inputs: [&Handle; 2],
     records: usize,
-) -> Result<Handle, String> {
-    let output = client.empty(records * 8);
+) -> Handle {
+    let output = match kernel {
+        Kernel::Directions { summary, .. } if summary > 0 => client.empty(records * summary * 4),
+        _ => client.empty(records * 8),
+    };
     // All three allocations contain contiguous 32-bit elements.
     let arg = |handle: &Handle| unsafe {
         BufferArg::from_raw_parts(handle.clone(), handle.size() as usize / 4)
     };
     let width = workgroup_width(client);
     let groups = match kernel {
-        Kernel::Mask(_) | Kernel::Fused { .. } => records.div_ceil(width as usize),
+        Kernel::Directions { .. } | Kernel::Mask(_) | Kernel::Fused { .. } => {
+            records.div_ceil(width as usize)
+        }
         Kernel::Catalogue { .. } => records,
     };
     let groups = CubeCount::Static(groups as u32, 1, 1);
     let dim = CubeDim::new_1d(width);
     let [a, b] = inputs.map(arg);
     match kernel {
+        Kernel::Directions {
+            rules,
+            truth,
+            summary,
+        } => directions::launch(
+            client,
+            groups,
+            dim,
+            a,
+            b,
+            arg(&output),
+            truth,
+            rules,
+            summary,
+        ),
         Kernel::Mask(angle) => angular_mask::launch(
             client,
             groups,
@@ -539,29 +757,7 @@ pub(super) fn launch(
             catalogue::launch(client, groups, dim, a, b, arg(&output), nearest)
         }
     }
-    client
-        .flush()
-        .map_err(|e| format!("CubeCL dispatch failed: {e}"))?;
-    Ok(output)
-}
-
-/// Wait for a launched kernel and copy its output to the host.
-pub(super) fn read(
-    client: &Client,
-    output: Handle,
-) -> Result<impl std::ops::Deref<Target = [u8]> + Send, String> {
-    client
-        .read_one(output)
-        .map_err(|e| format!("CubeCL dispatch failed: {e}"))
-}
-
-pub(super) fn dispatch(
-    client: &Client,
-    kernel: Kernel,
-    inputs: [&Handle; 2],
-    records: usize,
-) -> Result<impl std::ops::Deref<Target = [u8]>, String> {
-    read(client, launch(client, kernel, inputs, records)?)
+    output
 }
 
 /// One signed angle per cell. The sign carries the violation flag, including at zero.
@@ -591,7 +787,7 @@ fn separation(targets: &[f64], epochs: &[f64], output: &mut [f64], upper: f64, l
     }
 }
 
-pub(super) fn separations(
+pub(super) fn launch_separations(
     client: &Client,
     targets: &[f64],
     epochs: &Handle,
@@ -599,7 +795,7 @@ pub(super) fn separations(
     width: u32,
     upper: f64,
     lower: f64,
-) -> Result<impl std::ops::Deref<Target = [u8]>, String> {
+) -> Handle {
     let inputs = client.create_from_slice(f64::as_bytes(targets));
     let output = client.empty(cells * size_of::<f64>());
     // All three buffers contain contiguous f64 values.
@@ -616,9 +812,7 @@ pub(super) fn separations(
         upper,
         lower,
     );
-    client
-        .read_one(output)
-        .map_err(|e| format!("CubeCL dispatch failed: {e}"))
+    output
 }
 
 #[cfg(test)]
