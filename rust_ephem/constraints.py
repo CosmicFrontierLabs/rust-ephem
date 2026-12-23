@@ -26,11 +26,12 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from typing_extensions import Self
 
 import rust_ephem
 
 from ._rust_ephem import ConstraintResult as _RustConstraintResult
-from ._rust_ephem import ElementwiseResult, GridResult, RouteResult
+from ._rust_ephem import ElementwiseResult, GridResult, RouteResult, _mounting_angles
 from .ephemeris import Ephemeris
 
 if TYPE_CHECKING:
@@ -438,7 +439,7 @@ class RustConstraintMixin(BaseModel):
                 instrument offset.  ``None`` means no spacecraft roll is applied.
             sweep_roll: When ``True`` (used internally by
                 :meth:`instantaneous_field_of_regard`), boresight-offset nodes
-                with non-zero pitch/yaw have their ``roll_deg`` set to ``null`` so
+                with non-zero pitch/yaw have ``roll_free`` set to true so
                 the Rust layer sweeps all spacecraft rolls for FoR computation.
         """
         from rust_ephem import Constraint
@@ -456,50 +457,14 @@ class RustConstraintMixin(BaseModel):
                 yaw = float(node.get("yaw_deg", 0.0) or 0.0)
                 has_offset = abs(pitch) > 1.0e-12 or abs(yaw) > 1.0e-12
 
-                base_roll = float(node.get("roll_deg") or 0.0)
-                base_clockwise = bool(node.get("roll_clockwise", False))
-                base_reference = str(
-                    node.get("roll_reference", "north") or "north"
-                ).lower()
-                if base_reference not in {"sun", "north"}:
-                    raise ValueError("roll_reference must be either 'sun' or 'north'")
-                # Mirrors coordinated_roll_ccw_deg() in
-                # src/constraints/constraint_wrapper/roll_convention.rs — the same
-                # mounting-angle/candidate-roll composition, kept as a separate
-                # implementation only because it runs on the Python side of the
-                # PyO3 boundary. Keep the two in sync.
-                base_ccw = -base_roll if base_clockwise else base_roll
-
                 if sweep_roll and has_offset:
-                    # Signal the Rust layer to sweep all spacecraft rolls.  The
-                    # instrument's own mounting angle stays in ``roll_deg`` and each
-                    # swept candidate is added to it, so a tree with several
-                    # instruments keeps their relative mounting angles as the
-                    # spacecraft rolls.
                     node["roll_free"] = True
-                    node["roll_deg"] = base_roll
-                    node["roll_clockwise"] = base_clockwise
-                    node["roll_reference"] = base_reference
                 elif target_roll is not None:
-                    # target_roll is a coordinated *spacecraft*-frame roll, shared
-                    # unchanged by every boresight node in the tree, expressed in
-                    # one fixed physical convention (the same one
-                    # ``roll_clockwise=False`` uses) — NOT reinterpreted through
-                    # each node's own ``base_clockwise``. Only the instrument's own
-                    # mounting angle (``base_roll``) goes through its own
-                    # convention (via ``base_ccw``). Re-signing target_roll per
-                    # node here would shift the relative orientation between a CW-
-                    # and a CCW-convention node by twice target_roll as it varies,
-                    # defeating the "coordinated spacecraft roll" this path models.
-                    total_ccw = base_ccw + float(target_roll)
-                    node["roll_deg"] = total_ccw
-                    node["roll_clockwise"] = False
-                    node["roll_reference"] = base_reference
-                else:
-                    # No spacecraft roll — preserve instrument offset unchanged.
-                    node["roll_deg"] = base_roll
-                    node["roll_clockwise"] = base_clockwise
-                    node["roll_reference"] = base_reference
+                    # Only the outermost offset receives the spacecraft roll.
+                    # Its child needs the local roll at the rotated pointing,
+                    # which the backend computes separately for each sample.
+                    node["fixed_target_roll"] = float(target_roll)
+                    return
 
                 inner = node.get("constraint")
                 if isinstance(inner, dict):
@@ -1694,11 +1659,14 @@ class RustConstraintMixin(BaseModel):
         roll_reference: RollReference = RollReference.NORTH,
         pitch_deg: float = 0.0,
         yaw_deg: float = 0.0,
+        twist_deg: float = 0.0,
     ) -> BoresightOffsetConstraint:
         """Wrap this constraint with a fixed boresight Euler-angle offset.
 
         This is useful for shared-axis multi-instrument systems where a secondary
         instrument is physically offset from the primary pointing direction.
+        Mounting roll acts before yaw and pitch. The wrapped constraint
+        receives the roll measured at the offset direction, plus ``twist_deg``.
 
         Args:
             roll_deg: Fixed instrument roll offset about the boresight +X axis,
@@ -1711,6 +1679,8 @@ class RustConstraintMixin(BaseModel):
                 that plane.
             pitch_deg: Pitch angle about +Y in degrees
             yaw_deg: Yaw angle about +Z in degrees
+            twist_deg: Additional roll in degrees about the offset line of sight,
+                positive from instrument +Y toward +Z, independent of roll_clockwise.
 
         Returns:
             BoresightOffsetConstraint wrapping this constraint
@@ -1722,6 +1692,7 @@ class RustConstraintMixin(BaseModel):
             roll_reference=roll_reference,
             pitch_deg=pitch_deg,
             yaw_deg=yaw_deg,
+            twist_deg=twist_deg,
         )
 
 
@@ -2012,8 +1983,9 @@ class NotConstraint(RustConstraintMixin):
 class BoresightOffsetConstraint(RustConstraintMixin):
     """Boresight offset wrapper for shared-axis multi-instrument constraints.
 
-    Wraps another constraint and evaluates it at a direction rotated by fixed
-    Euler angles from the primary pointing direction.
+    Apply the mounting roll, then yaw about +Z and pitch about the yawed +Y.
+    The wrapped constraint receives the resulting direction and the roll of
+    its +Y axis measured from local east toward north, plus ``twist_deg``.
 
     Attributes:
         type: Always "boresight_offset"
@@ -2026,6 +1998,8 @@ class BoresightOffsetConstraint(RustConstraintMixin):
         roll_reference: Roll-zero reference axis ("sun" or "north")
         pitch_deg: Pitch angle about +Y in degrees
         yaw_deg: Yaw angle about +Z in degrees
+        twist_deg: Additional roll in degrees about the offset line of sight,
+            positive from instrument +Y toward +Z, independent of roll_clockwise.
     """
 
     type: Literal["boresight_offset"] = "boresight_offset"
@@ -2046,6 +2020,44 @@ class BoresightOffsetConstraint(RustConstraintMixin):
     )
     pitch_deg: float = Field(default=0.0, description="Pitch angle about +Y in degrees")
     yaw_deg: float = Field(default=0.0, description="Yaw angle about +Z in degrees")
+    twist_deg: float = Field(
+        default=0.0,
+        allow_inf_nan=False,
+        description="Additional roll about the offset line of sight in degrees, positive from +Y toward +Z",
+    )
+
+    @classmethod
+    def from_matrix(
+        cls,
+        constraint: ConstraintConfig,
+        matrix: npt.ArrayLike,
+        *,
+        roll_reference: RollReference = RollReference.NORTH,
+    ) -> Self:
+        """Wrap a constraint for an instrument mounted at a rotation matrix.
+
+        Args:
+            constraint: Constraint evaluated at the instrument attitude
+            matrix: 3x3 rotation whose columns are the instrument +X (its
+                boresight), +Y and +Z axes in the spacecraft body frame
+            roll_reference: Roll-zero reference axis ("sun" or "north")
+
+        Returns:
+            The offset whose wrapped constraint is evaluated at the attitude
+            ``attitude_matrix(ra, dec, roll) @ matrix`` for a spacecraft
+            attitude ``(ra, dec, roll)``
+
+        Raises:
+            ValueError: If ``matrix`` is not a 3x3 rotation matrix
+        """
+        pitch, yaw, twist = _mounting_angles(matrix)
+        return cls(
+            constraint=constraint,
+            roll_reference=roll_reference,
+            pitch_deg=pitch,
+            yaw_deg=yaw,
+            twist_deg=twist,
+        )
 
 
 class DaytimeConstraint(RustConstraintMixin):
@@ -2601,8 +2613,12 @@ class StrayLightConstraint(RustConstraintMixin):
     +Y turned by ``sun_azimuth_deg``, and the nominal attitude is the
     solar-optimal roll of a +Y panel plus ``roll_offset_deg``.
 
+    Under :class:`BoresightOffsetConstraint`, the commanded or swept roll is
+    transformed to the instrument's local roll at the offset direction,
+    including any ``twist_deg``.
+
     The roll actually used is reported as ``roll_deg`` in
-    ``constraint_values``, so the two descriptions convert through it: passing
+    ``constraint_values``. For the bare constraint, passing
     it back as ``target_roll`` reproduces the result, and ``roll_deg + x``
     reproduces ``roll_offset_deg=x``. :meth:`roll_range` returns the rolls at
     which the constraint is satisfied.

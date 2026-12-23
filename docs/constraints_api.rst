@@ -1527,8 +1527,9 @@ attitude (``roll_deg`` says which roll they belong to). To get the values at a
 roll the sweep would accept, take one from ``roll_range`` and pass it as
 ``target_roll``.
 
-Under ``boresight_offset(...)`` this constraint receives the spacecraft roll,
-not the offset's own ``roll_deg``: the table's orientation is set by
+Under ``boresight_offset(...)``, a commanded or swept roll is transformed
+to the instrument's local roll at the offset direction, including any
+``twist_deg``. The table's orientation within that frame is set by
 ``sun_azimuth_deg``.
 
 **Validity.** A body gives no prediction when:
@@ -2217,7 +2218,7 @@ take a ``datetime`` only.
    :rtype: float
    :raises ValueError: If exactly one of ``time`` or ``index`` is not provided
 
-.. py:method:: boresight_offset(roll_deg=0.0, roll_clockwise=False, roll_reference="north", pitch_deg=0.0, yaw_deg=0.0)
+.. py:method:: boresight_offset(roll_deg=0.0, roll_clockwise=False, roll_reference="north", pitch_deg=0.0, yaw_deg=0.0, twist_deg=0.0)
 
    Wrap this constraint with a fixed boresight Euler-angle offset.
 
@@ -2225,6 +2226,16 @@ take a ``datetime`` only.
    coordinate frame.  It defaults to ``0.0`` (instrument aligned with spacecraft).
    Spacecraft roll at observation time is applied separately via ``target_roll`` on the
    evaluation methods.
+
+   The mounting roll rotates the frame about the original +X. Yaw then turns
+   +X toward +Y about +Z, and pitch turns +X toward −Z about the yawed +Y.
+   The wrapped constraint receives the new pointing and the angle of its
+   +Y axis from local east toward north, plus ``twist_deg``. With no pitch or
+   yaw, the mounting roll still rotates the instrument axes. Nested offsets
+   are relative to the frame produced by their parent.
+
+   For example, ``rule.boresight_offset(yaw_deg=4, twist_deg=20)`` points
+   4° toward +Y and adds 20° of roll around that new line of sight.
 
    :param float roll_deg: Fixed instrument roll offset about boresight +X in degrees,
       relative to the spacecraft's nominal roll frame.  Default ``0.0``.
@@ -2234,8 +2245,38 @@ take a ``datetime`` only.
       the Sun instead, 90 degrees from the ``"sun"`` zero here.
    :param float pitch_deg: Fixed boresight pitch offset about +Y in degrees
    :param float yaw_deg: Fixed boresight yaw offset about +Z in degrees
+   :param float twist_deg: Additional roll about the offset boresight in degrees.
+      Defaults to zero. Positive angles turn instrument +Y toward +Z regardless
+      of ``roll_clockwise``. This leaves the offset direction unchanged.
    :returns: BoresightOffsetConstraint wrapping this constraint
    :rtype: BoresightOffsetConstraint
+
+.. py:classmethod:: BoresightOffsetConstraint.from_matrix(constraint, matrix, *, roll_reference="north")
+
+   Wrap a constraint for an instrument whose mounting is known as a rotation matrix.
+
+   The columns of ``matrix`` are the instrument's +X (its boresight), +Y and +Z
+   axes in the spacecraft body frame. For a spacecraft attitude
+   ``(ra, dec, roll)`` the wrapped constraint is evaluated at the instrument
+   attitude ``attitude_from_matrix(attitude_matrix(ra, dec, roll) @ matrix)``.
+   The matrix is decomposed as yaw about +Z, pitch about the yawed +Y and a
+   twist about the instrument boresight, with ``roll_deg`` left at zero.
+
+   .. code-block:: python
+
+      import numpy as np
+      from rust_ephem import BoresightOffsetConstraint, SunConstraint
+
+      # Instrument boresight along body +Y, instrument +Y along body -X
+      mounting = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+      offset = BoresightOffsetConstraint.from_matrix(SunConstraint(min_angle=45), mounting)
+
+   :param constraint: Constraint evaluated at the instrument attitude
+   :param matrix: 3x3 rotation matrix from the instrument frame to the body frame
+   :param str roll_reference: Roll-zero reference axis, ``"north"`` (default) or ``"sun"``
+   :returns: The equivalent boresight offset
+   :rtype: BoresightOffsetConstraint
+   :raises ValueError: If ``matrix`` is not a 3x3 rotation matrix
 
 .. py:method:: and_(other)
 

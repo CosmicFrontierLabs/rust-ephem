@@ -4,7 +4,7 @@ use super::core::EvaluationRoll;
 /// Violated when the spacecraft's actual roll deviates from the solar-optimal roll
 /// (the roll that maximises solar illumination of the +Y body panel) by more than
 /// `tolerance_deg` degrees.  The optimal roll is computed using the north-referenced
-/// body frame convention shared with `boresight_rotate` in roll_range.rs.
+/// body frame convention shared with the boresight offset evaluator.
 use super::core::{track_violations, ConstraintConfig, ConstraintEvaluator, ConstraintResult};
 use crate::ephemeris::ephemeris_common::EphemerisBase;
 use crate::utils::vector_math::radec_to_unit_vectors_batch;
@@ -138,7 +138,7 @@ pub fn north_referenced_axes(x_axis: [f64; 3]) -> ([f64; 3], [f64; 3]) {
 /// Compute the north-referenced spacecraft roll (degrees, CCW positive) that maximises
 /// solar illumination of the panel with the given body-frame normal.
 ///
-/// North-referenced body frame (same convention as `boresight_rotate` in roll_range.rs):
+/// North-referenced body frame (same convention as the boresight offset evaluator):
 ///   x = boresight (target direction)
 ///   z = celestial north projected onto the plane perpendicular to x
 ///   y = z × x  (recomputed for orthonormality)
@@ -224,8 +224,10 @@ impl SolarRollEvaluator {
         ephemeris: &dyn EphemerisBase,
         indices: Option<&[usize]>,
     ) -> PyResult<Vec<[f64; 3]>> {
-        let sun = ephemeris.get_sun_positions()?;
-        let obs = ephemeris.get_gcrs_positions()?;
+        // A Sun-referenced offset can supply a different local roll at
+        // every time. Read only the requested rows for each such evaluation.
+        let sun = ephemeris.get_sun_positions_at_indices(indices)?;
+        let obs = ephemeris.get_gcrs_positions_at_indices(indices)?;
         let unit = |i: usize| {
             let v = std::array::from_fn(|j| sun[[i, j]] - obs[[i, j]]);
             let n = norm3(v);
@@ -235,10 +237,7 @@ impl SolarRollEvaluator {
                 v.map(|x| x / n)
             }
         };
-        Ok(match indices {
-            Some(rows) => rows.iter().copied().map(unit).collect(),
-            None => (0..sun.nrows()).map(unit).collect(),
-        })
+        Ok((0..sun.nrows()).map(unit).collect())
     }
 
     fn fixed_roll_mask(
@@ -705,24 +704,7 @@ impl ConstraintEvaluator for SolarRollEvaluator {
         let n_targets = target_ras.len();
         let n_times = times_filtered.len();
 
-        let sun = ephemeris.get_sun_positions()?;
-        let obs = ephemeris.get_gcrs_positions()?;
-        let sun_units: Vec<[f64; 3]> = (0..n_times)
-            .map(|i| {
-                let idx = time_indices.map_or(i, |indices| indices[i]);
-                let v = [
-                    sun[[idx, 0]] - obs[[idx, 0]],
-                    sun[[idx, 1]] - obs[[idx, 1]],
-                    sun[[idx, 2]] - obs[[idx, 2]],
-                ];
-                let n = norm3(v);
-                if n < NEAR_ZERO {
-                    [1.0, 0.0, 0.0]
-                } else {
-                    [v[0] / n, v[1] / n, v[2] / n]
-                }
-            })
-            .collect();
+        let sun_units = Self::sun_units(ephemeris, time_indices)?;
 
         let target_vectors = radec_to_unit_vectors_batch(target_ras, target_decs);
         let panel_angle = f64::atan2(self.panel_normal[2], self.panel_normal[1]);

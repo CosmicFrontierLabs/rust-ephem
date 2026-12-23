@@ -6,7 +6,7 @@ use pyo3::{exceptions::PyRuntimeError, PyResult};
 #[cfg(feature = "cubecl")]
 mod batch;
 #[cfg(feature = "cubecl")]
-mod cube;
+pub(crate) mod cube;
 #[cfg(feature = "cubecl")]
 pub(super) use batch::Catalogue;
 
@@ -20,7 +20,7 @@ impl Catalogue {
 }
 
 #[cfg(not(feature = "cubecl"))]
-const GPU_BUILD_REQUIRED: &str =
+pub(crate) const GPU_BUILD_REQUIRED: &str =
     "GPU execution requires a build with the Cargo gpu or cubecl feature";
 
 pub(super) fn enabled() -> bool {
@@ -31,9 +31,9 @@ pub(super) fn enabled() -> bool {
 }
 
 pub(super) const ANGULAR_MIN_PAIRS: usize = 4_194_304;
-pub(super) const TRIG_MIN_PAIRS: usize = 131_072;
+pub(crate) const TRIG_MIN_PAIRS: usize = 131_072;
 
-pub(super) fn mask_eligible(targets: usize, times: usize, minimum: usize) -> bool {
+pub(crate) fn mask_eligible(targets: usize, times: usize, minimum: usize) -> bool {
     targets.saturating_mul(times) >= minimum && enabled()
 }
 

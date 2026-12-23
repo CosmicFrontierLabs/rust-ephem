@@ -179,6 +179,12 @@ enum ConstraintSpec {
         pitch_deg: f64,
         #[serde(default)]
         yaw_deg: f64,
+        #[serde(default)]
+        twist_deg: f64,
+        /// Bound for the moving-body and field-of-regard APIs. The roll at
+        /// the child depends on the pointing, so it cannot be bound there.
+        #[serde(default)]
+        fixed_target_roll: Option<f64>,
     },
     #[serde(rename = "orbit_pole")]
     OrbitPole {
@@ -441,6 +447,8 @@ impl ConstraintSpec {
                 roll_reference,
                 pitch_deg,
                 yaw_deg,
+                twist_deg,
+                fixed_target_roll,
             } => {
                 if let Some(roll) = roll_deg {
                     if !roll.is_finite() {
@@ -449,9 +457,9 @@ impl ConstraintSpec {
                         ));
                     }
                 }
-                if !pitch_deg.is_finite() || !yaw_deg.is_finite() {
+                if !pitch_deg.is_finite() || !yaw_deg.is_finite() || !twist_deg.is_finite() {
                     return Err(pyo3::exceptions::PyValueError::new_err(
-                        "pitch_deg and yaw_deg must be finite numbers",
+                        "pitch_deg, yaw_deg and twist_deg must be finite numbers",
                     ));
                 }
 
@@ -463,6 +471,8 @@ impl ConstraintSpec {
                     roll_reference: roll_reference.into(),
                     pitch_deg,
                     yaw_deg,
+                    twist_deg,
+                    fixed_target_roll,
                 }))
             }
             ConstraintSpec::OrbitPole {

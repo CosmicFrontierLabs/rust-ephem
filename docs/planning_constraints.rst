@@ -530,8 +530,27 @@ Equivalent Pydantic configuration:
         )
     )
 
-Euler angles are specified in degrees as ``roll_deg`` (+X), ``pitch_deg`` (+Y),
-and ``yaw_deg`` (+Z).
+The mounting rotation ``roll_deg`` acts around the primary boresight before
+yaw and pitch. It sets the direction of the offset and rotates the instrument
+axes. To turn a detector around its own line of sight while keeping its
+pointing fixed, use ``twist_deg``. All angles are in degrees.
+
+For example, keep the solar panel limit in the spacecraft frame and put the
+Sun exclusion polygon in a telescope frame with 4° of yaw and 20° of twist.
+The wrapper measures the detector roll against local north at the telescope
+boresight, which can differ substantially from north at the primary pointing
+near a celestial pole.
+
+.. code-block:: python
+
+    from rust_ephem import BodyConstraint, SolarRollConstraint
+
+    panel = SolarRollConstraint(tolerance_deg=15)
+    detector = BodyConstraint(
+        body="Sun",
+        fov_polygon=[(-3, -1), (3, -1), (3, 1), (-3, 1)],
+    )
+    combined = panel | detector.boresight_offset(yaw_deg=4, twist_deg=20)
 
 Spacecraft roll is separate from fixed instrument offsets. Pass spacecraft roll
 at evaluation time:

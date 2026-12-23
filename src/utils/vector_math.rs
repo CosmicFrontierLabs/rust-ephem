@@ -59,15 +59,19 @@ pub fn cross_product(a: &[f64; 3], b: &[f64; 3]) -> [f64; 3] {
     ]
 }
 
-/// Convert an arbitrary direction to ICRS RA/Dec degrees. Normalize first so
-/// small interpolation errors do not alter declination. A zero vector maps to
-/// (0, 0), matching normalize_vector's guarded zero-vector convention.
+/// Convert a direction to RA/Dec in degrees. Using atan2 avoids normalisation
+/// and retains precision near the poles. At an exact pole choose RA zero.
 pub fn vector_to_radec(v: &[f64; 3]) -> (f64, f64) {
-    let unit = normalize_vector(v);
-    let ra = unit[1].atan2(unit[0]).to_degrees().rem_euclid(360.0);
+    let [x, y, z] = *v;
+    let equatorial = x.hypot(y);
+    let ra = y.atan2(x).to_degrees().rem_euclid(360.0);
     (
-        if ra >= 360.0 { 0.0 } else { ra },
-        unit[2].clamp(-1.0, 1.0).asin().to_degrees(),
+        if equatorial == 0.0 || ra >= 360.0 {
+            0.0
+        } else {
+            ra
+        },
+        z.atan2(equatorial).to_degrees(),
     )
 }
 
@@ -241,7 +245,6 @@ pub fn unit_vectors_to_radec_batch(unit_vectors: &Array2<f64>) -> (Vec<f64>, Vec
 ///
 /// Rotation order is yaw (Z), pitch (Y), roll (X):
 /// `R = Rz(yaw) * Ry(pitch) * Rx(roll)`.
-#[allow(dead_code)]
 pub fn euler_zyx_rotation_matrix(roll_deg: f64, pitch_deg: f64, yaw_deg: f64) -> [[f64; 3]; 3] {
     let roll = roll_deg.to_radians();
     let pitch = pitch_deg.to_radians();

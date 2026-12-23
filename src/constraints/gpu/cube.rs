@@ -4,10 +4,11 @@ use cubecl::device::{DeviceUnavailable, RuntimeId};
 use cubecl::prelude::*;
 use cubecl::server::Handle;
 use cubecl::wgpu::{try_init_setup, AutoGraphicsApi, WgpuDevice, WgpuDeviceKind, WgpuInitError};
+use cubecl::{bytes::Bytes, future::reader::read_sync};
 use once_cell::sync::OnceCell;
 
 /// Keep each initialized device when a caller switches runtimes between batches.
-pub(super) fn client() -> Result<Client, String> {
+pub(crate) fn client() -> Result<Client, String> {
     use std::env::{var, VarError};
 
     let backend = match var("RUST_EPHEM_CUBECL_BACKEND") {
@@ -31,6 +32,41 @@ pub(super) fn client() -> Result<Client, String> {
     Ok(device.client())
 }
 
+/// Move a freshly packed buffer into CubeCL without a second host copy.
+pub(crate) fn upload(client: &Client, data: Vec<f32>) -> Handle {
+    client.create(Bytes::from_elems(data))
+}
+
+/// Borrow a byte range of a shared allocation for the lifetime of an upload.
+pub(crate) fn shared_tile(source: &Bytes, start: usize, len: usize) -> Bytes {
+    source.view(start, start + len).expect("valid shared tile")
+}
+
+/// Launch one tile ahead and consume results in order. Some runtimes
+/// (notably Metal) wait for the device inside read_async. Flush the next
+/// kernel before host processing, without requesting its readback yet.
+pub(crate) fn read_tiles<T, const N: usize>(
+    client: &Client,
+    jobs: impl Iterator<Item = (T, [Handle; N])>,
+    mut consume: impl FnMut(T, [Bytes; N]),
+) -> Result<(), String> {
+    let mut jobs = jobs.peekable();
+    while let Some((tile, outputs)) = jobs.next() {
+        let read = client.read_async(Vec::from(outputs));
+        if jobs.peek().is_some() {
+            client
+                .flush()
+                .map_err(|e| format!("CubeCL dispatch failed: {e}"))?;
+        }
+        let buffers = read_sync(read).map_err(|e| format!("CubeCL readback failed: {e}"))?;
+        let buffers = buffers
+            .try_into()
+            .map_err(|_| "unexpected CubeCL readback count")?;
+        consume(tile, buffers);
+    }
+    Ok(())
+}
+
 fn runtime(name: &str) -> Result<RuntimeId, String> {
     match name {
         "wgpu" => Ok(RuntimeId::Wgpu),
@@ -40,6 +76,13 @@ fn runtime(name: &str) -> Result<RuntimeId, String> {
         "cpu" => Ok(RuntimeId::Cpu),
         _ => Err(format!("Unknown RUST_EPHEM_CUBECL_BACKEND={name:?}. Choose wgpu, metal, cuda, hip (rocm), or cpu.")),
     }
+}
+
+/// Workgroup width and maximum number of rows for a one-thread-per-row kernel.
+pub(crate) fn row_dispatch_limits(client: &Client) -> (u32, usize) {
+    let width = workgroup_width(client);
+    let groups = client.properties().hardware.max_cube_count.0;
+    (width, (width as usize).saturating_mul(groups as usize))
 }
 
 fn device_error(error: DeviceUnavailable) -> String {

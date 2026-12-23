@@ -81,7 +81,7 @@ limit. Other Python libraries and background I/O threads have their own settings
 
 ## Optional GPU compute
 
-The Rust extension uses CubeCL for large constraint batches. Supported masks
+The Rust extension uses CubeCL for large geometry and constraint batches. Supported masks
 include Sun, Moon, Moon limb, Earth limb, lunar phase with distance limits,
 orbit RAM and pole, airmass, altitude/azimuth, fixed solar roll, and circular
 or polygonal body fields of view. Circular bright-star fields also support GPU
@@ -124,6 +124,21 @@ unavailable.
 With `RUST_EPHEM_GPU` unset or set to `0`, rust-ephem runs its native Rust CPU
 implementation. To run CubeCL kernels on the CPU, build with `cubecl-cpu` and
 set both `RUST_EPHEM_GPU=1` and `RUST_EPHEM_CUBECL_BACKEND=cpu`.
+
+The sky direction and attitude helpers run in Rust. With
+`RUST_EPHEM_GPU=1`, they use CubeCL from 131,072 broadcast results per call.
+The kernels compute in single precision. The helpers default to NumPy
+`float64` inputs and outputs. Pass `dtype=np.float32` with single-precision
+arrays to avoid converting them to double precision for transfer.
+For a fixed instrument mounting, `instrument_attitude(ra, dec, roll, mounting)`
+applies the rotation and returns the three instrument angles in one pass,
+without allocating a batch of 3×3 matrices.
+Each kernel reports the row indices of sensitive cases such as poles and
+very small separations. Rust recomputes those rows in double precision.
+If more than 4,096 rows in a tile need correction, Rust recomputes the
+whole tile in parallel. Leave GPU execution disabled for full double precision.
+The single mounting matrix in `BoresightOffsetConstraint.from_matrix` always
+uses the Rust CPU implementation.
 
 With GPU execution enabled, the usual
 `in_constraint_batch` API dispatches airmass, altitude/azimuth, fixed solar
@@ -247,12 +262,19 @@ For observatories with multiple instruments on the same mount, you can require
 that the primary target direction is also valid for a secondary instrument whose
 boresight is offset by fixed Euler angles.
 
-Two roll concepts are supported:
+The wrapper rotates the whole instrument frame. Roll-dependent constraints use the
+instrument's roll measured from local east toward north at its own boresight.
+For example, ``solar.boresight_offset(yaw_deg=4, twist_deg=20)`` turns the
+boresight 4° toward +Y and then rotates the instrument 20° about its new line
+of sight.
 
 - ``boresight_offset(..., roll_deg=<value>, ...)`` — the **fixed mechanical roll** of the
   instrument relative to the spacecraft coordinate frame.  Defaults to ``0.0`` (instrument
-  aligned with spacecraft).  This is a property of the hardware, not the observation.
-- ``evaluate(..., target_roll=...)`` / ``in_constraint_batch(..., target_roll=...)`` —
+  aligned with spacecraft). It acts before yaw and pitch, so it rotates both the
+  offset direction and the instrument axes.
+- ``twist_deg`` adds a final rotation about the offset line of sight without moving
+  it. Positive angles turn instrument +Y toward +Z, independent of ``roll_clockwise``.
+- ``evaluate(..., target_roll=...)`` / ``in_constraint_batch(..., target_rolls=...)`` —
   the **commanded spacecraft roll** at observation time, applied on top of the instrument
   offset.  This is separate so you can test different roll states without redefining the
   instrument.
