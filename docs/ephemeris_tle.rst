@@ -129,6 +129,32 @@ with ``apparent=True``:
     # equals SunConstraint(...).evaluate_elementwise(..., apparent=True)
     #        .constraint_values["sun_angle_deg"]
 
+A catalogue star is not where its catalogue entry says: it has moved since the
+catalogue epoch, and a nearby star is displaced by parallax as the observer
+moves around the Sun. ``astrometric_target_at`` propagates catalogue entries
+(position, proper motion, parallax and radial velocity at a Julian epoch in
+TT) to each time and returns the ICRS direction from the observer to the star,
+without light deflection or aberration. That is the position to hand to
+constraint evaluation with ``apparent=True``; ``apparent_target_at`` takes the
+same keyword arguments and returns the corrected unit vectors directly:
+
+.. code-block:: python
+
+    # Barnard's star from Gaia DR3 (epoch J2016.0)
+    star = dict(
+        epoch=2016.0,
+        pm_ra_cosdec_mas_yr=-801.551,
+        pm_dec_mas_yr=10362.394,
+        parallax_mas=546.9759,
+        radial_velocity_km_s=-110.47,
+    )
+    ra, dec = sat.astrometric_target_at(269.44850252, 4.73942005, t, **star)  # degrees
+    seen = sat.apparent_target_at(269.44850252, 4.73942005, t, **star)       # (N, 3)
+
+The motion is a straight line at constant velocity; without a parallax a star
+has no parallax displacement and its radial velocity has no effect. The
+parallax needs a planetary kernel for the Earth's barycentric position.
+
 The length of an apparent position is the light-time distance: from the
 observer at the requested time to the body where it was when the light left it.
 ``body`` may also be ``"moon"``, ``"earth"``, or any body the loaded kernels

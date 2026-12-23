@@ -228,6 +228,37 @@ pub fn earth_barycentric_velocities(
     Ok(out)
 }
 
+/// Barycentric position of the Earth (km, ICRS axes), one row per time, read
+/// from the planetary kernel: what the parallax of a star is measured against.
+pub fn earth_barycentric_positions(
+    times: &[DateTime<Utc>],
+    spice_kernel: Option<&str>,
+) -> Result<Array2<f64>, String> {
+    use anise::prelude::Frame;
+
+    let almanac = planetary_almanac(spice_kernel)?;
+    let mut out = Array2::zeros((times.len(), 3));
+    for (i, dt) in times.iter().enumerate() {
+        let epoch = chrono_to_epoch(dt).to_time_scale(hifitime::TimeScale::TAI);
+        let earth = almanac
+            .translate_geometric(
+                Frame::from_ephem_j2000(EARTH_NAIF_ID),
+                Frame::from_ephem_j2000(0),
+                epoch,
+            )
+            .map_err(|e| {
+                format!(
+                    "SPICE cannot compute the Earth's barycentric position at {dt}: {e}. \
+                     Parallax needs a planetary kernel covering the times."
+                )
+            })?;
+        for j in 0..3 {
+            out[[i, j]] = earth.radius_km[j];
+        }
+    }
+    Ok(out)
+}
+
 /// Apparent places from geocentric states (GCRS axes, km and km/s, one row
 /// per time) for constraint evaluation, without a SPICE query per body.
 ///

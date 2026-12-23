@@ -184,6 +184,18 @@ class Ephemeris(abc.ABC):
         ras: float | Sequence[float] | npt.NDArray[np.float64],
         decs: float | Sequence[float] | npt.NDArray[np.float64],
         times: "datetime | Iterable[datetime] | npt.NDArray[np.datetime64] | Time",
+        *,
+        epoch: float | None = None,
+        pm_ra_cosdec_mas_yr: float
+        | Sequence[float]
+        | npt.NDArray[np.float64]
+        | None = None,
+        pm_dec_mas_yr: float | Sequence[float] | npt.NDArray[np.float64] | None = None,
+        parallax_mas: float | Sequence[float] | npt.NDArray[np.float64] | None = None,
+        radial_velocity_km_s: float
+        | Sequence[float]
+        | npt.NDArray[np.float64]
+        | None = None,
     ) -> npt.NDArray[np.float64]:
         """Directions in which catalogue targets are seen at arbitrary time(s).
 
@@ -196,6 +208,10 @@ class Ephemeris(abc.ABC):
         ``ras``, ``decs`` and ``times`` are paired row by row; any of them may
         be a single value used for every row.
 
+        With ``epoch`` the targets are catalogue entries at that epoch: they
+        are first moved to each time and displaced by parallax as
+        ``astrometric_target_at`` does, then corrected.
+
         Args:
             ras: Catalogue (ICRS) right ascension(s) in degrees: a value or
                 a one-dimensional sequence.
@@ -203,6 +219,14 @@ class Ephemeris(abc.ABC):
                 a value or a one-dimensional sequence.
             times: A datetime, an iterable of datetimes or a one-dimensional
                 ``datetime64`` array (read as UTC).
+            epoch: Julian epoch (TT) of the catalogue positions, such as
+                ``2016.0``. Required when any of the following is given.
+            pm_ra_cosdec_mas_yr: Proper motion in right ascension, including
+                the ``cos(dec)`` factor, in mas/yr; see
+                ``astrometric_target_at``.
+            pm_dec_mas_yr: Proper motion in declination in mas/yr.
+            parallax_mas: Parallax in mas.
+            radial_velocity_km_s: Radial velocity in km/s.
 
         Returns:
             ``(N, 3)`` array of unit vectors, GCRS axes, rows in input order.
@@ -211,7 +235,71 @@ class Ephemeris(abc.ABC):
             ValueError: If a time is outside the ephemeris span, the lengths do
                 not match, an argument has more than one dimension, a
                 coordinate is not finite or a declination is outside -90 to
-                90, or no planetary kernel covers the times.
+                90, a motion is given without ``epoch``, SOFA rejects the
+                velocity or fails to converge, or no planetary kernel
+                covers the times.
+        """
+        ...
+
+    @abc.abstractmethod
+    def astrometric_target_at(
+        self,
+        ras: float | Sequence[float] | npt.NDArray[np.float64],
+        decs: float | Sequence[float] | npt.NDArray[np.float64],
+        times: "datetime | Iterable[datetime] | npt.NDArray[np.datetime64] | Time",
+        *,
+        epoch: float,
+        pm_ra_cosdec_mas_yr: float
+        | Sequence[float]
+        | npt.NDArray[np.float64]
+        | None = None,
+        pm_dec_mas_yr: float | Sequence[float] | npt.NDArray[np.float64] | None = None,
+        parallax_mas: float | Sequence[float] | npt.NDArray[np.float64] | None = None,
+        radial_velocity_km_s: float
+        | Sequence[float]
+        | npt.NDArray[np.float64]
+        | None = None,
+    ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+        """Where catalogue stars are at arbitrary time(s), before light bending and aberration.
+
+        Moves each catalogue position from ``epoch`` to the time along a
+        straight line at constant velocity (proper motion, and with a parallax
+        the perspective effect of the radial velocity), then displaces it by
+        the parallax for the observer's barycentric position at that time. The
+        result is the ICRS direction from the observer to the star: pass it to
+        constraint evaluation with ``apparent=True``, or to
+        ``apparent_target_at``, to add light deflection and aberration.
+
+        ``ras``, ``decs``, ``times`` and the motions are paired row by row; any
+        of them may be a single value used for every row. A motion left as
+        ``None`` is zero. A star with no (or a non-positive) parallax gets no
+        parallax displacement and its radial velocity has no effect.
+
+        Args:
+            ras: Catalogue (ICRS) right ascension(s) at ``epoch`` in degrees:
+                a value or a one-dimensional sequence.
+            decs: Catalogue (ICRS) declination(s) at ``epoch`` in degrees,
+                from -90 to 90: a value or a one-dimensional sequence.
+            times: A datetime, an iterable of datetimes or a one-dimensional
+                ``datetime64`` array (read as UTC).
+            epoch: Julian epoch (TT) of the catalogue positions, such as
+                ``2016.0``.
+            pm_ra_cosdec_mas_yr: Proper motion in right ascension, including
+                the ``cos(dec)`` factor, in mas/yr.
+            pm_dec_mas_yr: Proper motion in declination in mas/yr.
+            parallax_mas: Parallax in mas.
+            radial_velocity_km_s: Radial velocity in km/s, positive receding.
+
+        Returns:
+            ``(ra, dec)``: two ``(N,)`` arrays in degrees (ICRS), rows in
+            input order; right ascension in [0, 360).
+
+        Raises:
+            ValueError: If a time is outside the ephemeris span, the lengths do
+                not match, an argument has more than one dimension, a value is
+                not finite, a declination is outside -90 to 90, SOFA rejects
+                the velocity or fails to converge, or a parallax is given
+                and no planetary kernel covers the times.
         """
         ...
 

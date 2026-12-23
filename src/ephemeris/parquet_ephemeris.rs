@@ -369,14 +369,53 @@ impl ParquetEphemeris {
     }
 
     /// Unit vectors (N x 3, GCRS axes) in which catalogue targets are seen at arbitrary time(s)
+    #[pyo3(signature = (ras, decs, times, *, epoch=None, pm_ra_cosdec_mas_yr=None, pm_dec_mas_yr=None, parallax_mas=None, radial_velocity_km_s=None))]
+    #[allow(clippy::too_many_arguments)]
     fn apparent_target_at(
         &self,
         py: Python,
         ras: &Bound<PyAny>,
         decs: &Bound<PyAny>,
         times: &Bound<PyAny>,
+        epoch: Option<f64>,
+        pm_ra_cosdec_mas_yr: Option<&Bound<PyAny>>,
+        pm_dec_mas_yr: Option<&Bound<PyAny>>,
+        parallax_mas: Option<&Bound<PyAny>>,
+        radial_velocity_km_s: Option<&Bound<PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        self.get_apparent_target_at(py, ras, decs, times)
+        let motion = crate::ephemeris::ephemeris_common::SpaceMotion::from_py(
+            epoch,
+            pm_ra_cosdec_mas_yr,
+            pm_dec_mas_yr,
+            parallax_mas,
+            radial_velocity_km_s,
+        )?;
+        self.get_apparent_target_at(py, ras, decs, times, motion)
+    }
+
+    /// ICRS RA and Dec (degrees) of catalogue targets at arbitrary time(s), after space motion and parallax
+    #[pyo3(signature = (ras, decs, times, *, epoch, pm_ra_cosdec_mas_yr=None, pm_dec_mas_yr=None, parallax_mas=None, radial_velocity_km_s=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn astrometric_target_at(
+        &self,
+        py: Python,
+        ras: &Bound<PyAny>,
+        decs: &Bound<PyAny>,
+        times: &Bound<PyAny>,
+        epoch: f64,
+        pm_ra_cosdec_mas_yr: Option<&Bound<PyAny>>,
+        pm_dec_mas_yr: Option<&Bound<PyAny>>,
+        parallax_mas: Option<&Bound<PyAny>>,
+        radial_velocity_km_s: Option<&Bound<PyAny>>,
+    ) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
+        let motion = crate::ephemeris::ephemeris_common::SpaceMotion::from_py(
+            Some(epoch),
+            pm_ra_cosdec_mas_yr,
+            pm_dec_mas_yr,
+            parallax_mas,
+            radial_velocity_km_s,
+        )?;
+        self.get_astrometric_target_at(py, ras, decs, times, motion)
     }
 
     #[getter]
