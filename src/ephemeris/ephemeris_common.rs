@@ -432,8 +432,7 @@ fn apparent_body_states_at(
     use_horizons: bool,
 ) -> PyResult<Vec<Array2<f64>>> {
     let n = times.len();
-    // One Horizons request per body the kernel lacks; its samples reach a day
-    // either side of `times`, so they serve the velocity stencil as well.
+    // Reuse each missing body's Horizons table for the velocity stencil.
     let horizons = bodies
         .iter()
         .zip(held_bodies(bodies, spice_kernel))

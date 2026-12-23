@@ -76,10 +76,15 @@ aberration from the observer's barycentric velocity.
         ephem, body="2000001", use_horizons=True, apparent=True
     )
 
-The planetary SPICE kernel is still needed: it supplies the Earth and Sun. As
-with a kernel body, the velocity from ``get_body_pv`` is the rate of change of
-the apparent position. Light received at the first requested time must have
-left the body less than a day earlier, which holds out to about 170 au.
+The planetary SPICE kernel must cover the Earth and Sun at the requested
+times. The library checks this before contacting Horizons. As with a kernel
+body, the velocity from ``get_body_pv`` is the rate of change of the apparent
+position.
+
+The query normally includes an extra day for light travel time, enough for
+about 170 au. If that would start before the trajectory begins, the library
+retries once with a shorter span. The samples must cover the actual emission
+time. The solver never extrapolates beyond the trajectory.
 
 Fallback Behavior
 ~~~~~~~~~~~~~~~~~

@@ -149,6 +149,23 @@ def test_apparent_with_horizons_reads_a_kernel_body_from_the_kernel(
     )
 
 
+def test_horizons_requires_a_valid_planetary_kernel(
+    ground_ephemeris: Any, tmp_path: Path
+) -> None:
+    missing = str(tmp_path / "missing.bsp")
+    for method in (ground_ephemeris.get_body, ground_ephemeris.get_body_pv):
+        with pytest.raises(ValueError, match="SPK file not found"):
+            method("2000001", spice_kernel=missing, use_horizons=True, apparent=True)
+    with pytest.raises(ValueError, match="SPK file not found"):
+        re.SunConstraint(min_angle=45).evaluate_moving_body(
+            ground_ephemeris,
+            body="2000001",
+            spice_kernel=missing,
+            use_horizons=True,
+            apparent=True,
+        )
+
+
 def test_apparent_reports_invalid_requests(
     ground_ephemeris: Any, tmp_path: Path
 ) -> None:

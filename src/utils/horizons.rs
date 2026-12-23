@@ -3,7 +3,7 @@
 /// This module provides functions to query NASA's JPL Horizons system
 /// for solar system body positions and velocities when SPICE kernels
 /// are not available or do not contain the required data.
-use chrono::{DateTime, Datelike, TimeZone, Utc};
+use chrono::{DateTime, Datelike, DurationRound, NaiveDateTime, TimeZone, Utc};
 use hifitime::{Epoch, Unit};
 use ndarray::Array2;
 use std::cmp::Ordering;
@@ -65,19 +65,14 @@ pub fn query_horizons_body(times: &[DateTime<Utc>], body_id: i32) -> Result<Arra
 
     let command = horizons_command(body_id)?;
     let (start_str, end_str) = query_span(times, 0);
-    let body = fetch_horizons_vectors(body_id, &command, &start_str, &end_str)?;
+    let body = fetch_horizons_vectors(&command, &start_str, &end_str)?;
 
     // Parse the response
     parse_horizons_csv_response(&body, times)
 }
 
 /// Request geocentric vectors of `command` from Horizons between two dates.
-fn fetch_horizons_vectors(
-    body_id: i32,
-    command: &str,
-    start_str: &str,
-    end_str: &str,
-) -> Result<String, String> {
+fn fetch_horizons_vectors(command: &str, start_str: &str, end_str: &str) -> Result<String, String> {
     // Step size in minutes - use 1 minute steps for good coverage
     let step_minutes = 1;
 
@@ -96,18 +91,10 @@ fn fetch_horizons_vectors(
         .map_err(|e| format!("Horizons API request failed: {}", e))?;
 
     // Read response body as string
-    let body = response
+    response
         .into_body()
         .read_to_string()
-        .map_err(|e| format!("Failed to read Horizons response: {}", e))?;
-
-    // Debug: check if response contains error
-    if body.contains("ERROR") || body.contains("error") {
-        eprintln!("Horizons error response for body {}:", body_id);
-        eprintln!("{}", body);
-        return Err("Horizons returned error".to_string());
-    }
-    Ok(body)
+        .map_err(|e| format!("Failed to read Horizons response: {}", e))
 }
 
 /// Start and stop dates of the Horizons query covering `times`, which may be
@@ -171,6 +158,11 @@ fn parse_horizons_rows(response: &str) -> Result<(Vec<DateTime<Utc>>, Vec<Vec<f6
     }
 
     if data_lines.is_empty() {
+        if let Some(message) = response.lines().find(|line| {
+            line.contains("No ephemeris") || line.contains("ERROR") || line.contains("error")
+        }) {
+            return Err(format!("Horizons returned error: {}", message.trim()));
+        }
         return Err("No ephemeris data found in Horizons response".to_string());
     }
 
@@ -242,10 +234,7 @@ impl HorizonsTable {
         let t = (epoch - self.base).to_seconds();
         let (first, last) = (self.seconds[0], self.seconds[self.seconds.len() - 1]);
         if self.seconds.len() < 2 || t < first || t > last {
-            return Err(format!(
-                "Horizons samples do not cover {epoch}: they start a day before the \
-                 first requested time, which the light time to the body exceeds"
-            ));
+            return Err(format!("Horizons samples do not cover {epoch}"));
         }
         let right = self.seconds.partition_point(|&s| s < t).max(1);
         let (a, b) = (&self.states[right - 1], &self.states[right]);
@@ -261,9 +250,30 @@ impl HorizonsTable {
     }
 }
 
-/// Query JPL Horizons for the geocentric states of a body by NAIF ID around
-/// `times` (any order), from a day before the first so that the emission time
-/// of light received then is covered out to 170 au.
+/// Only retry a refusal of the padded start, never a network or stop-time error.
+/// Horizons reports its trajectory boundary in TDB, the query's own time scale.
+fn retry_start(response: &str, times: &[DateTime<Utc>]) -> Option<String> {
+    if response.contains("$$SOE") {
+        return None;
+    }
+    let message = response.lines().find(|line| {
+        let line = line.to_ascii_lowercase();
+        line.contains("no ephemeris") && line.contains("prior to")
+    })?;
+    // The printed boundary can round down just outside the trajectory. Start
+    // at the first whole second inside it, even for a launch during the day.
+    let start = message
+        .split_once("A.D. ")
+        .and_then(|(_, date)| date.trim().strip_suffix(" TDB"))
+        .and_then(|date| NaiveDateTime::parse_from_str(date, "%Y-%b-%d %H:%M:%S%.f").ok())
+        .and_then(|date| date.duration_round_up(chrono::Duration::seconds(1)).ok());
+    Some(match start {
+        Some(date) => date.format("%Y-%m-%dT%H:%M:%S").to_string(),
+        None => query_span(times, 0).0,
+    })
+}
+
+/// Request a day of light-time padding when the target trajectory allows it.
 pub fn query_horizons_table(
     times: &[DateTime<Utc>],
     body_id: i32,
@@ -273,7 +283,10 @@ pub fn query_horizons_table(
     }
     let command = horizons_command(body_id)?;
     let (start_str, end_str) = query_span(times, 1);
-    let body = fetch_horizons_vectors(body_id, &command, &start_str, &end_str)?;
+    let mut body = fetch_horizons_vectors(&command, &start_str, &end_str)?;
+    if let Some(start) = retry_start(&body, times).filter(|start| start < &end_str) {
+        body = fetch_horizons_vectors(&command, &start, &end_str)?;
+    }
     let (sample_times, states) = parse_horizons_rows(&body)?;
     Ok(HorizonsTable::new(&sample_times, states))
 }
@@ -499,6 +512,28 @@ mod tests {
         // The last minute of a UTC day is in the next TDB day.
         let late = Utc.with_ymd_and_hms(2024, 1, 3, 23, 59, 30).unwrap();
         assert_eq!(query_span(&[late], 0).1, "2024-01-05");
+    }
+
+    #[test]
+    fn retry_only_when_horizons_rejects_the_early_start() {
+        let day = |d| Utc.with_ymd_and_hms(2021, 12, d, 12, 0, 0).unwrap();
+        let times = [day(27), day(26)];
+        let jwst = "No ephemeris for target \"James Webb Space Telescope (spacecraft)\" \
+                    prior to A.D. 2021-DEC-25 13:01:09.1837 TDB";
+        assert_eq!(
+            retry_start(jwst, &times).as_deref(),
+            Some("2021-12-25T13:01:10")
+        );
+        assert_eq!(
+            retry_start("ERROR: no ephemeris prior to launch", &times).as_deref(),
+            Some("2021-12-26")
+        );
+        assert_eq!(
+            retry_start("No ephemeris after end of mission", &times),
+            None
+        );
+        assert_eq!(retry_start("Unknown target", &times), None);
+        assert_eq!(retry_start(&format!("{jwst}\n$$SOE\n"), &times), None);
     }
 
     #[test]

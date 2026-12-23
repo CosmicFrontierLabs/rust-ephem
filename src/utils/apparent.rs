@@ -8,10 +8,10 @@ use chrono::{DateTime, Utc};
 use ndarray::Array2;
 use sofars::astro::{ab, ld, ldsun};
 
-use crate::utils::celestial::{calculate_body_positions_spice_result, planetary_almanac};
+use crate::utils::celestial::planetary_almanac;
 use crate::utils::config::{AU_TO_KM, EARTH_NAIF_ID, SUN_NAIF_ID};
 use crate::utils::horizons::{query_horizons_table, HorizonsTable};
-use crate::utils::naif_ids::parse_body_identifier;
+use crate::utils::naif_ids::{parse_body_identifier, SOLAR_SYSTEM_BARYCENTER};
 use crate::utils::time_utils::chrono_to_epoch;
 
 const LIGHT_SPEED_KM_S: f64 = 299_792.458;
@@ -329,21 +329,40 @@ pub fn apparent_from_states(
     Ok((positions, corrections))
 }
 
-/// The Horizons samples to solve the apparent place of `body` from: `Some`
-/// when `use_horizons` is set and the kernel cannot give the body at `times`,
-/// which is when its geometric positions come from Horizons too.
+/// Only missing target coverage can be supplied by Horizons. The local
+/// planetary kernel must still provide barycentric Earth and Sun states.
 pub fn horizons_fallback_table(
     times: &[DateTime<Utc>],
     body: &str,
     spice_kernel: Option<&str>,
     use_horizons: bool,
 ) -> Result<Option<HorizonsTable>, String> {
+    use anise::prelude::Frame;
+
     let Some(target_id) = parse_body_identifier(body).filter(|_| use_horizons) else {
         return Ok(None);
     };
-    if calculate_body_positions_spice_result(times, target_id, EARTH_NAIF_ID, spice_kernel).is_ok()
+    let almanac = planetary_almanac(spice_kernel)?;
+    // The barycentre is the origin and has no SPK segment of its own.
+    if target_id == SOLAR_SYSTEM_BARYCENTER
+        || times.iter().all(|dt| {
+            almanac
+                .spk_summary_at_epoch(target_id, chrono_to_epoch(dt))
+                .is_ok()
+        })
     {
         return Ok(None);
+    }
+    let barycentre = Frame::from_ephem_j2000(SOLAR_SYSTEM_BARYCENTER);
+    for dt in times {
+        let epoch = chrono_to_epoch(dt).to_time_scale(hifitime::TimeScale::TAI);
+        for (id, name) in [(EARTH_NAIF_ID, "Earth"), (SUN_NAIF_ID, "Sun")] {
+            almanac
+                .translate_geometric(Frame::from_ephem_j2000(id), barycentre, epoch)
+                .map_err(|e| {
+                    format!("SPICE cannot compute the barycentric state of {name} at {dt}: {e}")
+                })?;
+        }
     }
     query_horizons_table(times, target_id).map(Some)
 }
@@ -492,6 +511,7 @@ mod tests {
     #[test]
     #[ignore] // Needs network access and a planetary kernel
     fn horizons_apparent_places_match_the_kernel() {
+        use crate::utils::celestial::calculate_body_positions_spice_result;
         use chrono::TimeZone;
         // Bodies that both the kernel and Horizons hold.
         let bodies = [("5", 5), ("4", 4), ("199", 199), ("299", 299), ("301", 301)];

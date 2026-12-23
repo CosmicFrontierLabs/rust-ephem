@@ -235,13 +235,17 @@ Apparent Positions
 
 With ``apparent=True`` the Horizons samples are kept as a table
 (``HorizonsTable``, from ``query_horizons_table``) instead of being
-interpolated to the requested times. The request starts a day before the first
-requested time so that the table spans the emission times. The apparent-place
-solver for kernel bodies (``apparent_body_positions`` in
-``src/utils/apparent.rs``) then reads the target from the table: at each
-light-time iteration the body's barycentric position at the emission time is
-the kernel's Earth at that instant plus the table's geocentric position, by
-cubic Hermite interpolation of the minute samples' positions and velocities.
+interpolated to the requested times. Before querying Horizons, the library
+checks that the kernel supplies barycentric Earth and Sun states. It normally
+requests one extra day to cover light travel time. If Horizons rejects that
+start, the library retries once from the reported trajectory start in TDB,
+or from the first requested date if no precise boundary is given.
+
+The apparent-place solver (``apparent_body_positions`` in
+``src/utils/apparent.rs``) reads the target from the table. At each light-time
+iteration it adds the Earth's barycentric position at emission to the
+target's geocentric position at that instant. It uses cubic Hermite
+interpolation of the minute samples' positions and velocities.
 Light deflection and aberration are the same code as for a kernel body.
 
 For bodies both sources hold, the two paths give the same correction to within

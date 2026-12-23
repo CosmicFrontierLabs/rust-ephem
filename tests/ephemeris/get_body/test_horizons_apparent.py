@@ -4,7 +4,7 @@ These tests query Horizons, so they run only when RUST_EPHEM_NETWORK_TESTS is se
 """
 
 import os
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import numpy as np
@@ -33,6 +33,20 @@ def separation_arcsec(
 @pytest.fixture(params=["ground_ephemeris", "tle_ephemeris"])
 def ephemeris(request: pytest.FixtureRequest) -> Any:
     return request.getfixturevalue(request.param)
+
+
+def test_jwst_near_launch(ensure_planetary_data: None) -> None:
+    # JWST coverage starts partway through Dec 25. The usual padded query
+    # starts before launch, but the light we receive on Dec 26 left after it.
+    begin = datetime(2021, 12, 26, 12, tzinfo=timezone.utc)
+    ground = rust_ephem.GroundEphemeris(
+        0.0, 0.0, 0.0, begin, begin + timedelta(minutes=2), 60
+    )
+    state = ground.get_body_pv("-170", use_horizons=True, apparent=True)
+    assert state.position.shape == (3, 3)
+    assert np.isfinite(state.velocity).all()
+    distance = np.linalg.norm(state.position, axis=1)
+    assert np.all((distance > 200_000) & (distance < 250_000))
 
 
 def test_horizons_times_in_any_order(ephemeris: Any) -> None:
