@@ -803,10 +803,6 @@ enum Screened {
     Earth(Box<EarthIntegral>),
 }
 
-/// One time's Earth samples on the device: the samples, the totals of the
-/// finer level, and what undoes the scaling of each level's weights.
-type HeldTime = (Vec<f32>, CapTotals, [f64; 2]);
-
 /// What single-precision sums of the Earth's integral settle.
 enum Verdict {
     Decided(bool),
@@ -1082,17 +1078,17 @@ impl SharedCap {
         (n_theta << k) * (n_phi << k)
     }
 
-    /// Refinement `k` as the device reads it, appended to `samples`: a
+    /// Refinement `k` as the device reads it, written to `samples`: a
     /// direction and a weight per sample in single precision, padded to
     /// `device_count(k)` with samples of no weight. The weights are scaled
     /// by a power of two to a largest value near one, which keeps their
     /// products with a small PST clear of single-precision underflow.
     /// Returns the level's totals and the factor that undoes the scaling.
     /// The level is not kept: the deeper ones are large.
-    fn device_level(&self, k: u32, samples: &mut Vec<f32>) -> (CapTotals, f64) {
+    fn device_level(&self, k: u32, samples: &mut [f32]) -> (CapTotals, f64) {
         let (n_theta, n_phi) = Body::Earth.grid();
-        let start = samples.len();
-        let end = start + 4 * Self::device_count(k);
+        debug_assert_eq!(samples.len(), 4 * Self::device_count(k));
+        let samples = samples.as_chunks_mut::<4>().0;
         let mut totals = CapTotals {
             weight: 0.0,
             lit_solid_angle: 0.0,
@@ -1106,8 +1102,7 @@ impl SharedCap {
             n_theta << k,
             n_phi << k,
             |p, _, weight, solid_angle| {
-                samples.extend(p.iter().map(|&v| v as f32));
-                samples.push(0.0);
+                samples[weights.len()] = [p[0] as f32, p[1] as f32, p[2] as f32, 0.0];
                 weights.push(weight);
                 largest = largest.max(weight);
                 totals.weight += weight;
@@ -1119,12 +1114,11 @@ impl SharedCap {
         } else {
             1.0
         };
-        for (i, weight) in weights.into_iter().enumerate() {
-            samples[start + 4 * i + 3] = (weight * scale) as f32;
+        let (lit, padding) = samples.split_at_mut(weights.len());
+        for (sample, weight) in lit.iter_mut().zip(weights) {
+            sample[3] = (weight * scale) as f32;
         }
-        while samples.len() < end {
-            samples.extend([1.0, 0.0, 0.0, 0.0]);
-        }
+        padding.fill([1.0, 0.0, 0.0, 0.0]);
         (totals, 1.0 / scale)
     }
 
@@ -2211,22 +2205,24 @@ impl StrayLightEvaluator {
                         }
                         to += 1;
                     }
-                    // Per time: the samples, the totals of the finer level,
-                    // and what undoes the scaling of each level's weights.
-                    let held: Vec<HeldTime> = Self::each(times.len(), |slot| {
-                        let earth = earth_at(times[slot]);
-                        let mut samples = Vec::with_capacity(4 * (first + second));
-                        let coarse = match level {
-                            1 => earth.device_level(0, &mut samples).1,
-                            _ => 1.0,
-                        };
-                        let (totals, fine) = earth.device_level(level, &mut samples);
-                        (samples, totals, [coarse, fine])
-                    });
-                    let samples: Vec<f32> = held
-                        .iter()
-                        .flat_map(|(samples, ..)| samples)
-                        .copied()
+                    // Write each time directly into its slice of the upload,
+                    // retaining only the totals and weight scales on the host.
+                    let stride = 4 * (first + second);
+                    let mut samples = vec![0.0; times.len() * stride];
+                    let held: Vec<_> = samples
+                        .par_chunks_exact_mut(stride)
+                        .zip(&times)
+                        .map(|(slot, &t)| {
+                            let earth = earth_at(t);
+                            let (initial, refined) = slot.split_at_mut(4 * first);
+                            let coarse = if first == 0 {
+                                1.0
+                            } else {
+                                earth.device_level(0, initial).1
+                            };
+                            let (totals, fine) = earth.device_level(level, refined);
+                            (totals, [coarse, fine])
+                        })
                         .collect();
                     let mut cells = Vec::with_capacity(10 * (to - from));
                     let mut slot = 0;
@@ -2237,7 +2233,7 @@ impl StrayLightEvaluator {
                         cell(wait, slot, &mut cells);
                     }
                     let sums =
-                        super::gpu::dispatch_stray_sums(&table, first, second, &samples, &cells)?;
+                        super::gpu::dispatch_stray_sums(&table, first, second, samples, cells)?;
                     let mut slot = 0;
                     for (&(i, t, wait, before), &[coarse, fine]) in
                         waiting[from..to].iter().zip(&sums)
@@ -2245,7 +2241,7 @@ impl StrayLightEvaluator {
                         if times[slot] != t {
                             slot += 1;
                         }
-                        let (_, totals, unscale) = &held[slot];
+                        let (totals, unscale) = &held[slot];
                         let fine = fine * unscale[1];
                         let coarse = match level {
                             1 => coarse * unscale[0],
@@ -2640,14 +2636,19 @@ mod tests {
                     ),
                     ([2, 2], 0, SharedCap::device_count(2)),
                 ] {
-                    let mut samples = Vec::new();
+                    let mut samples = vec![0.0; 4 * (first + second)];
+                    let (initial, refined) = samples.split_at_mut(4 * first);
                     let coarse = match first {
                         0 => 1.0,
-                        _ => cap.device_level(levels[0], &mut samples).1,
+                        _ => cap.device_level(levels[0], initial).1,
                     };
-                    let unscale = [coarse, cap.device_level(levels[1], &mut samples).1];
+                    let unscale = [coarse, cap.device_level(levels[1], refined).1];
                     let sums = crate::constraints::gpu::dispatch_stray_sums(
-                        &table, first, second, &samples, &cells,
+                        &table,
+                        first,
+                        second,
+                        samples,
+                        cells.clone(),
                     )
                     .unwrap();
                     for (frame, sums) in frames.iter().zip(sums) {

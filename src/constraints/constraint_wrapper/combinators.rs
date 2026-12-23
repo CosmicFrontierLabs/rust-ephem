@@ -226,6 +226,97 @@ fn mask_children_diagonal(
 /// The members of one AND or OR.
 type Members<'a> = Vec<&'a dyn ConstraintEvaluator>;
 
+/// Encode a Boolean expression in one u32, one bit per possible combination
+/// of up to five leaf results. A leaf's pattern is the corresponding column
+/// of the truth table. Larger trees retain the existing child evaluators.
+#[cfg(feature = "cubecl")]
+pub(super) fn direction_plan(
+    evaluator: &dyn ConstraintEvaluator,
+    ephemeris: &dyn crate::ephemeris::ephemeris_common::EphemerisBase,
+    indices: Option<&[usize]>,
+    ras: &[f64],
+    decs: &[f64],
+    reduction: bool,
+) -> PyResult<Option<crate::constraints::gpu::DirectionGrid>> {
+    use crate::constraints::gpu;
+    fn encode<'a>(node: &'a dyn ConstraintEvaluator, leaves: &mut Members<'a>) -> Option<u32> {
+        let any = node.as_any();
+        if let Some(and) = any.downcast_ref::<AndEvaluator>() {
+            return and
+                .constraints
+                .iter()
+                .try_fold(u32::MAX, |acc, c| Some(acc & encode(&**c, leaves)?));
+        }
+        if let Some(or) = any.downcast_ref::<OrEvaluator>() {
+            return or
+                .constraints
+                .iter()
+                .try_fold(0, |acc, c| Some(acc | encode(&**c, leaves)?));
+        }
+        if let Some(not) = any.downcast_ref::<NotEvaluator>() {
+            return Some(!encode(&*not.constraint, leaves)?);
+        }
+        let column = *[
+            0xaaaa_aaaa,
+            0xcccc_cccc,
+            0xf0f0_f0f0,
+            0xff00_ff00,
+            0xffff_0000,
+        ]
+        .get(leaves.len())?;
+        leaves.push(node);
+        Some(column)
+    }
+    if !gpu::enabled()
+        || ephemeris.target_corrections().is_some()
+        || gpu::auto_native_directions(false)
+    {
+        return Ok(None);
+    }
+    let targets = ras.len();
+    // The reduction assigns a whole row to a thread. Narrow grids leave
+    // the GPU underoccupied, and long rows often overflow the window record.
+    if reduction && targets < 8192 {
+        return Ok(None);
+    }
+    if !reduction
+        && !evaluator.as_any().is::<AndEvaluator>()
+        && !evaluator.as_any().is::<OrEvaluator>()
+        && !evaluator.as_any().is::<NotEvaluator>()
+    {
+        return Ok(None);
+    }
+    let times = match indices {
+        Some(v) => v.len(),
+        None => ephemeris.get_times()?.len(),
+    };
+    let pairs = targets.saturating_mul(times);
+    if pairs < gpu::ANGULAR_MIN_PAIRS
+        || (reduction && (pairs < 1 << 23 || !(128..=2048).contains(&times)))
+    {
+        return Ok(None);
+    }
+    let mut leaves = Vec::new();
+    let Some(truth) = encode(evaluator, &mut leaves) else {
+        return Ok(None);
+    };
+    if leaves.is_empty() || (!reduction && leaves.len() == 1) {
+        return Ok(None);
+    }
+    let mut rules = Vec::new();
+    for leaf in leaves {
+        let Some(rule) = leaf.direction_bounds(ephemeris, indices)? else {
+            return Ok(None);
+        };
+        if rule.epochs.len() != times {
+            return Ok(None);
+        }
+        rules.push(rule);
+    }
+    let vectors = crate::utils::vector_math::radec_to_unit_vectors_batch(ras, decs);
+    Ok(gpu::DirectionGrid::new(vectors, &rules, truth))
+}
+
 /// Children with a nested AND (`is_and`) or OR replaced by that member's own
 /// children: `(a | b) | c` is the OR of `a`, `b` and `c`.
 fn flatten_operator(

@@ -24,6 +24,11 @@ use std::collections::HashMap;
 
 use super::PyConstraint;
 
+/// Device record width in u32 words and decoder for a summary row.
+/// Overflow and boundary rows go through the ordinary boolean summariser.
+#[cfg(feature = "cubecl")]
+type PackedSummary<T> = (usize, fn(&[u32]) -> T);
+
 /// Target-vector components corrected per block of times (about 64 MB).
 const APPARENT_BLOCK_VALUES: usize = 8_000_000;
 /// An apparent paired call finds its distinct ephemeris rows by sorting them
@@ -426,6 +431,21 @@ impl PyConstraint {
         n_roll_samples: usize,
         apparent: bool,
     ) -> PyResult<ndarray::Array2<bool>> {
+        #[cfg(feature = "cubecl")]
+        if !apparent {
+            if let Some(grid) = super::super::combinators::direction_plan(
+                &*self.evaluator,
+                ephemeris,
+                time_indices,
+                target_ras,
+                target_decs,
+                false,
+            )? {
+                return grid
+                    .mask()
+                    .map_err(pyo3::exceptions::PyRuntimeError::new_err);
+            }
+        }
         let evaluator = &*self.evaluator;
         let Some((rolls, groups)) = rolls else {
             if apparent {
@@ -522,6 +542,7 @@ impl PyConstraint {
         target_rolls: Option<Vec<f64>>,
         n_roll_samples: usize,
         apparent: bool,
+        #[cfg(feature = "cubecl")] packed: PackedSummary<T>,
         summarise: impl Fn(&[bool]) -> T + Sync,
         mut collect: impl FnMut(T),
     ) -> PyResult<usize> {
@@ -550,6 +571,21 @@ impl PyConstraint {
                 Some(indices) => indices.len(),
                 None => ephem_ref.get_times()?.len(),
             };
+            #[cfg(feature = "cubecl")]
+            if !apparent {
+                if let Some(grid) = super::super::combinators::direction_plan(
+                    &*self.evaluator,
+                    ephem_ref,
+                    time_indices.as_deref(),
+                    &target_ras,
+                    &target_decs,
+                    true,
+                )? {
+                    grid.reduce(packed.0, packed.1, &summarise, &mut collect)
+                        .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+                    return Ok(n_times);
+                }
+            }
             let block = (REDUCE_BLOCK_CELLS / n_times.max(1)).max(1);
             for first in (0..n_targets).step_by(block) {
                 let targets = first..(first + block).min(n_targets);
