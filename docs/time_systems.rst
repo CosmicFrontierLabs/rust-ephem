@@ -27,6 +27,18 @@ The library provides several functions to work with different time systems:
 
 The TAI-UTC offset represents the number of leap seconds at a given time.
 
+**Terrestrial Time and Julian epochs**
+
+.. code-block:: python
+
+    when = dt.datetime(2024, 1, 1, tzinfo=dt.timezone.utc)
+    tt_utc = re.get_tt_utc_offset(when)   # TAI-UTC + 32.184 = 69.184 seconds
+    epoch = re.julian_epoch(when)         # 2023.99863...
+
+``julian_epoch`` gives the Julian epoch in TT as a year number (``2016.0`` is
+J2016.0), the form in which star catalogues state the epoch of their positions
+and ``astrometric_target_at`` takes it.
+
 **UT1-UTC Offset**
 
 .. code-block:: python

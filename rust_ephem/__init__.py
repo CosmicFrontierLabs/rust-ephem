@@ -18,6 +18,7 @@ from ._rust_ephem import (
     get_eop_provenance,
     get_polar_motion,
     get_tai_utc_offset,
+    get_tt_utc_offset,
     get_ut1_utc_offset,
     init_eop_provider,
     init_planetary_ephemeris,
@@ -25,6 +26,7 @@ from ._rust_ephem import (
     is_eop_available,
     is_planetary_ephemeris_initialized,
     is_ut1_available,
+    julian_epoch,
 )
 from .bright_stars import get_bright_stars
 from .constraint_toml import (
@@ -137,6 +139,7 @@ __all__ = [
     "get_eop_provenance",
     "get_polar_motion",
     "get_tai_utc_offset",
+    "get_tt_utc_offset",
     "get_ut1_utc_offset",
     "init_eop_provider",
     "init_planetary_ephemeris",
@@ -144,6 +147,7 @@ __all__ = [
     "is_eop_available",
     "is_planetary_ephemeris_initialized",
     "is_ut1_available",
+    "julian_epoch",
     "load_constraint_toml",
     "osculating_elements_from_state",
     "parse_constraint_toml",

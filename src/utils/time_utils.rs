@@ -29,6 +29,20 @@ pub fn get_tai_utc_offset(dt: &DateTime<Utc>) -> Option<f64> {
     chrono_to_epoch(dt).leap_seconds(true)
 }
 
+/// TT − UTC in seconds: TAI − UTC plus 32.184 s
+#[inline]
+pub fn get_tt_utc_offset(dt: &DateTime<Utc>) -> f64 {
+    let epoch = chrono_to_epoch(dt);
+    (epoch.to_tt_duration() - epoch.to_utc_duration()).to_seconds()
+}
+
+/// Julian epoch in TT as a year number (2016.0 for J2016.0)
+#[inline]
+pub fn julian_epoch(dt: &DateTime<Utc>) -> f64 {
+    let (jd1, jd2) = datetime_to_jd_tt(dt);
+    sofars::cal::epj(jd1, jd2)
+}
+
 // ============================================================================
 // Julian Date conversions for ERFA
 // ============================================================================
