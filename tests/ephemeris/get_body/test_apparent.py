@@ -138,11 +138,37 @@ def test_apparent_uses_explicit_kernel(ground_ephemeris: Any) -> None:
     assert np.max(actual.separation(reference(ground_ephemeris, "moon")).arcsec) < 1e-4
 
 
+def test_apparent_with_horizons_reads_a_kernel_body_from_the_kernel(
+    ground_ephemeris: Any,
+) -> None:
+    """Horizons is the fallback for bodies the kernel lacks: no request here."""
+    actual = ground_ephemeris.get_body("moon", use_horizons=True, apparent=True)
+    expected = ground_ephemeris.get_body("moon", apparent=True)
+    np.testing.assert_array_equal(
+        actual.cartesian.xyz.to_value(u.km), expected.cartesian.xyz.to_value(u.km)
+    )
+
+
+def test_horizons_requires_a_valid_planetary_kernel(
+    ground_ephemeris: Any, tmp_path: Path
+) -> None:
+    missing = str(tmp_path / "missing.bsp")
+    for method in (ground_ephemeris.get_body, ground_ephemeris.get_body_pv):
+        with pytest.raises(ValueError, match="SPK file not found"):
+            method("2000001", spice_kernel=missing, use_horizons=True, apparent=True)
+    with pytest.raises(ValueError, match="SPK file not found"):
+        re.SunConstraint(min_angle=45).evaluate_moving_body(
+            ground_ephemeris,
+            body="2000001",
+            spice_kernel=missing,
+            use_horizons=True,
+            apparent=True,
+        )
+
+
 def test_apparent_reports_invalid_requests(
     ground_ephemeris: Any, tmp_path: Path
 ) -> None:
-    with pytest.raises(ValueError, match="use_horizons"):
-        ground_ephemeris.get_body("moon", use_horizons=True, apparent=True)
     with pytest.raises(ValueError, match="Unknown body"):
         ground_ephemeris.get_body("not a body", apparent=True)
     with pytest.raises(ValueError, match="Failed to initialize"):

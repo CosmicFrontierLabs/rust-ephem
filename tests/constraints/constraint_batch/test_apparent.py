@@ -743,10 +743,11 @@ def test_apparent_moving_body(spacecraft: Any) -> None:
         ).max()
         > 1 / 3600
     )
-    with pytest.raises(ValueError, match="use_horizons"):
-        constraint.evaluate_moving_body(
-            spacecraft, body="Jupiter barycenter", use_horizons=True, apparent=True
-        )
+    # Horizons is the fallback for bodies the kernel lacks: no request here.
+    fallback = constraint.evaluate_moving_body(
+        spacecraft, body="Jupiter barycenter", use_horizons=True, apparent=True
+    )
+    assert fallback.ras == result.ras and fallback.decs == result.decs
 
     # A supplied track: the same as pairing each position with its time.
     n = len(spacecraft.timestamp)

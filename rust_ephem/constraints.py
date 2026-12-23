@@ -1494,8 +1494,8 @@ class RustConstraintMixin(BaseModel):
                 and Moon are apparent, as in :meth:`in_constraint_batch`. A
                 ``body`` is placed where its light arrives from (light time,
                 solar deflection, aberration) and the returned ``ras``/``decs``
-                are those apparent coordinates; this needs the body in a SPICE
-                kernel and cannot be combined with ``use_horizons``. A supplied
+                are those apparent coordinates; with ``use_horizons`` a body
+                the SPICE kernel lacks is solved from JPL Horizons. A supplied
                 track is corrected for deflection and aberration only (it should
                 already allow for light time) and is returned as supplied.
                 Default ``False`` (geometric).

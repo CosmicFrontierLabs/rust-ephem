@@ -87,8 +87,10 @@ An apparent query requires a planetary SPICE kernel covering both reception
 and emission times, with barycentric states for the target, Earth, and Sun.
 Use ``ensure_planetary_ephemeris()`` as above or pass
 ``spice_kernel="/path/to/de440s.bsp"``. Apparent queries do not use the
-approximate analytic Sun/Moon models or the Horizons fallback;
-``apparent=True, use_horizons=True`` raises ``ValueError``.
+approximate analytic Sun/Moon models. With ``use_horizons=True`` a target the
+kernel lacks (an asteroid or comet) is read from JPL Horizons and corrected in
+the same way; the kernel still supplies the Earth and Sun
+(see :doc:`ephemeris_horizons`).
 
 Existing ``sun``, ``moon``, ``sun_pv``, ``moon_pv`` and RA/Dec properties
 retain their geometric convention, as do constraint calculations unless they

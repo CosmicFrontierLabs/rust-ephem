@@ -466,9 +466,15 @@ def test_apparent_velocity_at_the_ends_of_the_span(
         np.testing.assert_allclose(state.velocity[0], expected, rtol=0, atol=2e-5)
 
 
-def test_apparent_rejects_horizons(tle: rust_ephem.TLEEphemeris) -> None:
-    with pytest.raises(ValueError, match="use_horizons=True is not supported"):
-        tle.get_body_pv("moon", use_horizons=True, apparent=True)
+@pytest.mark.parametrize("body", ["moon", "Jupiter barycenter"])
+def test_apparent_with_horizons_reads_a_kernel_body_from_the_kernel(
+    tle: rust_ephem.TLEEphemeris, body: str
+) -> None:
+    """Horizons is the fallback for bodies the kernel lacks: no request here."""
+    expected = tle.get_body_pv(body, apparent=True)
+    state = tle.get_body_pv(body, use_horizons=True, apparent=True)
+    np.testing.assert_array_equal(state.position, expected.position)
+    np.testing.assert_array_equal(state.velocity, expected.velocity)
 
 
 @pytest.mark.parametrize("apparent", [False, True])
