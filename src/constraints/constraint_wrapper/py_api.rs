@@ -2247,24 +2247,27 @@ impl PyConstraint {
         // proper direction: it must not be corrected a second time below.
         let apparent_body = apparent && body.is_some();
         let (ras, decs, indices) = if let (true, Some(body_id)) = (apparent_body, body) {
-            if use_horizons {
-                return Err(pyo3::exceptions::PyValueError::new_err(
-                    "apparent=True needs the body in a SPICE kernel; it cannot be combined \
-                     with use_horizons=True",
-                ));
-            }
             let positions = self.with_ephemeris(bound, |ephem| {
                 let observer = ephem.data().gcrs.as_ref().ok_or_else(|| {
                     pyo3::exceptions::PyValueError::new_err(
                         "Apparent evaluation needs observer positions and velocities",
                     )
                 })?;
-                crate::utils::apparent::apparent_body_positions(
+                crate::utils::apparent::horizons_fallback_table(
                     &all_times,
-                    observer,
                     body_id,
                     spice_kernel,
+                    use_horizons,
                 )
+                .and_then(|horizons| {
+                    crate::utils::apparent::apparent_body_positions(
+                        &all_times,
+                        observer,
+                        body_id,
+                        spice_kernel,
+                        horizons.as_ref(),
+                    )
+                })
                 .map_err(pyo3::exceptions::PyValueError::new_err)
             })?;
             let (ras, decs) = positions

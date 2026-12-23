@@ -166,8 +166,8 @@ class Ephemeris(abc.ABC):
                 ``"499"``), or a list or tuple of these. Several bodies return
                 a dictionary keyed by the supplied names or IDs.
             spice_kernel: Optional path to a SPICE kernel to read the body from.
-            use_horizons: Geometric queries only: fall back to the JPL Horizons
-                API when SPICE fails.
+            use_horizons: Fall back to the JPL Horizons API for a body the
+                SPICE kernel lacks, geometric or apparent.
             times: A datetime, an iterable of datetimes or a one-dimensional
                 ``datetime64`` array (read as UTC), or an astropy ``Time``.
             apparent: Return the apparent state.

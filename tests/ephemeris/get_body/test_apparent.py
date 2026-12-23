@@ -138,11 +138,20 @@ def test_apparent_uses_explicit_kernel(ground_ephemeris: Any) -> None:
     assert np.max(actual.separation(reference(ground_ephemeris, "moon")).arcsec) < 1e-4
 
 
+def test_apparent_with_horizons_reads_a_kernel_body_from_the_kernel(
+    ground_ephemeris: Any,
+) -> None:
+    """Horizons is the fallback for bodies the kernel lacks: no request here."""
+    actual = ground_ephemeris.get_body("moon", use_horizons=True, apparent=True)
+    expected = ground_ephemeris.get_body("moon", apparent=True)
+    np.testing.assert_array_equal(
+        actual.cartesian.xyz.to_value(u.km), expected.cartesian.xyz.to_value(u.km)
+    )
+
+
 def test_apparent_reports_invalid_requests(
     ground_ephemeris: Any, tmp_path: Path
 ) -> None:
-    with pytest.raises(ValueError, match="use_horizons"):
-        ground_ephemeris.get_body("moon", use_horizons=True, apparent=True)
     with pytest.raises(ValueError, match="Unknown body"):
         ground_ephemeris.get_body("not a body", apparent=True)
     with pytest.raises(ValueError, match="Failed to initialize"):

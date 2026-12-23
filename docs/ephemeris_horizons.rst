@@ -60,6 +60,27 @@ Enable Horizons queries by setting ``use_horizons=True``:
     print(f"Ceres distance: {ceres_pv.position[0]}")  # km
     print(f"Ceres velocity: {ceres_pv.velocity[0]}")  # km/s
 
+Apparent Positions
+~~~~~~~~~~~~~~~~~~
+
+Horizons vectors are geometric. Add ``apparent=True`` to place the body where
+it is seen, exactly as for a body read from a SPICE kernel (see
+:doc:`ephemeris_get_body`): reception light time, solar light deflection, then
+aberration from the observer's barycentric velocity.
+
+.. code-block:: python
+
+    ceres = ephem.get_body("2000001", use_horizons=True, apparent=True)
+    ceres_pv = ephem.get_body_pv("2000001", use_horizons=True, apparent=True)
+    result = constraint.evaluate_moving_body(
+        ephem, body="2000001", use_horizons=True, apparent=True
+    )
+
+The planetary SPICE kernel is still needed: it supplies the Earth and Sun. As
+with a kernel body, the velocity from ``get_body_pv`` is the rate of change of
+the apparent position. Light received at the first requested time must have
+left the body less than a day earlier, which holds out to about 170 au.
+
 Fallback Behavior
 ~~~~~~~~~~~~~~~~~
 

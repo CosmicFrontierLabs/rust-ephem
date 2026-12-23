@@ -2594,10 +2594,10 @@ Limits of the option:
 * ``route_around(apparent=True)`` routes in the apparent sky and returns the
   waypoint in catalogue (ICRS) coordinates, like its inputs.
 * ``evaluate_moving_body(body=..., apparent=True)`` places the body where its
-  light arrives from and returns those apparent ``ras`` / ``decs``. It needs
-  the body in a SPICE kernel and cannot be combined with ``use_horizons``. A
-  supplied ``target_ras`` / ``target_decs`` track is corrected for deflection
-  and aberration only, so it should already allow for light time.
+  light arrives from and returns those apparent ``ras`` / ``decs``. With
+  ``use_horizons=True`` a body the SPICE kernel lacks is solved from JPL
+  Horizons. A supplied ``target_ras`` / ``target_decs`` track is corrected for
+  deflection and aberration only, so it should already allow for light time.
 * ``roll_range()`` keeps the geometric convention.
 
 .. _visibility-window-cause:

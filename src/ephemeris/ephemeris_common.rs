@@ -353,12 +353,14 @@ fn held_bodies(bodies: &[&str], spice_kernel: Option<&str>) -> Vec<Option<Held>>
 /// With no kernel named, the Earth, Sun and Moon are solved from the states
 /// the ephemeris holds by the routine constraint evaluation uses
 /// (`SampledEphemeris::apparent`), so the directions are the ones constraints
-/// see. Anything else is solved against the kernels.
+/// see. Anything else is solved against the kernels, or against the Horizons
+/// samples in its entry of `horizons`.
 fn apparent_body_positions_at(
     data: &EphemerisData,
     bodies: &[&str],
     times: &[DateTime<Utc>],
     spice_kernel: Option<&str>,
+    horizons: &[Option<crate::utils::horizons::HorizonsTable>],
     for_differencing: bool,
 ) -> PyResult<Vec<Array2<f64>>> {
     let held = held_bodies(bodies, spice_kernel);
@@ -384,13 +386,15 @@ fn apparent_body_positions_at(
     bodies
         .iter()
         .zip(&held)
-        .map(|(body, held)| match held {
+        .zip(horizons)
+        .map(|((body, held), horizons)| match held {
             Some(_) => Ok(solved.next().expect("one solution per held body")),
             None => crate::utils::apparent::apparent_body_positions(
                 times,
                 &states.observer,
                 body,
                 spice_kernel,
+                horizons.as_ref(),
             )
             .map_err(pyo3::exceptions::PyValueError::new_err),
         })
@@ -425,10 +429,27 @@ fn apparent_body_states_at(
     bodies: &[&str],
     times: &[DateTime<Utc>],
     spice_kernel: Option<&str>,
+    use_horizons: bool,
 ) -> PyResult<Vec<Array2<f64>>> {
     let n = times.len();
+    // One Horizons request per body the kernel lacks; its samples reach a day
+    // either side of `times`, so they serve the velocity stencil as well.
+    let horizons = bodies
+        .iter()
+        .zip(held_bodies(bodies, spice_kernel))
+        .map(|(body, held)| match held {
+            Some(_) => Ok(None),
+            None => crate::utils::apparent::horizons_fallback_table(
+                times,
+                body,
+                spice_kernel,
+                use_horizons,
+            ),
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
     let mut out: Vec<Array2<f64>> =
-        apparent_body_positions_at(data, bodies, times, spice_kernel, false)?
+        apparent_body_positions_at(data, bodies, times, spice_kernel, &horizons, false)?
             .into_iter()
             .map(|positions| {
                 let mut states = Array2::from_elem((n, 6), f64::NAN);
@@ -470,7 +491,8 @@ fn apparent_body_states_at(
                 .map(move |&(k, _)| *time + step * k)
         })
         .collect();
-    let sampled = apparent_body_positions_at(data, bodies, &samples, spice_kernel, true)?;
+    let sampled =
+        apparent_body_positions_at(data, bodies, &samples, spice_kernel, &horizons, true)?;
     for (out, sampled) in out.iter_mut().zip(&sampled) {
         let mut rows = sampled.outer_iter();
         for (i, stencil) in stencils.iter().enumerate() {
@@ -782,9 +804,14 @@ pub(crate) fn apparent_view_body_gcrs_positions<E: EphemerisBase + ?Sized>(
     ) else {
         return geometric_body_gcrs_positions(ephemeris, body_identifier);
     };
-    let apparent =
-        crate::utils::apparent::apparent_body_positions(times, observer, body_identifier, None)
-            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    let apparent = crate::utils::apparent::apparent_body_positions(
+        times,
+        observer,
+        body_identifier,
+        None,
+        None,
+    )
+    .map_err(pyo3::exceptions::PyValueError::new_err)?;
     Ok(apparent + shifted.slice(s![.., 0..3]))
 }
 
@@ -1696,11 +1723,6 @@ pub trait EphemerisBase {
         use crate::utils::config::EARTH_NAIF_ID;
 
         if times.is_some() || apparent {
-            if apparent && use_horizons {
-                return Err(pyo3::exceptions::PyValueError::new_err(
-                    "apparent=True requires SPICE kernels; use_horizons=True is not supported",
-                ));
-            }
             let times = match times {
                 Some(times) => {
                     require_at_most_1d(times, "times")?;
@@ -1709,7 +1731,7 @@ pub trait EphemerisBase {
                 None => self.get_times()?,
             };
             return if apparent {
-                apparent_body_states_at(self.data(), bodies, &times, spice_kernel)
+                apparent_body_states_at(self.data(), bodies, &times, spice_kernel, use_horizons)
             } else {
                 geometric_body_states_at(self.data(), bodies, &times, spice_kernel, use_horizons)
             };
@@ -1747,7 +1769,8 @@ pub trait EphemerisBase {
     ///
     /// The default is geometric. With `apparent`, return a position-only SkyCoord
     /// including reception light time, solar deflection and observer aberration,
-    /// using a planetary SPICE kernel. The returned GCRS frame has obsgeoloc and
+    /// using a planetary SPICE kernel (and, with `use_horizons`, JPL Horizons
+    /// for a body the kernel lacks). The returned GCRS frame has obsgeoloc and
     /// obsgeovel set to the observer's state.
     ///
     /// # Arguments
@@ -1783,20 +1806,24 @@ pub trait EphemerisBase {
             .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("No times available."))?;
 
         if apparent {
-            if use_horizons {
-                return Err(pyo3::exceptions::PyValueError::new_err(
-                    "apparent=True requires SPICE kernels; use_horizons=True is not supported",
-                ));
-            }
             let observer = self.data().gcrs.as_ref().ok_or_else(|| {
                 pyo3::exceptions::PyValueError::new_err("No GCRS observer states available")
             })?;
-            let positions = crate::utils::apparent::apparent_body_positions(
+            let positions = crate::utils::apparent::horizons_fallback_table(
                 times,
-                observer,
                 body_identifier,
                 spice_kernel,
+                use_horizons,
             )
+            .and_then(|horizons| {
+                crate::utils::apparent::apparent_body_positions(
+                    times,
+                    observer,
+                    body_identifier,
+                    spice_kernel,
+                    horizons.as_ref(),
+                )
+            })
             .map_err(pyo3::exceptions::PyValueError::new_err)?;
             let mut config =
                 self.build_skycoord_config(py, &positions, "GCRS", false, Some(observer))?;

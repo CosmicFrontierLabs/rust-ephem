@@ -230,6 +230,24 @@ uses nearest-neighbor interpolation:
 - Spline fitting for smooth curves
 - Configurable interpolation method
 
+Apparent Positions
+~~~~~~~~~~~~~~~~~~
+
+With ``apparent=True`` the Horizons samples are kept as a table
+(``HorizonsTable``, from ``query_horizons_table``) instead of being
+interpolated to the requested times. The request starts a day before the first
+requested time so that the table spans the emission times. The apparent-place
+solver for kernel bodies (``apparent_body_positions`` in
+``src/utils/apparent.rs``) then reads the target from the table: at each
+light-time iteration the body's barycentric position at the emission time is
+the kernel's Earth at that instant plus the table's geocentric position, by
+cubic Hermite interpolation of the minute samples' positions and velocities.
+Light deflection and aberration are the same code as for a kernel body.
+
+For bodies both sources hold, the two paths give the same correction to within
+0.0002 mas; the apparent places themselves differ only as the two ephemerides
+do (under 0.01 mas for the planets, about 1 mas for the Moon).
+
 Error Handling
 ~~~~~~~~~~~~~~
 

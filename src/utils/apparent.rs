@@ -8,8 +8,9 @@ use chrono::{DateTime, Utc};
 use ndarray::Array2;
 use sofars::astro::{ab, ld, ldsun};
 
-use crate::utils::celestial::planetary_almanac;
+use crate::utils::celestial::{calculate_body_positions_spice_result, planetary_almanac};
 use crate::utils::config::{AU_TO_KM, EARTH_NAIF_ID, SUN_NAIF_ID};
+use crate::utils::horizons::{query_horizons_table, HorizonsTable};
 use crate::utils::naif_ids::parse_body_identifier;
 use crate::utils::time_utils::chrono_to_epoch;
 
@@ -328,14 +329,37 @@ pub fn apparent_from_states(
     Ok((positions, corrections))
 }
 
+/// The Horizons samples to solve the apparent place of `body` from: `Some`
+/// when `use_horizons` is set and the kernel cannot give the body at `times`,
+/// which is when its geometric positions come from Horizons too.
+pub fn horizons_fallback_table(
+    times: &[DateTime<Utc>],
+    body: &str,
+    spice_kernel: Option<&str>,
+    use_horizons: bool,
+) -> Result<Option<HorizonsTable>, String> {
+    let Some(target_id) = parse_body_identifier(body).filter(|_| use_horizons) else {
+        return Ok(None);
+    };
+    if calculate_body_positions_spice_result(times, target_id, EARTH_NAIF_ID, spice_kernel).is_ok()
+    {
+        return Ok(None);
+    }
+    query_horizons_table(times, target_id).map(Some)
+}
+
 /// Observer-centred apparent positions in GCRS axes (km), without velocities.
 /// Uses converged reception light time, finite-distance solar deflection,
 /// and relativistic aberration from the observer's barycentric velocity.
+///
+/// The body is read from the kernel, or with `horizons` from those samples
+/// (`horizons_fallback_table`); the Earth and Sun always come from the kernel.
 pub fn apparent_body_positions(
     times: &[DateTime<Utc>],
     observer: &Array2<f64>,
     body: &str,
     spice_kernel: Option<&str>,
+    horizons: Option<&HorizonsTable>,
 ) -> Result<Array2<f64>, String> {
     use anise::prelude::Frame;
 
@@ -384,8 +408,16 @@ pub fn apparent_body_positions(
         let mut converged = false;
         for _ in 0..MAX_LIGHT_TIME_ITERATIONS {
             let emission = reception - hifitime::Duration::from_seconds(light_time);
-            let target = state(target_id, emission)?;
-            relative = std::array::from_fn(|j| target.radius_km[j] - observer_position[j]);
+            let target: [f64; 3] = match horizons {
+                // Horizons states are geocentric: add the Earth at the same instant.
+                Some(table) => {
+                    let earth = state(EARTH_NAIF_ID, emission)?;
+                    let geocentric = table.position(emission)?;
+                    std::array::from_fn(|j| earth.radius_km[j] + geocentric[j])
+                }
+                None => state(target_id, emission)?.radius_km.into(),
+            };
+            relative = std::array::from_fn(|j| target[j] - observer_position[j]);
             let next = norm(&relative) / LIGHT_SPEED_KM_S;
             if (next - light_time).abs() < LIGHT_TIME_TOLERANCE_S {
                 converged = true;
@@ -450,6 +482,77 @@ mod tests {
     fn unit(v: [f64; 3]) -> [f64; 3] {
         let r = norm(&v);
         v.map(|x| x / r)
+    }
+
+    /// Angle (mas) subtended by the difference of two vectors at the first.
+    fn offset_mas(a: [f64; 3], b: [f64; 3]) -> f64 {
+        (norm(&std::array::from_fn(|j| a[j] - b[j])) / norm(&a)).to_degrees() * 3.6e6
+    }
+
+    #[test]
+    #[ignore] // Needs network access and a planetary kernel
+    fn horizons_apparent_places_match_the_kernel() {
+        use chrono::TimeZone;
+        // Bodies that both the kernel and Horizons hold.
+        let bodies = [("5", 5), ("4", 4), ("199", 199), ("299", 299), ("301", 301)];
+        let dates = [(2024, 1, 15), (2024, 4, 10), (2025, 8, 20), (2026, 10, 5)];
+        // A site on the rotating Earth and a low orbit, as geocentric states.
+        let observers: [(&str, [f64; 6]); 2] = [
+            ("ground", [5290.0, 0.0, 3550.0, 0.0, 0.386, 0.0]),
+            ("orbit", [4000.0, -4500.0, 3300.0, 5.2, 5.4, 1.1]),
+        ];
+        for (body, id) in bodies {
+            let (mut source, mut place, mut correction): (f64, f64, f64) = (0.0, 0.0, 0.0);
+            for (year, month, day) in dates {
+                let start = Utc.with_ymd_and_hms(year, month, day, 3, 17, 41).unwrap();
+                let times: Vec<_> = (0..4)
+                    .map(|k| start + chrono::Duration::seconds(k * 16_231))
+                    .collect();
+                let table = query_horizons_table(&times, id).unwrap();
+                let kernel =
+                    calculate_body_positions_spice_result(&times, id, EARTH_NAIF_ID, None).unwrap();
+                for (_, state) in observers {
+                    let observer = Array2::from_shape_fn((times.len(), 6), |(_, j)| state[j]);
+                    let seen =
+                        apparent_body_positions(&times, &observer, body, None, None).unwrap();
+                    let seen_horizons =
+                        apparent_body_positions(&times, &observer, body, None, Some(&table))
+                            .unwrap();
+                    for (i, time) in times.iter().enumerate() {
+                        let row =
+                            |a: &Array2<f64>| -> [f64; 3] { std::array::from_fn(|j| a[[i, j]]) };
+                        let there = table.position(chrono_to_epoch(time)).unwrap();
+                        let geometric: [f64; 3] =
+                            std::array::from_fn(|j| kernel[[i, j]] - state[j]);
+                        let geometric_horizons: [f64; 3] =
+                            std::array::from_fn(|j| there[j] - state[j]);
+                        source = source.max(offset_mas(geometric, geometric_horizons));
+                        place = place.max(offset_mas(row(&seen), row(&seen_horizons)));
+                        // What the correction moved the body by, on each path.
+                        let moved: [f64; 3] = std::array::from_fn(|j| seen[[i, j]] - geometric[j]);
+                        let moved_horizons: [f64; 3] =
+                            std::array::from_fn(|j| seen_horizons[[i, j]] - geometric_horizons[j]);
+                        let difference: [f64; 3] =
+                            std::array::from_fn(|j| moved[j] - moved_horizons[j] + geometric[j]);
+                        correction = correction.max(offset_mas(geometric, difference));
+                    }
+                }
+            }
+            println!(
+                "body {body}: sources differ by {source:.5} mas, apparent places by \
+                 {place:.5} mas, corrections by {correction:.6} mas"
+            );
+            // The corrections agree far more closely than the two ephemerides
+            // do: the Moon's differ by 2 m along its orbit (1.3 mas).
+            assert!(
+                correction < 0.001,
+                "body {body}: corrections differ by {correction} mas"
+            );
+            assert!(
+                place < if id == 301 { 2.0 } else { 0.1 },
+                "body {body}: apparent places differ by {place} mas"
+            );
+        }
     }
 
     #[test]

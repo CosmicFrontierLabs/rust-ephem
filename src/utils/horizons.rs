@@ -4,11 +4,14 @@
 /// for solar system body positions and velocities when SPICE kernels
 /// are not available or do not contain the required data.
 use chrono::{DateTime, Datelike, TimeZone, Utc};
-use hifitime::Epoch;
+use hifitime::{Epoch, Unit};
 use ndarray::Array2;
 use std::cmp::Ordering;
 
 use crate::utils::time_utils::chrono_to_epoch;
+
+/// Julian date (TDB) of the J2000 epoch, the origin of hifitime's TDB durations.
+const J2000_JD_TDB: f64 = 2_451_545.0;
 
 /// Translate NAIF asteroid IDs into Horizons designation searches.
 ///
@@ -61,28 +64,20 @@ pub fn query_horizons_body(times: &[DateTime<Utc>], body_id: i32) -> Result<Arra
     }
 
     let command = horizons_command(body_id)?;
-    let start_time = times[0];
-    let end_time = times[times.len() - 1];
+    let (start_str, end_str) = query_span(times, 0);
+    let body = fetch_horizons_vectors(body_id, &command, &start_str, &end_str)?;
 
-    // Query Horizons API for GCRS vectors (observer = Earth = 399)
-    // Format timestamps for Horizons: YYYY-MM-DD (date only to avoid URL encoding issues with spaces)
-    let start_str = format!(
-        "{}-{:02}-{:02}",
-        start_time.year(),
-        start_time.month(),
-        start_time.day()
-    );
+    // Parse the response
+    parse_horizons_csv_response(&body, times)
+}
 
-    // Add one day to end_time to ensure we get data even when start/end are the same day
-    // Horizons needs different start/end dates to return ephemeris data
-    let end_plus_day = end_time + chrono::Duration::days(1);
-    let end_str = format!(
-        "{}-{:02}-{:02}",
-        end_plus_day.year(),
-        end_plus_day.month(),
-        end_plus_day.day()
-    );
-
+/// Request geocentric vectors of `command` from Horizons between two dates.
+fn fetch_horizons_vectors(
+    body_id: i32,
+    command: &str,
+    start_str: &str,
+    end_str: &str,
+) -> Result<String, String> {
     // Step size in minutes - use 1 minute steps for good coverage
     let step_minutes = 1;
 
@@ -112,9 +107,37 @@ pub fn query_horizons_body(times: &[DateTime<Utc>], body_id: i32) -> Result<Arra
         eprintln!("{}", body);
         return Err("Horizons returned error".to_string());
     }
+    Ok(body)
+}
 
-    // Parse the response
-    parse_horizons_csv_response(&body, times)
+/// Start and stop dates of the Horizons query covering `times`, which may be
+/// in any order, starting `days_before` days early.
+fn query_span(times: &[DateTime<Utc>], days_before: i64) -> (String, String) {
+    let start_time =
+        *times.iter().min().expect("times is not empty") - chrono::Duration::days(days_before);
+    let end_time = times.iter().max().expect("times is not empty");
+
+    // Query Horizons API for GCRS vectors (observer = Earth = 399)
+    // Format timestamps for Horizons: YYYY-MM-DD (date only to avoid URL encoding issues with spaces)
+    let start_str = format!(
+        "{}-{:02}-{:02}",
+        start_time.year(),
+        start_time.month(),
+        start_time.day()
+    );
+
+    // Add one day to end_time to ensure we get data even when start/end are the same day
+    // Horizons needs different start/end dates to return ephemeris data
+    // Dates are read as TDB, 69 s ahead of UTC: two more minutes keep the last
+    // minute of a UTC day inside the span.
+    let end_plus_day = *end_time + chrono::Duration::days(1) + chrono::Duration::minutes(2);
+    let end_str = format!(
+        "{}-{:02}-{:02}",
+        end_plus_day.year(),
+        end_plus_day.month(),
+        end_plus_day.day()
+    );
+    (start_str, end_str)
 }
 
 /// Parse Horizons CSV response and interpolate to requested times
@@ -122,6 +145,14 @@ fn parse_horizons_csv_response(
     response: &str,
     times: &[DateTime<Utc>],
 ) -> Result<Array2<f64>, String> {
+    let (horizons_times, horizons_data) = parse_horizons_rows(response)?;
+    interpolate_horizons_data(&horizons_times, &horizons_data, times)
+}
+
+/// Parse the samples of a Horizons CSV response: their times and
+/// [x, y, z, vx, vy, vz] rows.
+#[allow(clippy::type_complexity)]
+fn parse_horizons_rows(response: &str) -> Result<(Vec<DateTime<Utc>>, Vec<Vec<f64>>), String> {
     let mut data_lines = Vec::new();
 
     // Skip header lines until we find the data section
@@ -177,9 +208,74 @@ fn parse_horizons_csv_response(
     if horizons_data.is_empty() {
         return Err("Could not parse any ephemeris data from Horizons".to_string());
     }
+    Ok((horizons_times, horizons_data))
+}
 
-    // Interpolate to requested times
-    interpolate_horizons_data(&horizons_times, &horizons_data, times)
+/// Geocentric states of a body from Horizons, a minute apart, from which its
+/// position at any instant they span is interpolated: what a light-time
+/// solution needs.
+pub struct HorizonsTable {
+    base: Epoch,
+    seconds: Vec<f64>,
+    states: Vec<Vec<f64>>,
+}
+
+impl HorizonsTable {
+    fn new(times: &[DateTime<Utc>], states: Vec<Vec<f64>>) -> Self {
+        let base = chrono_to_epoch(&times[0]);
+        // Samples are whole minutes apart, but a Julian date resolves only
+        // 40 microseconds: round the noise away.
+        let seconds = times
+            .iter()
+            .map(|t| ((chrono_to_epoch(t) - base).to_seconds() * 1e3).round() / 1e3)
+            .collect();
+        Self {
+            base,
+            seconds,
+            states,
+        }
+    }
+
+    /// Geocentric position (km, ICRF axes) at `epoch`, by cubic Hermite
+    /// interpolation of the positions and velocities on either side.
+    pub fn position(&self, epoch: Epoch) -> Result<[f64; 3], String> {
+        let t = (epoch - self.base).to_seconds();
+        let (first, last) = (self.seconds[0], self.seconds[self.seconds.len() - 1]);
+        if self.seconds.len() < 2 || t < first || t > last {
+            return Err(format!(
+                "Horizons samples do not cover {epoch}: they start a day before the \
+                 first requested time, which the light time to the body exceeds"
+            ));
+        }
+        let right = self.seconds.partition_point(|&s| s < t).max(1);
+        let (a, b) = (&self.states[right - 1], &self.states[right]);
+        let h = self.seconds[right] - self.seconds[right - 1];
+        let u = (t - self.seconds[right - 1]) / h;
+        let (u2, u3) = (u * u, u * u * u);
+        Ok(std::array::from_fn(|j| {
+            (2.0 * u3 - 3.0 * u2 + 1.0) * a[j]
+                + (u3 - 2.0 * u2 + u) * h * a[j + 3]
+                + (3.0 * u2 - 2.0 * u3) * b[j]
+                + (u3 - u2) * h * b[j + 3]
+        }))
+    }
+}
+
+/// Query JPL Horizons for the geocentric states of a body by NAIF ID around
+/// `times` (any order), from a day before the first so that the emission time
+/// of light received then is covered out to 170 au.
+pub fn query_horizons_table(
+    times: &[DateTime<Utc>],
+    body_id: i32,
+) -> Result<HorizonsTable, String> {
+    if times.is_empty() {
+        return Err("No times provided for Horizons query".to_string());
+    }
+    let command = horizons_command(body_id)?;
+    let (start_str, end_str) = query_span(times, 1);
+    let body = fetch_horizons_vectors(body_id, &command, &start_str, &end_str)?;
+    let (sample_times, states) = parse_horizons_rows(&body)?;
+    Ok(HorizonsTable::new(&sample_times, states))
 }
 
 /// Parse Horizons JDTDB to DateTime<Utc>
@@ -189,8 +285,9 @@ fn parse_horizons_datetime(s: &str) -> Result<DateTime<Utc>, String> {
         .parse()
         .map_err(|_| format!("Invalid Julian Date: {}", s))?;
 
-    // Horizons times are in TDB; convert to UTC via hifitime.
-    let epoch = Epoch::from_jde_tdb(jd_tdb);
+    // Horizons times are in TDB; convert to UTC via hifitime. `from_jde_tdb`
+    // would drop the periodic part of TDB - TT, up to 2.6 ms.
+    let epoch = Epoch::from_tdb_duration((jd_tdb - J2000_JD_TDB) * Unit::Day);
     let unix_seconds = epoch.to_unix_seconds();
     if !unix_seconds.is_finite() {
         return Err(format!("Invalid Unix seconds from JD {}", jd_tdb));
@@ -392,6 +489,48 @@ mod tests {
     }
 
     #[test]
+    fn test_query_span_covers_times_in_any_order() {
+        let day = |d| Utc.with_ymd_and_hms(2024, 1, d, 12, 0, 0).unwrap();
+        let expected = ("2024-01-03".to_string(), "2024-01-10".to_string());
+        assert_eq!(query_span(&[day(3), day(5), day(9)], 0), expected);
+        assert_eq!(query_span(&[day(9), day(3), day(5), day(9)], 0), expected);
+        // The day before the first time, for emission times.
+        assert_eq!(query_span(&[day(9), day(3)], 1).0, "2024-01-02");
+        // The last minute of a UTC day is in the next TDB day.
+        let late = Utc.with_ymd_and_hms(2024, 1, 3, 23, 59, 30).unwrap();
+        assert_eq!(query_span(&[late], 0).1, "2024-01-05");
+    }
+
+    #[test]
+    fn test_recorded_response_gives_one_row_per_time_in_the_order_given() {
+        let response = include_str!("../../tests/fixtures/horizons_asteroid.txt");
+        // The recorded samples are on TDB minutes; ask between them.
+        let first = parse_horizons_datetime("2462196.500000000").unwrap();
+        let at = |seconds| first + Duration::seconds(seconds);
+        let sorted = [at(10), at(50), at(100)];
+        let expected = parse_horizons_csv_response(response, &sorted).unwrap();
+        let shuffled = [at(100), at(10), at(100), at(50)];
+        let rows = parse_horizons_csv_response(response, &shuffled).unwrap();
+        assert_eq!(rows.nrows(), 4);
+        for (row, source) in [2, 0, 2, 1].into_iter().enumerate() {
+            assert_eq!(rows.row(row), expected.row(source));
+        }
+        assert!(expected[[0, 0]] != expected[[1, 0]] && expected[[1, 0]] != expected[[2, 0]]);
+    }
+
+    #[test]
+    #[ignore] // Ignore by default since it requires network access
+    fn test_query_horizons_times_in_any_order() {
+        let day = |d| Utc.with_ymd_and_hms(2024, 1, d, 6, 0, 30).unwrap();
+        let sorted = query_horizons_body(&[day(1), day(2), day(3)], 499).unwrap();
+        let shuffled = query_horizons_body(&[day(3), day(1), day(3), day(2)], 499).unwrap();
+        for (row, source) in [2, 0, 2, 1].into_iter().enumerate() {
+            assert_eq!(shuffled.row(row), sorted.row(source));
+        }
+        assert!((sorted[[2, 0]] - sorted[[0, 0]]).abs() > 1e5);
+    }
+
+    #[test]
     #[ignore] // Ignore by default since it requires network access
     fn test_query_horizons_mars() {
         let times = vec![
@@ -417,7 +556,8 @@ mod tests {
         let parsed = parse_horizons_datetime(&format!("{:.12}", jd_tdb))
             .expect("parse_horizons_datetime failed");
         let diff_ns = (parsed - dt).num_nanoseconds().unwrap().abs();
-        assert!(diff_ns < 1_000_000);
+        // A Julian date resolves 40 microseconds in double precision.
+        assert!(diff_ns < 100_000);
     }
 
     #[test]
@@ -451,6 +591,40 @@ mod tests {
         let tai_utc = get_tai_utc_offset(&parsed).expect("TAI-UTC offset missing");
         let expected = tai_utc + 32.184;
         assert!((diff_sec + expected).abs() < 0.05);
+    }
+
+    #[test]
+    fn test_table_interpolates_an_orbit_between_samples() {
+        // A circular orbit at the Moon's distance and rate, sampled each minute.
+        let (radius, rate) = (384_400.0, 2.66e-6_f64);
+        let orbit = |t: f64| {
+            let (sin, cos) = (rate * t).sin_cos();
+            vec![
+                radius * cos,
+                radius * sin,
+                0.0,
+                -radius * rate * sin,
+                radius * rate * cos,
+                0.0,
+            ]
+        };
+        let t0 = Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap();
+        let times: Vec<_> = (0..4).map(|k| t0 + Duration::seconds(60 * k)).collect();
+        let states = (0..4).map(|k| orbit(60.0 * k as f64)).collect();
+        let table = HorizonsTable::new(&times, states);
+        for milliseconds in [0, 1, 29_999, 60_000, 97_531, 180_000] {
+            let epoch = chrono_to_epoch(&(t0 + Duration::milliseconds(milliseconds)));
+            let position = table.position(epoch).unwrap();
+            let expected = orbit(milliseconds as f64 / 1e3);
+            for j in 0..3 {
+                assert!((position[j] - expected[j]).abs() < 1e-9);
+            }
+        }
+        // No extrapolation: light that left before the samples is an error.
+        for outside in [-1, 180_001] {
+            let epoch = chrono_to_epoch(&(t0 + Duration::milliseconds(outside)));
+            assert!(table.position(epoch).unwrap_err().contains("do not cover"));
+        }
     }
 
     #[test]
