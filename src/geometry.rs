@@ -392,17 +392,10 @@ pub fn instrument_attitude<'py>(
     ra_deg: Arg<'_, 'py>,
     dec_deg: Arg<'_, 'py>,
     roll_deg: Arg<'_, 'py>,
-    mounting: Arg<'_, 'py>,
+    mounting: Input<'py>,
     dtype: Option<Arg<'_, 'py>>,
 ) -> Output<'py> {
-    // A rotation stored as float32 can have nonzero off-diagonal
-    // dot products from rounding its entries.
-    let tolerance = if mounting.is_instance_of::<numpy::PyArrayDyn<f32>>() {
-        2.0 * f32::EPSILON as f64
-    } else {
-        1e-9
-    };
-    let [x, y, z] = rotation(mounting.extract()?, tolerance)?;
+    let [x, y, z] = rotation(mounting)?;
     let sight = [x[0], y[0], z[0]];
     let side = [x[1], y[1], z[1]];
     Inputs::Broadcast([ra_deg, dec_deg, roll_deg]).apply(
@@ -423,7 +416,7 @@ pub fn instrument_attitude<'py>(
 /// Validate a proper rotation and invert Rz(yaw) Ry(pitch) Rx(twist).
 #[pyfunction]
 pub fn _mounting_angles(matrix: Input<'_>) -> PyResult<(f64, f64, f64)> {
-    let [x, y, z] = rotation(matrix, 1e-9)?;
+    let [x, y, z] = rotation(matrix)?;
     let tilt = x[0].hypot(y[0]);
     let (yaw, twist) = if tilt < 1e-12 {
         // Along body +/-Z yaw and twist turn about the same axis.
@@ -438,7 +431,10 @@ pub fn _mounting_angles(matrix: Input<'_>) -> PyResult<(f64, f64, f64)> {
     ))
 }
 
-fn rotation(matrix: Input<'_>, tolerance: f64) -> PyResult<[[f64; 3]; 3]> {
+fn rotation(matrix: Input<'_>) -> PyResult<[[f64; 3]; 3]> {
+    // Float32 rounding survives conversion to a list or a float64 array.
+    // Validate the same values identically regardless of their container.
+    const ATOL: f64 = 2.0 * f32::EPSILON as f64;
     let m = matrix.as_array();
     let invalid = || PyValueError::new_err("matrix must be a 3x3 rotation matrix");
     if m.shape() != [3, 3] {
@@ -446,14 +442,14 @@ fn rotation(matrix: Input<'_>, tolerance: f64) -> PyResult<[[f64; 3]; 3]> {
     }
     let row = |i: usize| [m[[i, 0]], m[[i, 1]], m[[i, 2]]];
     let rows = [row(0), row(1), row(2)];
-    // Match allclose(M M^T, I, atol=tolerance), including its diagonal rtol.
+    // Match allclose(M M^T, I, atol=ATOL), including its diagonal rtol.
     for (i, a) in rows.iter().enumerate() {
         for (j, b) in rows[..=i].iter().enumerate() {
             let dot = dot_product(a, b);
             let close = if i == j {
-                (dot - 1.).abs() <= tolerance + 1e-5
+                (dot - 1.).abs() <= ATOL + 1e-5
             } else {
-                dot.abs() <= tolerance
+                dot.abs() <= ATOL
             };
             if !close {
                 return Err(invalid());

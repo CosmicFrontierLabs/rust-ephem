@@ -148,6 +148,34 @@ def test_identity_and_pure_roll_have_no_tilt() -> None:
     assert rolled.twist_deg == pytest.approx(25.0)
 
 
+def test_float32_mounting_is_independent_of_container() -> None:
+    matrix = re.attitude_matrix(13, -9, 31).astype(np.float32)
+    expected = re.attitude_from_matrix(re.attitude_matrix(1, 2, 3) @ matrix)
+    leaf = re.SunConstraint(min_angle=45)
+    inputs: tuple[npt.ArrayLike, ...] = (
+        matrix,
+        matrix.tolist(),
+        matrix.astype(np.float64),
+    )
+    for mounting in inputs:
+        offset = re.BoresightOffsetConstraint.from_matrix(leaf, mounting)
+        np.testing.assert_allclose(
+            [offset.yaw_deg, offset.pitch_deg, offset.twist_deg],
+            [13, 9, 31],
+            atol=2e-6,
+            rtol=0,
+        )
+        np.testing.assert_allclose(
+            re.instrument_attitude(1, 2, 3, mounting), expected, atol=1e-12, rtol=0
+        )
+        np.testing.assert_allclose(
+            re.instrument_attitude(1, 2, 3, mounting, dtype=np.float32),
+            expected,
+            atol=4e-6,
+            rtol=0,
+        )
+
+
 def test_matches_the_documented_euler_angles() -> None:
     """Yaw about +Z, pitch about the yawed +Y, then twist about the line of sight."""
     matrix = (
@@ -169,6 +197,7 @@ def test_matches_the_documented_euler_angles() -> None:
         np.diag([1.0, 1.0, -1.0]),  # a reflection
         2.0 * np.eye(3),
         np.array([[1.0, 0.1, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
+        np.array([[1.0, 3e-7, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
         np.eye(2),
         np.ones((3, 4)),
     ],
@@ -178,3 +207,5 @@ def test_rejects_a_matrix_that_is_not_a_rotation(matrix: Matrix) -> None:
         re.BoresightOffsetConstraint.from_matrix(
             re.SunConstraint(min_angle=45.0), matrix
         )
+    with pytest.raises(ValueError, match="rotation matrix"):
+        re.instrument_attitude(1, 2, 3, matrix, dtype=np.float32)
