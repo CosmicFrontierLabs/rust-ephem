@@ -26,11 +26,12 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from typing_extensions import Self
 
 import rust_ephem
 
 from ._rust_ephem import ConstraintResult as _RustConstraintResult
-from ._rust_ephem import ElementwiseResult, GridResult, RouteResult
+from ._rust_ephem import ElementwiseResult, GridResult, RouteResult, _mounting_angles
 from .ephemeris import Ephemeris
 
 if TYPE_CHECKING:
@@ -2024,6 +2025,39 @@ class BoresightOffsetConstraint(RustConstraintMixin):
         allow_inf_nan=False,
         description="Additional roll about the offset line of sight in degrees, positive from +Y toward +Z",
     )
+
+    @classmethod
+    def from_matrix(
+        cls,
+        constraint: ConstraintConfig,
+        matrix: npt.ArrayLike,
+        *,
+        roll_reference: RollReference = RollReference.NORTH,
+    ) -> Self:
+        """Wrap a constraint for an instrument mounted at a rotation matrix.
+
+        Args:
+            constraint: Constraint evaluated at the instrument attitude
+            matrix: 3x3 rotation whose columns are the instrument +X (its
+                boresight), +Y and +Z axes in the spacecraft body frame
+            roll_reference: Roll-zero reference axis ("sun" or "north")
+
+        Returns:
+            The offset whose wrapped constraint is evaluated at the attitude
+            ``attitude_matrix(ra, dec, roll) @ matrix`` for a spacecraft
+            attitude ``(ra, dec, roll)``
+
+        Raises:
+            ValueError: If ``matrix`` is not a 3x3 rotation matrix
+        """
+        pitch, yaw, twist = _mounting_angles(matrix)
+        return cls(
+            constraint=constraint,
+            roll_reference=roll_reference,
+            pitch_deg=pitch,
+            yaw_deg=yaw,
+            twist_deg=twist,
+        )
 
 
 class DaytimeConstraint(RustConstraintMixin):

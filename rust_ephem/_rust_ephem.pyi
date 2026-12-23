@@ -15,10 +15,118 @@ from typing import (
 import numpy as np
 import numpy.typing as npt
 from astropy.time import Time  # type: ignore[import-untyped]
+from typing_extensions import TypeVar
 
 from .constraints import DEFAULT_N_POINTS, DEFAULT_N_ROLL_SAMPLES
 from .ephemeris import Ephemeris
 from .tle import TLERecord
+
+_Float = TypeVar("_Float", np.float64, np.float32, default=np.float64)
+_GeometryArray: TypeAlias = npt.NDArray[_Float]
+_AnyFloatArray: TypeAlias = _GeometryArray[np.float32] | _GeometryArray[np.float64]
+_GeometryDtype: TypeAlias = type[_Float] | np.dtype[_Float]
+
+@overload
+def radec_to_unit_vector(
+    ra_deg: npt.ArrayLike,
+    dec_deg: npt.ArrayLike,
+    *,
+    dtype: _GeometryDtype[_Float] | None = None,
+) -> _GeometryArray[_Float]: ...
+@overload
+def radec_to_unit_vector(
+    ra_deg: npt.ArrayLike,
+    dec_deg: npt.ArrayLike,
+    *,
+    dtype: Literal["float32", "float64"],
+) -> _AnyFloatArray: ...
+@overload
+def unit_vector_to_radec(
+    vectors: npt.ArrayLike, *, dtype: _GeometryDtype[_Float] | None = None
+) -> tuple[_GeometryArray[_Float], _GeometryArray[_Float]]: ...
+@overload
+def unit_vector_to_radec(
+    vectors: npt.ArrayLike, *, dtype: Literal["float32", "float64"]
+) -> tuple[_AnyFloatArray, _AnyFloatArray]: ...
+@overload
+def angular_separation(
+    ra1_deg: npt.ArrayLike,
+    dec1_deg: npt.ArrayLike,
+    ra2_deg: npt.ArrayLike,
+    dec2_deg: npt.ArrayLike,
+    *,
+    dtype: _GeometryDtype[_Float] | None = None,
+) -> _GeometryArray[_Float]: ...
+@overload
+def angular_separation(
+    ra1_deg: npt.ArrayLike,
+    dec1_deg: npt.ArrayLike,
+    ra2_deg: npt.ArrayLike,
+    dec2_deg: npt.ArrayLike,
+    *,
+    dtype: Literal["float32", "float64"],
+) -> _AnyFloatArray: ...
+@overload
+def position_angle(
+    ra1_deg: npt.ArrayLike,
+    dec1_deg: npt.ArrayLike,
+    ra2_deg: npt.ArrayLike,
+    dec2_deg: npt.ArrayLike,
+    *,
+    dtype: _GeometryDtype[_Float] | None = None,
+) -> _GeometryArray[_Float]: ...
+@overload
+def position_angle(
+    ra1_deg: npt.ArrayLike,
+    dec1_deg: npt.ArrayLike,
+    ra2_deg: npt.ArrayLike,
+    dec2_deg: npt.ArrayLike,
+    *,
+    dtype: Literal["float32", "float64"],
+) -> _AnyFloatArray: ...
+@overload
+def attitude_matrix(
+    ra_deg: npt.ArrayLike,
+    dec_deg: npt.ArrayLike,
+    roll_deg: npt.ArrayLike,
+    *,
+    dtype: _GeometryDtype[_Float] | None = None,
+) -> _GeometryArray[_Float]: ...
+@overload
+def attitude_matrix(
+    ra_deg: npt.ArrayLike,
+    dec_deg: npt.ArrayLike,
+    roll_deg: npt.ArrayLike,
+    *,
+    dtype: Literal["float32", "float64"],
+) -> _AnyFloatArray: ...
+@overload
+def attitude_from_matrix(
+    matrix: npt.ArrayLike, *, dtype: _GeometryDtype[_Float] | None = None
+) -> tuple[_GeometryArray[_Float], _GeometryArray[_Float], _GeometryArray[_Float]]: ...
+@overload
+def attitude_from_matrix(
+    matrix: npt.ArrayLike, *, dtype: Literal["float32", "float64"]
+) -> tuple[_AnyFloatArray, _AnyFloatArray, _AnyFloatArray]: ...
+@overload
+def instrument_attitude(
+    ra_deg: npt.ArrayLike,
+    dec_deg: npt.ArrayLike,
+    roll_deg: npt.ArrayLike,
+    mounting: npt.ArrayLike,
+    *,
+    dtype: _GeometryDtype[_Float] | None = None,
+) -> tuple[_GeometryArray[_Float], _GeometryArray[_Float], _GeometryArray[_Float]]: ...
+@overload
+def instrument_attitude(
+    ra_deg: npt.ArrayLike,
+    dec_deg: npt.ArrayLike,
+    roll_deg: npt.ArrayLike,
+    mounting: npt.ArrayLike,
+    *,
+    dtype: Literal["float32", "float64"],
+) -> tuple[_AnyFloatArray, _AnyFloatArray, _AnyFloatArray]: ...
+def _mounting_angles(matrix: npt.ArrayLike) -> tuple[float, float, float]: ...
 
 class EopProviderUnavailable(TypedDict):
     available: Literal[False]

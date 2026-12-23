@@ -16,6 +16,7 @@ import numpy as np
 import numpy.typing as npt
 from astropy.time import Time  # type: ignore[import-untyped]
 from pydantic import BaseModel, TypeAdapter
+from typing_extensions import Self
 
 from ._rust_ephem import ElementwiseResult as ElementwiseResult
 from ._rust_ephem import GridResult as GridResult
@@ -434,6 +435,14 @@ class BoresightOffsetConstraint(RustConstraintMixin):
     pitch_deg: float = 0.0
     yaw_deg: float = 0.0
     twist_deg: float = 0.0
+    @classmethod
+    def from_matrix(
+        cls,
+        constraint: ConstraintConfig,
+        matrix: npt.ArrayLike,
+        *,
+        roll_reference: RollReference = ...,
+    ) -> Self: ...
 
 class BrightStarConstraint(RustConstraintMixin):
     type: Literal["bright_star"] = "bright_star"

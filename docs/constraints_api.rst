@@ -2251,6 +2251,33 @@ take a ``datetime`` only.
    :returns: BoresightOffsetConstraint wrapping this constraint
    :rtype: BoresightOffsetConstraint
 
+.. py:classmethod:: BoresightOffsetConstraint.from_matrix(constraint, matrix, *, roll_reference="north")
+
+   Wrap a constraint for an instrument whose mounting is known as a rotation matrix.
+
+   The columns of ``matrix`` are the instrument's +X (its boresight), +Y and +Z
+   axes in the spacecraft body frame. For a spacecraft attitude
+   ``(ra, dec, roll)`` the wrapped constraint is evaluated at the instrument
+   attitude ``attitude_from_matrix(attitude_matrix(ra, dec, roll) @ matrix)``.
+   The matrix is decomposed as yaw about +Z, pitch about the yawed +Y and a
+   twist about the instrument boresight, with ``roll_deg`` left at zero.
+
+   .. code-block:: python
+
+      import numpy as np
+      from rust_ephem import BoresightOffsetConstraint, SunConstraint
+
+      # Instrument boresight along body +Y, instrument +Y along body -X
+      mounting = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+      offset = BoresightOffsetConstraint.from_matrix(SunConstraint(min_angle=45), mounting)
+
+   :param constraint: Constraint evaluated at the instrument attitude
+   :param matrix: 3x3 rotation matrix from the instrument frame to the body frame
+   :param str roll_reference: Roll-zero reference axis, ``"north"`` (default) or ``"sun"``
+   :returns: The equivalent boresight offset
+   :rtype: BoresightOffsetConstraint
+   :raises ValueError: If ``matrix`` is not a 3x3 rotation matrix
+
 .. py:method:: and_(other)
 
    Combine this constraint with another using logical AND.

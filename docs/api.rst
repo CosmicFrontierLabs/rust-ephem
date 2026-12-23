@@ -807,6 +807,53 @@ Functions
   longitude of periapsis; circular equatorial states report both undefined
   orientation angles as zero and true anomaly as true longitude.
 
+**Sky Directions and Attitudes**
+
+These Rust helpers take and return angles in degrees, accept scalars or arrays
+and follow NumPy broadcasting. Vectors and matrices are in the ICRS/GCRS axes.
+The CPU path uses double precision. With ``RUST_EPHEM_GPU=1``, batches of
+131,072 or more broadcast results use single-precision CubeCL kernels with
+double-precision CPU checks near singularities. Each helper accepts a
+keyword-only ``dtype`` argument. The default is ``np.float64``. Passing
+``dtype=np.float32`` casts the batch inputs to single precision before
+calculation and returns single-precision results. CPU checks use those
+rounded inputs. For full double precision, use the default dtype and leave
+GPU execution disabled. When a helper returns several arrays, they can be
+strided views of a single allocation.
+
+* ``radec_to_unit_vector(ra_deg, dec_deg)`` — Unit vectors of shape ``(..., 3)`` toward the given coordinates.
+* ``unit_vector_to_radec(vectors)`` — ``(ra_deg, dec_deg)`` of vectors of shape ``(..., 3)``, which need not be normalised. RA is in [0, 360) and is 0 at a pole.
+* ``angular_separation(ra1_deg, dec1_deg, ra2_deg, dec2_deg)`` — Angle between two directions in [0, 180], accurate for very small and near-180° separations.
+* ``position_angle(ra1_deg, dec1_deg, ra2_deg, dec2_deg)`` — Position angle in [0, 360) of point 2 as seen from point 1, measured east of north.
+* ``attitude_matrix(ra_deg, dec_deg, roll_deg)`` — Rotation matrices of shape ``(..., 3, 3)`` whose columns are the body +X, +Y and +Z axes, so ``matrix @ v`` takes a body-frame vector to the sky.
+* ``attitude_from_matrix(matrix)`` — ``(ra_deg, dec_deg, roll_deg)`` of such matrices, the inverse of ``attitude_matrix``. RA and roll are in [0, 360). At a pole RA is 0 and the roll is measured from the east and north of RA 0.
+* ``instrument_attitude(ra_deg, dec_deg, roll_deg, mounting)`` — Instrument RA, Dec and roll for one fixed 3×3 rotation whose columns are the instrument axes in the spacecraft frame. Equivalent to ``attitude_from_matrix(attitude_matrix(ra_deg, dec_deg, roll_deg) @ mounting)`` without storing intermediate matrices. The mounting is validated once per call.
+
+When a mounting points the instrument at a celestial pole, RA and roll
+are coupled. Rounding in the matrix product can change the individual
+angles. Compare the reconstructed rotations in this case.
+
+For an attitude ``(ra_deg, dec_deg, roll_deg)``, body +X is the boresight.
+At zero roll, body +Y points east and body +Z points north. A positive roll
+is a right-handed rotation about +X, turning +Y toward north and +Z toward
+west. This is the north-referenced boresight offset convention.
+
+.. code-block:: python
+
+    import numpy as np
+    import rust_ephem as re
+
+    # Sky position 2° along body +Y and 1° along body +Z
+    body = [1.0, np.tan(np.radians(2.0)), np.tan(np.radians(1.0))]
+    ra, dec = re.unit_vector_to_radec(re.attitude_matrix(120.0, -30.0, 45.0) @ body)
+
+    # Attitude of an instrument mounted at ``mounting`` on that spacecraft
+    mounting = np.eye(3)  # columns: instrument +X, +Y, +Z in the body frame
+    ra_i, dec_i, roll_i = re.instrument_attitude(120.0, -30.0, 45.0, mounting)
+
+``BoresightOffsetConstraint.from_matrix(constraint, mounting)`` builds the
+offset that evaluates ``constraint`` at that instrument attitude.
+
 **TLE Fetching**
 
 * ``fetch_tle(*, tle=None, norad_id=None, norad_name=None, epoch=None, spacetrack_username=None, spacetrack_password=None, epoch_tolerance_days=None, enforce_source=None)`` — Fetch a TLE from various sources.
